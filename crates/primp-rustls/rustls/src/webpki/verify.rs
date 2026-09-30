@@ -85,7 +85,10 @@ pub struct WebPkiSupportedAlgorithms {
 impl WebPkiSupportedAlgorithms {
     /// Return all the `scheme` items in `mapping`, maintaining order.
     pub fn supported_schemes(&self) -> Vec<SignatureScheme> {
-        self.mapping.iter().map(|item| item.0).collect()
+        self.mapping
+            .iter()
+            .map(|item| item.0)
+            .collect()
     }
 
     /// Return the first item in `mapping` that matches `scheme`.
@@ -155,6 +158,10 @@ pub fn verify_tls12_signature(
     dss: &DigitallySignedStruct,
     supported_schemes: &WebPkiSupportedAlgorithms,
 ) -> Result<HandshakeSignatureValid, Error> {
+    if dss.scheme.algorithm().is_none() {
+        return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+    }
+
     let possible_algs = supported_schemes.convert_scheme(dss.scheme)?;
     let cert = webpki::EndEntityCert::try_from(cert).map_err(pki_error)?;
 

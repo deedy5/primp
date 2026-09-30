@@ -25,7 +25,7 @@ pub enum BrowserType {
 
 /// Represents a browser version (major.minor.patch)
 #[cfg(feature = "impersonate")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BrowserVersion {
     /// Major version number
     pub major: u16,
@@ -54,16 +54,16 @@ impl BrowserVersion {
         }
 
         let major = parts.first()?.parse().ok()?;
-        let minor = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let patch = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let minor = parts
+            .get(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let patch = parts
+            .get(2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
 
         Some(Self::new(major, minor, patch))
-    }
-}
-
-impl core::fmt::Display for BrowserVersion {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
     }
 }
 
@@ -119,12 +119,6 @@ impl BrowserEmulator {
             os_type: None,
             include_status_request_v2: false,
         }
-    }
-
-    /// Set the OS type for platform-specific fingerprinting
-    pub fn with_os_type(mut self, os: BrowserEmulatorOS) -> Self {
-        self.os_type = Some(os);
-        self
     }
 
     /// Create a new Chrome emulator
@@ -189,20 +183,5 @@ impl BrowserEmulator {
     /// Check if this is Safari
     pub fn is_safari(&self) -> bool {
         matches!(self.browser_type, BrowserType::Safari)
-    }
-}
-
-impl Default for BrowserEmulator {
-    fn default() -> Self {
-        Self {
-            browser_type: BrowserType::Chrome,
-            version: BrowserVersion::new(120, 0, 0),
-            extension_order_seed: None,
-            cipher_suites: None,
-            signature_algorithms: None,
-            named_groups: None,
-            os_type: None,
-            include_status_request_v2: false,
-        }
     }
 }

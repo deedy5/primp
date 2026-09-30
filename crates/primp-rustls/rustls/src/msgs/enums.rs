@@ -1,6 +1,6 @@
 #![allow(clippy::upper_case_acronyms)]
 #![allow(non_camel_case_types)]
-use crate::crypto::{hash, KeyExchangeAlgorithm};
+use crate::crypto::{KeyExchangeAlgorithm, hash};
 use crate::msgs::codec::{Codec, Reader};
 
 enum_builder! {
@@ -143,7 +143,6 @@ enum_builder! {
         KeyShare => 0x0033,
         TransportParameters => 0x0039,
         TicketRequest => 0x003a,
-        ApplicationSettings => 0x4469,
         NextProtocolNegotiation => 0x3374,
         ChannelId => 0x754f,
         ReservedGrease => 0xbaba,

@@ -63,7 +63,7 @@ hickory-dns = [
 http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn", "dep:futures-core", "tokio/macros"]
 
 [dependencies]
-base64 = "0.23"
+base64 = "0.22"
 http = "1.4"
 url = "2.4"
 bytes = "1.2"
@@ -91,7 +91,7 @@ tower-http = { version = "0.7.0", default-features = false, features = ["follow-
 pin-project-lite = "0.2.11"
 rustls-pki-types = { version = "1.9.0", features = ["std"] }
 mime = { version = "0.3.16", optional = true }
-rustls = { version = "0.23.43", path = "../primp-rustls/rustls", package = "primp-rustls", default-features = false, features = ["std", "tls12", "impersonate", "aws-lc-rs", "zlib", "ml-dsa"] }
+rustls = { version = "0.23.45", path = "../primp-rustls/rustls", package = "primp-rustls", default-features = false, features = ["std", "tls12", "impersonate", "aws-lc-rs", "prefer-post-quantum", "zlib"] }
 webpki-roots = { version = "1" }
 rustls-native-certs = { version = "0.8" }
 cookie_crate = { version = "0.18.0", package = "cookie", optional = true }
@@ -113,7 +113,7 @@ env_logger = "0.11"
 hyper = { version = "1.8", default-features = false, features = ["http1", "http2", "client", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "client", "client-legacy", "server-auto", "server-graceful", "tokio"] }
 flate2 = "1.0.13"
-brotli_crate = { package = "brotli", version = "9" }
+brotli_crate = { package = "brotli", version = "8" }
 zstd_crate = { package = "zstd", version = "0.14" }
 doc-comment = "0.3"
 futures-util = { version = "0.3.28", default-features = false, features = ["std", "alloc"] }

@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 pub(crate) use aws_lc_rs as ring_like;
 use pki_types::PrivateKeyDer;
 use webpki::aws_lc_rs as webpki_algs;
+use zeroize::Zeroizing;
 
 use crate::crypto::{CryptoProvider, KeyProvider, SecureRandom, SupportedKxGroup};
 use crate::enums::SignatureScheme;
@@ -86,7 +87,7 @@ impl KeyProvider for AwsLcRs {
         &self,
         key_der: PrivateKeyDer<'static>,
     ) -> Result<Arc<dyn SigningKey>, Error> {
-        sign::any_supported_type(&key_der)
+        sign::any_supported_type(&Zeroizing::new(key_der))
     }
 
     fn fips(&self) -> bool {
@@ -176,91 +177,6 @@ static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms
         webpki_algs::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
         webpki_algs::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
         webpki_algs::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
-    ],
-    mapping: &[
-        // Note: for TLS1.2 the curve is not fixed by SignatureScheme. For TLS1.3 it is.
-        (
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            &[
-                webpki_algs::ECDSA_P384_SHA384,
-                webpki_algs::ECDSA_P256_SHA384,
-                webpki_algs::ECDSA_P521_SHA384,
-            ],
-        ),
-        (
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            &[
-                webpki_algs::ECDSA_P256_SHA256,
-                webpki_algs::ECDSA_P384_SHA256,
-                webpki_algs::ECDSA_P521_SHA256,
-            ],
-        ),
-        (
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            &[
-                webpki_algs::ECDSA_P521_SHA512,
-                webpki_algs::ECDSA_P384_SHA512,
-                webpki_algs::ECDSA_P256_SHA512,
-            ],
-        ),
-        (SignatureScheme::ED25519, &[webpki_algs::ED25519]),
-        (
-            SignatureScheme::RSA_PSS_SHA512,
-            &[webpki_algs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY],
-        ),
-        (
-            SignatureScheme::RSA_PSS_SHA384,
-            &[webpki_algs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
-        ),
-        (
-            SignatureScheme::RSA_PSS_SHA256,
-            &[webpki_algs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY],
-        ),
-        (
-            SignatureScheme::RSA_PKCS1_SHA512,
-            &[webpki_algs::RSA_PKCS1_2048_8192_SHA512],
-        ),
-        (
-            SignatureScheme::RSA_PKCS1_SHA384,
-            &[webpki_algs::RSA_PKCS1_2048_8192_SHA384],
-        ),
-        (
-            SignatureScheme::RSA_PKCS1_SHA256,
-            &[webpki_algs::RSA_PKCS1_2048_8192_SHA256],
-        ),
-    ],
-};
-
-/// [`SUPPORTED_SIG_ALGS`] plus the experimental ML-DSA schemes
-/// (mldsa44/65/87, TLS 0x0904/0x0905/0x0906).
-///
-/// Use only as the verification set for profiles that actually advertise
-/// ML-DSA in the ClientHello (Chrome/Edge 150+, Opera 134+). Applying it
-/// unconditionally would let a client accept a signature scheme it never
-/// offered. The lists are deliberately separate so the default provider stays
-/// ML-DSA-free; keep them in sync with [`SUPPORTED_SIG_ALGS`].
-#[cfg(feature = "ml-dsa")]
-pub static SUPPORTED_SIG_ALGS_WITH_MLDSA: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-    all: &[
-        webpki_algs::ECDSA_P256_SHA256,
-        webpki_algs::ECDSA_P256_SHA384,
-        webpki_algs::ECDSA_P256_SHA512,
-        webpki_algs::ECDSA_P384_SHA256,
-        webpki_algs::ECDSA_P384_SHA384,
-        webpki_algs::ECDSA_P384_SHA512,
-        webpki_algs::ECDSA_P521_SHA256,
-        webpki_algs::ECDSA_P521_SHA384,
-        webpki_algs::ECDSA_P521_SHA512,
-        webpki_algs::ED25519,
-        webpki_algs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
-        webpki_algs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
-        webpki_algs::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
-        webpki_algs::RSA_PKCS1_2048_8192_SHA256,
-        webpki_algs::RSA_PKCS1_2048_8192_SHA384,
-        webpki_algs::RSA_PKCS1_2048_8192_SHA512,
-        webpki_algs::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
-        webpki_algs::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
-        webpki_algs::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
         webpki_algs::ML_DSA_44,
         webpki_algs::ML_DSA_65,
         webpki_algs::ML_DSA_87,
@@ -328,19 +244,21 @@ pub static SUPPORTED_SIG_ALGS_WITH_MLDSA: WebPkiSupportedAlgorithms = WebPkiSupp
 /// [`DEFAULT_KX_GROUPS`] is provided as an array of this provider's defaults.
 pub mod kx_group {
     pub use super::kx::{SECP256R1, SECP384R1, X25519};
-    pub use super::pq::{MLKEM768, SECP256R1MLKEM768, X25519MLKEM768};
+    pub use super::pq::{MLKEM768, MLKEM1024, SECP256R1MLKEM768, X25519MLKEM768};
 }
 
 /// A list of the default key exchange groups supported by this provider.
 ///
 /// This does not contain MLKEM768; by default MLKEM768 is only offered
-/// in hybrid with X25519 when the prefer-post-quantum feature is enabled.
+/// in hybrid with X25519.
 pub static DEFAULT_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
     #[cfg(feature = "prefer-post-quantum")]
     kx_group::X25519MLKEM768,
     kx_group::X25519,
     kx_group::SECP256R1,
     kx_group::SECP384R1,
+    #[cfg(not(feature = "prefer-post-quantum"))]
+    kx_group::X25519MLKEM768,
 ];
 
 /// A list of all the key exchange groups supported by this provider.
@@ -357,6 +275,7 @@ pub static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
     #[cfg(not(feature = "prefer-post-quantum"))]
     kx_group::SECP256R1MLKEM768,
     kx_group::MLKEM768,
+    kx_group::MLKEM1024,
 ];
 
 #[cfg(feature = "std")]
@@ -400,7 +319,11 @@ mod tests {
     #[cfg(feature = "fips")]
     #[test]
     fn default_suites_are_fips() {
-        assert!(super::DEFAULT_CIPHER_SUITES.iter().all(|scs| scs.fips()));
+        assert!(
+            super::DEFAULT_CIPHER_SUITES
+                .iter()
+                .all(|scs| scs.fips())
+        );
     }
 
     #[cfg(not(feature = "fips"))]
@@ -418,7 +341,9 @@ mod tests {
                 .iter()
                 .map(|alg| {
                     (
-                        alg.public_key_alg_id().as_ref().to_vec(),
+                        alg.public_key_alg_id()
+                            .as_ref()
+                            .to_vec(),
                         alg.signature_alg_id().as_ref().to_vec(),
                     )
                 })
@@ -426,39 +351,5 @@ mod tests {
                 .len(),
             super::SUPPORTED_SIG_ALGS.all.len(),
         );
-    }
-
-    /// The ML-DSA set is a strict superset of the base set; the base set never
-    /// contains ML-DSA.
-    #[cfg(feature = "ml-dsa")]
-    #[test]
-    fn mldsa_sig_algs_is_superset_of_base() {
-        use crate::enums::SignatureScheme;
-
-        let base = &super::SUPPORTED_SIG_ALGS;
-        let mldsa = &super::SUPPORTED_SIG_ALGS_WITH_MLDSA;
-
-        assert!(base
-            .all
-            .iter()
-            .all(|alg| mldsa.all.iter().any(|b| std::ptr::eq(*b, *alg))));
-        assert!(!base
-            .all
-            .iter()
-            .any(|alg| alg.public_key_alg_id().as_ref() == pki_types::alg_id::ML_DSA_44.as_ref()));
-
-        let base_schemes = base.supported_schemes();
-        let mldsa_schemes = mldsa.supported_schemes();
-        for s in [
-            SignatureScheme::ML_DSA_44,
-            SignatureScheme::ML_DSA_65,
-            SignatureScheme::ML_DSA_87,
-        ] {
-            assert!(
-                !base_schemes.contains(&s),
-                "base SUPPORTED_SIG_ALGS must not advertise {s:?}"
-            );
-            assert!(mldsa_schemes.contains(&s), "MLDSA set must advertise {s:?}");
-        }
     }
 }

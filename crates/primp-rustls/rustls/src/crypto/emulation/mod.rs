@@ -3,9 +3,9 @@
 //! This module provides pre-defined cipher suite lists and signature algorithm lists
 //! for emulating various browsers' TLS fingerprints.
 
-use crate::msgs::enums::NamedGroup;
 use crate::CipherSuite;
 use crate::SignatureScheme;
+use crate::msgs::enums::NamedGroup;
 
 /// Pre-defined cipher suite lists for browser emulation
 #[cfg(feature = "impersonate")]
@@ -22,30 +22,6 @@ pub mod cipher_suites {
         CipherSuite::TLS13_AES_256_GCM_SHA384,
         CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
         // TLS 1.2 suites
-        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-        CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-        CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-        CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-        CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-        CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
-        CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
-        CipherSuite::TLS_RSA_WITH_AES_128_GCM_SHA256,
-        CipherSuite::TLS_RSA_WITH_AES_256_GCM_SHA384,
-        CipherSuite::TLS_RSA_WITH_AES_128_CBC_SHA,
-        CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA,
-    ];
-
-    /// Chrome's TLS 1.3 cipher suite list
-    pub const CHROME_TLS13: &[CipherSuite] = &[
-        CipherSuite::TLS13_AES_128_GCM_SHA256,
-        CipherSuite::TLS13_AES_256_GCM_SHA384,
-        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-    ];
-
-    /// Chrome's TLS 1.2 cipher suite list
-    /// 12 cipher suites (matching Chrome 151)
-    pub const CHROME_TLS12: &[CipherSuite] = &[
         CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
@@ -218,14 +194,6 @@ pub mod named_groups {
         NamedGroup::secp384r1,
     ];
 
-    /// Chrome's named group list without GREASE (for reference)
-    pub const CHROME_NO_GREASE: &[NamedGroup] = &[
-        NamedGroup::X25519MLKEM768,
-        NamedGroup::X25519,
-        NamedGroup::secp256r1,
-        NamedGroup::secp384r1,
-    ];
-
     /// Safari's default named group list (includes X25519MLKEM768 for compatibility)
     pub const SAFARI: &[NamedGroup] = &[
         NamedGroup::X25519MLKEM768,
@@ -266,23 +234,11 @@ pub mod extension_order {
     /// Chrome's extension order seed (for ja4=t13d1516h2_8daaf6152771_d8a2da3f94cd)
     pub const CHROME: u16 = 0x8daau16;
 
-    /// Safari's extension order seed (13 extensions)
-    /// Produces ja4=t13d2013h2_a09f3c656075_7f0f34a4126d
-    pub const SAFARI: u16 = 0x6560u16;
-
     /// Firefox's typical extension order seed
     pub const FIREFOX: u16 = 0x9abcu16;
 
     /// Edge's extension order seed (same as Chrome)
     pub const EDGE: u16 = CHROME;
-
-    /// Opera's extension order seed (VESTIGIAL — do not use).
-    /// NOTE: `imp/opera/mod.rs::new_opera_emulator` intentionally reuses
-    /// `CHROME` (0x8daa) instead — every real Opera capture has the SAME JA4
-    /// extension-order hash as Chrome, so switching Opera to this seed would
-    /// produce a JA4 matching no real browser. Kept only because it is
-    /// referenced by tests/comments; dead code.
-    pub const OPERA: u16 = 0x0271u16;
 
     /// Safari 18.5's extension order seed (13 extensions)
     /// Produces ja4=t13d2014h2_a09f3c656075_e42f34c56612

@@ -7,13 +7,13 @@ use std::io;
 
 use kernel::KernelConnection;
 
-use crate::common_state::{CommonState, Context, IoState, State, DEFAULT_BUFFER_LIMIT};
+use crate::common_state::{CommonState, Context, DEFAULT_BUFFER_LIMIT, IoState, State};
 use crate::enums::{AlertDescription, ContentType, ProtocolVersion};
 use crate::error::{Error, PeerMisbehaved};
 use crate::log::trace;
+use crate::msgs::deframer::DeframerIter;
 use crate::msgs::deframer::buffers::{BufferProgress, DeframerVecBuffer, Delocator, Locator};
 use crate::msgs::deframer::handshake::HandshakeDeframer;
-use crate::msgs::deframer::DeframerIter;
 use crate::msgs::handshake::Random;
 use crate::msgs::message::{InboundPlainMessage, Message, MessagePayload};
 use crate::record_layer::Decrypted;
@@ -31,12 +31,12 @@ mod connection {
     use core::ops::{Deref, DerefMut};
     use std::io::{self, BufRead, Read};
 
+    use crate::ConnectionCommon;
     use crate::common_state::{CommonState, IoState};
     use crate::error::Error;
     use crate::msgs::message::OutboundChunks;
     use crate::suites::ExtractedSecrets;
     use crate::vecbuf::ChunkVecBuffer;
-    use crate::ConnectionCommon;
 
     /// A client or server connection.
     #[derive(Debug)]
@@ -236,7 +236,8 @@ mod connection {
                 return Ok(len);
             }
 
-            self.check_no_bytes_state().map(|()| len)
+            self.check_no_bytes_state()
+                .map(|()| len)
         }
 
         /// Obtain plaintext data received from the peer over this TLS connection.
@@ -263,7 +264,8 @@ mod connection {
         #[cfg(read_buf)]
         fn read_buf(&mut self, mut cursor: core::io::BorrowedCursor<'_, u8>) -> io::Result<()> {
             let before = cursor.written();
-            self.received_plaintext.read_buf(cursor.reborrow())?;
+            self.received_plaintext
+                .read_buf(cursor.reborrow())?;
             let len = cursor.written() - before;
             if len > 0 || cursor.capacity() == 0 {
                 return Ok(());
@@ -292,12 +294,12 @@ mod connection {
         }
 
         fn consume(&mut self, amt: usize) {
-            self.received_plaintext.consume_first_chunk(amt)
+            self.received_plaintext
+                .consume_first_chunk(amt)
         }
     }
 
-    const UNEXPECTED_EOF_MESSAGE: &str =
-        "peer closed connection without sending TLS close_notify: \
+    const UNEXPECTED_EOF_MESSAGE: &str = "peer closed connection without sending TLS close_notify: \
 https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof";
 
     /// A structure that implements [`std::io::Write`] for writing plaintext.
@@ -365,7 +367,10 @@ https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof"
                 0 => return Ok(0),
                 1 => OutboundChunks::Single(bufs[0].deref()),
                 _ => {
-                    payload_owner = bufs.iter().map(|io_slice| io_slice.deref()).collect();
+                    payload_owner = bufs
+                        .iter()
+                        .map(|io_slice| io_slice.deref())
+                        .collect();
 
                     OutboundChunks::new(&payload_owner)
                 }
@@ -458,7 +463,8 @@ impl<Data> ConnectionCommon<Data> {
         label: &[u8],
         context: Option<&[u8]>,
     ) -> Result<T, Error> {
-        self.core.export_keying_material(output, label, context)
+        self.core
+            .export_keying_material(output, label, context)
     }
 
     /// Extract secrets, so they can be used when configuring kTLS, for example.
@@ -716,7 +722,8 @@ impl<Data> ConnectionCommon<Data> {
 
         match res? {
             Some(Ok(msg)) => {
-                self.deframer_buffer.discard(buffer_progress.take_discard());
+                self.deframer_buffer
+                    .discard(buffer_progress.take_discard());
                 Ok(Some(msg))
             }
             Some(Err(err)) => Err(self.send_fatal_alert(AlertDescription::DecodeError, err)),
@@ -913,7 +920,10 @@ impl<Data> ConnectionCore<Data> {
                 }
             }
 
-            if self.common_state.has_received_close_notify {
+            if self
+                .common_state
+                .has_received_close_notify
+            {
                 // "Any data received after a closure alert has been received MUST be ignored."
                 // -- <https://datatracker.ietf.org/doc/html/rfc8446#section-6.1>
                 // This is data that has already been accepted in `read_tls`.
@@ -949,13 +959,16 @@ impl<Data> ConnectionCore<Data> {
         buffer: &'b mut [u8],
         buffer_progress: &mut BufferProgress,
     ) -> Option<InboundPlainMessage<'b>> {
-        self.hs_deframer
+        let message = self
+            .hs_deframer
             .iter(buffer)
             .next()
             .map(|(message, discard)| {
                 buffer_progress.add_discard(discard);
                 message
-            })
+            });
+        self.common_state.aligned_handshake = self.hs_deframer.is_aligned();
+        message
     }
 
     fn process_more_input<'b>(
@@ -992,7 +1005,10 @@ impl<Data> ConnectionCore<Data> {
                     // * The payload size is indicative of a plaintext alert message.
                     ContentType::Alert
                         if version_is_tls13
-                            && !self.common_state.record_layer.has_decrypted()
+                            && !self
+                                .common_state
+                                .record_layer
+                                .has_decrypted()
                             && message.payload.len() <= 2 =>
                     {
                         true
@@ -1005,7 +1021,11 @@ impl<Data> ConnectionCore<Data> {
                     break (message.into_plain_message(), iter.bytes_consumed());
                 }
 
-                let message = match self.common_state.record_layer.decrypt_incoming(message) {
+                let message = match self
+                    .common_state
+                    .record_layer
+                    .decrypt_incoming(message)
+                {
                     // failed decryption during trial decryption is not allowed to be
                     // interleaved with partial handshake data.
                     Ok(None) if !self.hs_deframer.is_aligned() => {
@@ -1082,7 +1102,9 @@ impl<Data> ConnectionCore<Data> {
 
             if self.hs_deframer.has_message_ready() {
                 // trial decryption finishes with the first handshake message after it started.
-                self.common_state.record_layer.finish_trial_decryption();
+                self.common_state
+                    .record_layer
+                    .finish_trial_decryption();
 
                 return Ok(self.take_handshake_message(buffer, buffer_progress));
             }
@@ -1123,7 +1145,9 @@ impl<Data> ConnectionCore<Data> {
     ) -> Result<Box<dyn State<Data>>, Error> {
         // Drop CCS messages during handshake in TLS1.3
         if msg.typ == ContentType::ChangeCipherSpec
-            && !self.common_state.may_receive_application_data
+            && !self
+                .common_state
+                .may_receive_application_data
             && self.common_state.is_tls13()
         {
             if !msg.is_valid_ccs() {
@@ -1136,7 +1160,8 @@ impl<Data> ConnectionCore<Data> {
                 ));
             }
 
-            self.common_state.received_tls13_change_cipher_spec()?;
+            self.common_state
+                .received_tls13_change_cipher_spec()?;
             trace!("Dropping CCS");
             return Ok(state);
         }
@@ -1162,13 +1187,18 @@ impl<Data> ConnectionCore<Data> {
     }
 
     pub(crate) fn dangerous_extract_secrets(self) -> Result<ExtractedSecrets, Error> {
-        Ok(self.dangerous_into_kernel_connection()?.0)
+        Ok(self
+            .dangerous_into_kernel_connection()?
+            .0)
     }
 
     pub(crate) fn dangerous_into_kernel_connection(
         self,
     ) -> Result<(ExtractedSecrets, KernelConnection<Data>), Error> {
-        if !self.common_state.enable_secret_extraction {
+        if !self
+            .common_state
+            .enable_secret_extraction
+        {
             return Err(Error::General("Secret extraction is disabled".into()));
         }
 
@@ -1176,7 +1206,11 @@ impl<Data> ConnectionCore<Data> {
             return Err(Error::HandshakeNotComplete);
         }
 
-        if !self.common_state.sendable_tls.is_empty() {
+        if !self
+            .common_state
+            .sendable_tls
+            .is_empty()
+        {
             return Err(Error::General(
                 "cannot convert into an KernelConnection while there are still buffered TLS records to send"
                     .into()
@@ -1220,7 +1254,11 @@ impl<Data> ConnectionCore<Data> {
 
     /// Trigger a `refresh_traffic_keys` if required by `CommonState`.
     fn maybe_refresh_traffic_keys(&mut self) {
-        if mem::take(&mut self.common_state.refresh_traffic_keys_pending) {
+        if mem::take(
+            &mut self
+                .common_state
+                .refresh_traffic_keys_pending,
+        ) {
             let _ = self.refresh_traffic_keys();
         }
     }

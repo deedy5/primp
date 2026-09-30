@@ -9,6 +9,8 @@ use pki_types::ServerName;
 #[cfg(feature = "tls12")]
 use super::tls12;
 use super::{ResolvesClientCert, Tls12Resumption};
+use crate::NamedGroup;
+use crate::SupportedCipherSuite;
 #[cfg(feature = "logging")]
 use crate::bs_debug;
 use crate::check::inappropriate_handshake_message;
@@ -17,7 +19,7 @@ use crate::client::client_conn::ClientConnectionData;
 use crate::client::client_emulator::{BrowserEmulator, BrowserType};
 use crate::client::common::ClientHelloDetails;
 use crate::client::ech::EchState;
-use crate::client::{tls13, ClientConfig, EchMode, EchStatus};
+use crate::client::{ClientConfig, EchMode, EchStatus, tls13};
 use crate::common_state::{CommonState, HandshakeKind, KxState, State};
 use crate::conn::ConnectionRandoms;
 use crate::crypto::{ActiveKeyExchange, KeyExchangeAlgorithm};
@@ -32,7 +34,7 @@ use crate::hash_hs::HandshakeHashBuffer;
 use crate::log::{debug, trace, warn};
 use crate::msgs::base::Payload;
 #[cfg(feature = "impersonate")]
-use crate::msgs::base::{PayloadU16, PayloadU8};
+use crate::msgs::base::{PayloadU8, PayloadU16};
 use crate::msgs::enums::{Compression, ExtensionType};
 use crate::msgs::handshake::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
@@ -46,8 +48,6 @@ use crate::msgs::persist;
 use crate::sync::Arc;
 use crate::tls13::key_schedule::KeyScheduleEarly;
 use crate::verify::ServerCertVerifier;
-use crate::NamedGroup;
-use crate::SupportedCipherSuite;
 
 /// Generate 4 distinct GREASE values (0x?A?A) from TLS client_random bytes.
 /// Real Chrome uses distinct values per position (RFC 8701).
@@ -731,7 +731,10 @@ impl ClientHelloInput {
         }
 
         let hello = ClientHelloDetails::new(
-            extra_exts.protocols.clone().unwrap_or_default(),
+            extra_exts
+                .protocols
+                .clone()
+                .unwrap_or_default(),
             extension_order_seed,
         );
 
@@ -754,7 +757,11 @@ impl ClientHelloInput {
         cx: &mut ClientContext<'_>,
     ) -> NextStateOrError<'static> {
         let mut transcript_buffer = HandshakeHashBuffer::new();
-        if self.config.client_auth_cert_resolver.has_certs() {
+        if self
+            .config
+            .client_auth_cert_resolver
+            .has_certs()
+        {
             transcript_buffer.set_client_auth_enabled();
         }
 
@@ -809,7 +816,10 @@ fn intersect_sig_schemes_fips(
 /// Groups contain only GREASE?
 #[cfg(feature = "impersonate")]
 fn named_groups_degenerate(groups: &[NamedGroup]) -> bool {
-    !groups.is_empty() && groups.iter().all(|g| *g == NamedGroup::GREASE)
+    !groups.is_empty()
+        && groups
+            .iter()
+            .all(|g| *g == NamedGroup::GREASE)
 }
 
 /// Needs FIPS fallback (empty/GREASE-only)?
@@ -1012,12 +1022,7 @@ fn emit_client_hello_for_retry(
         .provider
         .kx_groups
         .iter()
-        .filter(|skxg| {
-            if config.provider.fips() && !skxg.fips() {
-                return false;
-            }
-            supported_versions.any(|v| skxg.usable_for_version(v))
-        })
+        .filter(|skxg| supported_versions.any(|v| skxg.usable_for_version(v)))
         .map(|skxg| skxg.name())
         .collect();
 
@@ -1064,16 +1069,26 @@ fn emit_client_hello_for_retry(
                         // Intersect impersonated list with FIPS-approved verifier
                         // schemes; otherwise we'd advertise ML-DSA etc. that we
                         // then refuse to verify. Never empty (see helper).
-                        let allowed = config.verifier.supported_verify_schemes();
+                        let allowed = config
+                            .verifier
+                            .supported_verify_schemes();
                         intersect_sig_schemes_fips(schemes, &allowed)
                     } else {
                         schemes.to_vec()
                     }
                 })
-                .unwrap_or_else(|| config.verifier.supported_verify_schemes()),
+                .unwrap_or_else(|| {
+                    config
+                        .verifier
+                        .supported_verify_schemes()
+                }),
         ),
         #[cfg(not(feature = "impersonate"))]
-        signature_schemes: Some(config.verifier.supported_verify_schemes()),
+        signature_schemes: Some(
+            config
+                .verifier
+                .supported_verify_schemes(),
+        ),
         extended_master_secret_request: Some(()),
         certificate_status_request: Some(CertificateStatusRequest::build_ocsp()),
         protocols: extra_exts.protocols.clone(),
@@ -1190,15 +1205,27 @@ fn emit_client_hello_for_retry(
                         .push((ExtensionType::Unknown(0x0015), Payload::empty()));
                 }
 
-                exts.contiguous_extensions.extend_from_slice(&[
-                    ExtensionType::ExtendedMasterSecret, // 0x0017
-                    ExtensionType::CompressCertificate,  // 0x001b - Cert compression
-                    ExtensionType::SupportedVersions,    // 0x002b
-                    ExtensionType::PSKKeyExchangeModes,  // 0x002d
-                    ExtensionType::KeyShare,             // 0x0033
-                    ExtensionType::RenegotiationInfo,    // 0xff01 - Renegotiation info
-                ]);
+                exts.contiguous_extensions
+                    .extend_from_slice(&[
+                        ExtensionType::ExtendedMasterSecret, // 0x0017
+                        ExtensionType::CompressCertificate,  // 0x001b - Cert compression
+                        ExtensionType::SupportedVersions,    // 0x002b
+                        ExtensionType::PSKKeyExchangeModes,  // 0x002d
+                        ExtensionType::KeyShare,             // 0x0033
+                        ExtensionType::RenegotiationInfo,    // 0xff01 - Renegotiation info
+                    ]);
             }
+        }
+    }
+
+    if !config
+        .crypto_provider()
+        .cipher_suites
+        .iter()
+        .any(|cs| cs.tls13().is_some())
+    {
+        if let Some(schemes) = &mut exts.signature_schemes {
+            schemes.retain(|scheme| scheme.algorithm().is_some());
         }
     }
 
@@ -1258,7 +1285,11 @@ fn emit_client_hello_for_retry(
                 .map(|rr| rr.key_share.is_some())
                 .unwrap_or_default()
         {
-            if let Some(ng) = exts.named_groups.as_ref().and_then(|ngs| ngs.first()) {
+            if let Some(ng) = exts
+                .named_groups
+                .as_ref()
+                .and_then(|ngs| ngs.first())
+            {
                 if let NamedGroup::Unknown(_grease_val) = ng {
                     // BoringSSL uses a fixed key value of 0, not random
                     shares.insert(0, KeyShareEntry::new(*ng, &[0u8][..]));
@@ -1275,13 +1306,17 @@ fn emit_client_hello_for_retry(
             // algorithm is also supported separately by our provider for this version
             // (`find_kx_group` looks that up).
             #[cfg(feature = "impersonate")]
-            let hybrid_group = key_share.hybrid_component().map(|(g, _)| g);
+            let hybrid_group = key_share
+                .hybrid_component()
+                .map(|(g, _)| g);
             if let Some((component_group, component_share)) =
-                key_share.hybrid_component().filter(|(group, _)| {
-                    config
-                        .find_kx_group(*group, ProtocolVersion::TLSv1_3)
-                        .is_some()
-                })
+                key_share
+                    .hybrid_component()
+                    .filter(|(group, _)| {
+                        config
+                            .find_kx_group(*group, ProtocolVersion::TLSv1_3)
+                            .is_some()
+                    })
             {
                 shares.push(KeyShareEntry::new(component_group, component_share));
             }
@@ -1369,11 +1404,17 @@ fn emit_client_hello_for_retry(
             false
         };
 
-    if config.client_auth_cert_resolver.only_raw_public_keys() {
+    if config
+        .client_auth_cert_resolver
+        .only_raw_public_keys()
+    {
         exts.client_certificate_types = Some(vec![CertificateType::RawPublicKey]);
     }
 
-    if config.verifier.requires_raw_public_keys() {
+    if config
+        .verifier
+        .requires_raw_public_keys()
+    {
         exts.server_certificate_types = Some(vec![CertificateType::RawPublicKey]);
     }
 
@@ -1473,10 +1514,9 @@ fn emit_client_hello_for_retry(
     #[cfg(feature = "impersonate")]
     if let Some(be) = config.browser_emulation.as_ref() {
         if let Some(order) = emulator_extension_order(be) {
-            exts.contiguous_extensions = order;
             // The GREASE placeholders are at the first/last positions in the
             // returned order, so no trailing-GREASE splitting is needed.
-            exts.ech_before_trailing_grease = false;
+            exts.contiguous_extensions = order;
         }
     }
 
@@ -1519,14 +1559,17 @@ fn emit_client_hello_for_retry(
         extensions: exts,
     };
 
-    let ech_grease_ext = config.ech_mode.as_ref().and_then(|mode| match mode {
-        EchMode::Grease(cfg) => Some(cfg.grease_ext(
-            config.provider.secure_random,
-            input.server_name.clone(),
-            &chp_payload,
-        )),
-        _ => None,
-    });
+    let ech_grease_ext = config
+        .ech_mode
+        .as_ref()
+        .and_then(|mode| match mode {
+            EchMode::Grease(cfg) => Some(cfg.grease_ext(
+                config.provider.secure_random,
+                input.server_name.clone(),
+                &chp_payload,
+            )),
+            _ => None,
+        });
 
     match (cx.data.ech_status, &mut ech_state) {
         // If we haven't offered ECH, or have offered ECH but got a non-rejecting HRR, then
@@ -1536,7 +1579,9 @@ fn emit_client_hello_for_retry(
             chp_payload = ech_state.ech_hello(chp_payload, retryreq, &tls13_session)?;
             cx.data.ech_status = EchStatus::Offered;
             // Store the ECH extension in case we need to carry it forward in a subsequent hello.
-            input.prev_ech_ext = chp_payload.encrypted_client_hello.clone();
+            input.prev_ech_ext = chp_payload
+                .encrypted_client_hello
+                .clone();
         }
         // If we haven't offered ECH, and have no ECH state, then consider whether to use GREASE
         // ECH.
@@ -1689,9 +1734,7 @@ fn prepare_resumption<'a>(
             let is_safari = config
                 .browser_emulation
                 .as_ref()
-                .map(|be| &be.browser_type)
-                .filter(|bt| matches!(bt, BrowserType::Safari))
-                .is_some();
+                .is_some_and(|be| be.is_safari());
 
             #[cfg(not(feature = "impersonate"))]
             let is_safari = false;
@@ -1785,7 +1828,9 @@ pub(super) fn process_server_cert_type_extension(
 ) -> Result<Option<(ExtensionType, CertificateType)>, Error> {
     process_cert_type_extension(
         common,
-        config.verifier.requires_raw_public_keys(),
+        config
+            .verifier
+            .requires_raw_public_keys(),
         server_cert_extension.copied(),
         ExtensionType::ServerCertificateType,
     )
@@ -1798,7 +1843,9 @@ pub(super) fn process_client_cert_type_extension(
 ) -> Result<Option<(ExtensionType, CertificateType)>, Error> {
     process_cert_type_extension(
         common,
-        config.client_auth_cert_resolver.only_raw_public_keys(),
+        config
+            .client_auth_cert_resolver
+            .only_raw_public_keys(),
         client_cert_extension.copied(),
         ExtensionType::ClientCertificateType,
     )
@@ -1888,7 +1935,10 @@ impl State<ClientConnectionData> for ExpectServerHello {
             process_alpn_protocol(
                 cx.common,
                 &self.input.hello.alpn_protocols,
-                server_hello.selected_protocol.as_ref().map(|s| s.as_ref()),
+                server_hello
+                    .selected_protocol
+                    .as_ref()
+                    .map(|s| s.as_ref()),
                 self.input.config.check_selected_alpn,
             )?;
         }
@@ -1986,7 +2036,9 @@ impl State<ClientConnectionData> for ExpectServerHello {
         }
 
         // Start our handshake hash, and input the server-hello.
-        let mut transcript = self.transcript_buffer.start_hash(suite.hash_provider());
+        let mut transcript = self
+            .transcript_buffer
+            .start_hash(suite.hash_provider());
         transcript.add_message(&m);
 
         let randoms = ConnectionRandoms::new(self.input.random, server_hello.random);
@@ -2164,7 +2216,10 @@ impl ExpectServerHelloOrHelloRetryRequest {
         };
 
         // This is the draft19 change where the transcript became a tree
-        let transcript = self.next.transcript_buffer.start_hash(cs.hash_provider());
+        let transcript = self
+            .next
+            .transcript_buffer
+            .start_hash(cs.hash_provider());
         let mut transcript_buffer = transcript.into_hrr_buffer();
         transcript_buffer.add_message(&m);
 
@@ -2220,7 +2275,9 @@ impl State<ClientConnectionData> for ExpectServerHelloOrHelloRetryRequest {
             MessagePayload::Handshake {
                 parsed: HandshakeMessagePayload(HandshakePayload::ServerHello(..)),
                 ..
-            } => self.into_expect_server_hello().handle(cx, m),
+            } => self
+                .into_expect_server_hello()
+                .handle(cx, m),
             MessagePayload::Handshake {
                 parsed: HandshakeMessagePayload(HandshakePayload::HelloRetryRequest(..)),
                 ..
@@ -2311,7 +2368,9 @@ impl ClientSessionValue {
 
         if let Some(resuming) = &found {
             if cx.common.is_quic() {
-                cx.common.quic.params = resuming.tls13().map(|v| v.quic_params());
+                cx.common.quic.params = resuming
+                    .tls13()
+                    .map(|v| v.quic_params());
             }
         }
 
@@ -2361,11 +2420,11 @@ impl Deref for ClientSessionValue {
 
 #[cfg(all(test, feature = "impersonate"))]
 mod tests {
+    use super::BrowserType;
     use super::choose_extension_order_seed;
     use super::named_groups_need_fips_fallback;
-    use super::BrowserType;
-    use crate::client::client_emulator::BrowserEmulator;
     use crate::client::ClientConfig;
+    use crate::client::client_emulator::BrowserEmulator;
     use crate::msgs::enums::NamedGroup;
     use crate::verify::{
         DigitallySignedStruct, HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
@@ -2378,32 +2437,40 @@ mod tests {
     #[test]
     fn cipher_fallback_selects_tls12_not_first() {
         use super::select_cipher_fallback;
-        use crate::crypto::aws_lc_rs::default_provider;
         use crate::CipherSuite;
         use crate::ProtocolVersion;
+        use crate::crypto::aws_lc_rs::default_provider;
         let provider = default_provider();
         let suites = &provider.cipher_suites;
         // Provider must offer both TLS 1.3 (first) and TLS 1.2, otherwise
         // the test cannot discriminate first() vs first-TLS1.2.
-        assert!(suites
-            .iter()
-            .any(|s| s.version().version == ProtocolVersion::TLSv1_3));
-        assert!(suites
-            .iter()
-            .any(|s| s.version().version == ProtocolVersion::TLSv1_2));
+        assert!(
+            suites
+                .iter()
+                .any(|s| s.version().version == ProtocolVersion::TLSv1_3)
+        );
+        assert!(
+            suites
+                .iter()
+                .any(|s| s.version().version == ProtocolVersion::TLSv1_2)
+        );
         // Unadvertised suite -> None (handshake must abort, not fallback).
-        assert!(select_cipher_fallback(
-            suites,
-            None,
-            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
-        )
-        .is_none());
-        assert!(select_cipher_fallback(
-            suites,
-            Some(&[]),
-            CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
-        )
-        .is_none());
+        assert!(
+            select_cipher_fallback(
+                suites,
+                None,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+            )
+            .is_none()
+        );
+        assert!(
+            select_cipher_fallback(
+                suites,
+                Some(&[]),
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+            )
+            .is_none()
+        );
         // Advertised legacy 128-bit CBC -> GCM 128 fallback (TLS 1.2).
         let advertised = [CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA];
         let fb = select_cipher_fallback(
@@ -2924,16 +2991,20 @@ mod tests {
         );
 
         // Firefox / Safari keep rustls' default ordering.
-        assert!(emulator_extension_order(&BrowserEmulator::new(
-            BrowserType::Firefox,
-            BrowserVersion::new(140, 0, 0),
-        ))
-        .is_none());
-        assert!(emulator_extension_order(&BrowserEmulator::new(
-            BrowserType::Safari,
-            BrowserVersion::new(18, 5, 0),
-        ))
-        .is_none());
+        assert!(
+            emulator_extension_order(&BrowserEmulator::new(
+                BrowserType::Firefox,
+                BrowserVersion::new(140, 0, 0),
+            ))
+            .is_none()
+        );
+        assert!(
+            emulator_extension_order(&BrowserEmulator::new(
+                BrowserType::Safari,
+                BrowserVersion::new(18, 5, 0),
+            ))
+            .is_none()
+        );
 
         let chrome153 = emulator_extension_order(&BrowserEmulator::new(
             BrowserType::Chrome,

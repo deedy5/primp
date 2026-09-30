@@ -1217,6 +1217,12 @@ impl ClientBuilder {
     }
 
     /// Sets the browser to impersonate.
+    ///
+    /// Impersonated clients always use the aws-lc-rs crypto provider, ignoring
+    /// any provider installed via `CryptoProvider::install_default`: the profile's
+    /// advertised algorithms and the verifier's set must match, or a conforming
+    /// server can pick an offered scheme the verifier rejects. Impersonation is
+    /// therefore not FIPS-compatible.
     pub fn impersonate(mut self, version: crate::imp::Impersonate) -> Self {
         self.config.impersonate = Some(version);
         self

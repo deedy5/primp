@@ -28,6 +28,7 @@ jobs:
       - run: cargo check
       - run: cargo clippy -- -D warnings
       - run: cargo test
+      - run: cargo test -p primp --lib
 
   linux:
     needs: [rust]
