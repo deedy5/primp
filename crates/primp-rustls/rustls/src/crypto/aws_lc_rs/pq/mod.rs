@@ -1,8 +1,8 @@
 use aws_lc_rs::kem;
 
+use crate::crypto::SupportedKxGroup;
 use crate::crypto::aws_lc_rs::kx_group;
 use crate::crypto::aws_lc_rs::pq::mlkem::MlKem;
-use crate::crypto::SupportedKxGroup;
 use crate::{Error, NamedGroup, PeerMisbehaved};
 
 mod hybrid;
@@ -49,8 +49,7 @@ pub static MLKEM768: &dyn SupportedKxGroup = &MlKem {
 /// This is the [MLKEM] key encapsulation mechanism in NIST with security category 5.
 ///
 /// [MLKEM]: https://datatracker.ietf.org/doc/draft-ietf-tls-mlkem
-#[allow(dead_code)]
-pub(crate) static MLKEM1024: &dyn SupportedKxGroup = &MlKem {
+pub static MLKEM1024: &dyn SupportedKxGroup = &MlKem {
     alg: &kem::ML_KEM_1024,
     group: NamedGroup::MLKEM1024,
 };

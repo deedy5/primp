@@ -5,20 +5,37 @@
 use std::fmt::Debug;
 use std::io::{self, BufRead, IoSlice, Read, Write};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fmt, mem};
 
+#[cfg(feature = "aws_lc_rs")]
+use pki_types::PrivateKeyDer;
 use pki_types::{CertificateDer, IpAddr, ServerName, UnixTime};
-use rustls::client::{
-    verify_server_cert_signed_by_trust_anchor, ResolvesClientCert, Resumption, TicketRequest,
+use rcgen::{
+    CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
+use rustls::client::{
+    ResolvesClientCert, Resumption, TicketRequest, verify_server_cert_signed_by_trust_anchor,
+};
+use rustls::crypto::cipher::{AeadKey, InboundOpaqueMessage, Iv};
+use rustls::crypto::tls13::{HkdfExpander, OkmBlock, expand};
 use rustls::crypto::{ActiveKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup};
 use rustls::internal::msgs::base::Payload;
 use rustls::internal::msgs::codec::Codec;
 use rustls::internal::msgs::enums::{AlertLevel, ExtensionType};
 use rustls::internal::msgs::message::{Message, MessagePayload, PlainMessage};
-use rustls::server::{CertificateType, ClientHello, ParsedCertificate, ResolvesServerCert};
+use rustls::server::{
+    Acceptor, CertificateType, ClientHello, ParsedCertificate, ResolvesServerCert,
+};
+use rustls::{
+    AlertDescription, CertificateError, CipherSuite, ClientConfig, ClientConnection,
+    ConnectionCommon, ConnectionTrafficSecrets, ContentType, DistinguishedName, Error,
+    ExtendedKeyPurpose, HandshakeKind, HandshakeType, InconsistentKeys, InvalidMessage, KeyLog,
+    NamedGroup, PeerIncompatible, PeerMisbehaved, ProtocolVersion, RootCertStore, ServerConfig,
+    ServerConnection, SideData, SignatureScheme, Stream, StreamOwned, SupportedCipherSuite,
+    SupportedProtocolVersion, sign,
+};
 #[cfg(feature = "aws_lc_rs")]
 use rustls::{
     client::{EchConfig, EchGreaseConfig, EchMode},
@@ -28,14 +45,6 @@ use rustls::{
         EchConfigContents, EchConfigPayload, HpkeKeyConfig, HpkeSymmetricCipherSuite,
     },
     pki_types::{DnsName, EchConfigListBytes},
-};
-use rustls::{
-    sign, AlertDescription, CertificateError, CipherSuite, ClientConfig, ClientConnection,
-    ConnectionCommon, ConnectionTrafficSecrets, ContentType, DistinguishedName, Error,
-    ExtendedKeyPurpose, HandshakeKind, HandshakeType, InconsistentKeys, InvalidMessage, KeyLog,
-    NamedGroup, PeerIncompatible, PeerMisbehaved, ProtocolVersion, RootCertStore, ServerConfig,
-    ServerConnection, SideData, SignatureScheme, Stream, StreamOwned, SupportedCipherSuite,
-    SupportedProtocolVersion,
 };
 use webpki::anchor_from_trusted_cert;
 
@@ -174,7 +183,9 @@ fn alpn_test_error(
     for version in rustls::ALL_VERSIONS {
         let mut client_config =
             make_client_config_with_versions(KeyType::Rsa2048, &[version], &provider);
-        client_config.alpn_protocols.clone_from(&client_protos);
+        client_config
+            .alpn_protocols
+            .clone_from(&client_protos);
 
         let (mut client, mut server) =
             make_pair_for_arc_configs(&Arc::new(client_config), &server_config);
@@ -256,6 +267,55 @@ fn connection_level_alpn_protocols() {
     let mut server = ServerConnection::new(server_config).unwrap();
     do_handshake_until_error(&mut client, &mut server).unwrap();
     assert_eq!(client.alpn_protocol(), Some(&b"http/1.1"[..]));
+}
+
+#[test]
+fn server_selects_unoffered_alpn_checked() {
+    let result = unoffered_alpn_test(true);
+    assert_eq!(
+        result.err(),
+        Some(PeerMisbehaved::SelectedUnofferedApplicationProtocol.into())
+    );
+}
+
+#[test]
+fn server_selects_unoffered_alpn_unchecked() {
+    let result = unoffered_alpn_test(false);
+    assert_ne!(
+        result.err(),
+        Some(PeerMisbehaved::SelectedUnofferedApplicationProtocol.into())
+    );
+}
+
+fn unoffered_alpn_test(check_selected_alpn: bool) -> Result<rustls::IoState, Error> {
+    let mut config = make_client_config(KeyType::Rsa2048, &provider::default_provider());
+    config.check_selected_alpn = check_selected_alpn;
+    let mut client = ClientConnection::new_with_alpn(
+        Arc::new(config),
+        server_name("localhost"),
+        vec![b"http/1.1".to_vec()],
+    )
+    .unwrap();
+    client
+        .write_tls(&mut Vec::new())
+        .unwrap();
+    client
+        .read_tls(
+            &mut encoding::message_framing(
+                ContentType::Handshake,
+                ProtocolVersion::TLSv1_2,
+                encoding::server_hello(
+                    ProtocolVersion::TLSv1_2,
+                    &[b'a'; 32],
+                    &[0],
+                    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                    vec![encoding::Extension::new_alpn(b"\x05blorp")],
+                ),
+            )
+            .as_slice(),
+        )
+        .unwrap();
+    client.process_new_packets()
 }
 
 fn version_test(
@@ -342,6 +402,67 @@ fn versions() {
     );
 }
 
+#[test]
+fn server_does_not_negotiate_tls12_after_hrr() {
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider::default_provider());
+
+    // first client hello requires a HRR
+    server
+        .read_tls(
+            &mut encoding::message_framing(
+                ContentType::Handshake,
+                ProtocolVersion::TLSv1_2,
+                encoding::client_hello_with_extensions(vec![
+                    encoding::Extension::new_sig_algs(),
+                    encoding::Extension::new_kx_groups(),
+                    encoding::Extension::new_versions(),
+                    encoding::Extension {
+                        typ: ExtensionType::KeyShare,
+                        body: vec![0, 0],
+                    },
+                ]),
+            )
+            .as_slice(),
+        )
+        .unwrap();
+    server.process_new_packets().unwrap();
+
+    let mut server_output = Vec::new();
+    server
+        .write_tls(&mut server_output)
+        .unwrap();
+    assert!(
+        &server_output[11..43] == HRR_RANDOM_VALUE,
+        "server didn't reply with a HRR"
+    );
+
+    // second client hello only offers TLS1.2
+    server
+        .read_tls(
+            &mut encoding::message_framing(
+                ContentType::Handshake,
+                ProtocolVersion::TLSv1_2,
+                encoding::client_hello_with_extensions(vec![
+                    encoding::Extension::new_sig_algs(),
+                    encoding::Extension::new_kx_groups(),
+                ]),
+            )
+            .as_slice(),
+        )
+        .unwrap();
+    assert_eq!(
+        server
+            .process_new_packets()
+            .unwrap_err(),
+        PeerIncompatible::SupportedVersionsExtensionRequired.into()
+    );
+}
+
+const HRR_RANDOM_VALUE: &[u8] = &[
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
 fn check_read(reader: &mut dyn io::Read, bytes: &[u8]) {
     let mut buf = vec![0u8; bytes.len() + 1];
     assert_eq!(bytes.len(), reader.read(&mut buf).unwrap());
@@ -384,7 +505,9 @@ fn check_read_buf_err(reader: &mut dyn io::Read, err_kind: io::ErrorKind) {
 
     let mut buf = [MaybeUninit::<u8>::uninit(); 1];
     let mut buf: BorrowedBuf<'_, u8> = buf.as_mut_slice().into();
-    let err = reader.read_buf(buf.unfilled()).unwrap_err();
+    let err = reader
+        .read_buf(buf.unfilled())
+        .unwrap_err();
     assert!(matches!(err, err  if err.kind()  == err_kind))
 }
 
@@ -559,8 +682,20 @@ fn buffered_both_data_sent() {
         let (mut client, mut server) =
             make_pair_for_arc_configs(&Arc::new(client_config), &server_config);
 
-        assert_eq!(12, server.writer().write(b"from-server!").unwrap());
-        assert_eq!(12, client.writer().write(b"from-client!").unwrap());
+        assert_eq!(
+            12,
+            server
+                .writer()
+                .write(b"from-server!")
+                .unwrap()
+        );
+        assert_eq!(
+            12,
+            client
+                .writer()
+                .write(b"from-client!")
+                .unwrap()
+        );
 
         do_handshake(&mut client, &mut server);
 
@@ -666,8 +801,9 @@ fn client_only_attempts_resumption_with_compatible_security() {
         let mut client_config =
             make_client_config_with_versions_with_auth(kt, &[version], &provider);
         client_config.resumption = base_client_config.resumption.clone();
-        client_config.client_auth_cert_resolver =
-            base_client_config.client_auth_cert_resolver.clone();
+        client_config.client_auth_cert_resolver = base_client_config
+            .client_auth_cert_resolver
+            .clone();
 
         CountingLogger::reset();
         let (mut client, mut server) =
@@ -747,11 +883,17 @@ fn resumption_combinations() {
             assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
             assert_eq!(server.handshake_kind(), Some(HandshakeKind::Full));
             assert_eq!(
-                client.negotiated_key_exchange_group().unwrap().name(),
+                client
+                    .negotiated_key_exchange_group()
+                    .unwrap()
+                    .name(),
                 expected_kx
             );
             assert_eq!(
-                server.negotiated_key_exchange_group().unwrap().name(),
+                server
+                    .negotiated_key_exchange_group()
+                    .unwrap()
+                    .name(),
                 expected_kx
             );
 
@@ -762,15 +904,29 @@ fn resumption_combinations() {
             assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
             assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
             if version.version == ProtocolVersion::TLSv1_2 {
-                assert!(client.negotiated_key_exchange_group().is_none());
-                assert!(server.negotiated_key_exchange_group().is_none());
+                assert!(
+                    client
+                        .negotiated_key_exchange_group()
+                        .is_none()
+                );
+                assert!(
+                    server
+                        .negotiated_key_exchange_group()
+                        .is_none()
+                );
             } else {
                 assert_eq!(
-                    client.negotiated_key_exchange_group().unwrap().name(),
+                    client
+                        .negotiated_key_exchange_group()
+                        .unwrap()
+                        .name(),
                     expected_kx
                 );
                 assert_eq!(
-                    server.negotiated_key_exchange_group().unwrap().name(),
+                    server
+                        .negotiated_key_exchange_group()
+                        .unwrap()
+                        .name(),
                     expected_kx
                 );
             }
@@ -872,8 +1028,20 @@ fn server_close_notify() {
         do_handshake(&mut client, &mut server);
 
         // check that alerts don't overtake appdata
-        assert_eq!(12, server.writer().write(b"from-server!").unwrap());
-        assert_eq!(12, client.writer().write(b"from-client!").unwrap());
+        assert_eq!(
+            12,
+            server
+                .writer()
+                .write(b"from-server!")
+                .unwrap()
+        );
+        assert_eq!(
+            12,
+            client
+                .writer()
+                .write(b"from-client!")
+                .unwrap()
+        );
         server.send_close_notify();
 
         transfer(&mut server, &mut client);
@@ -900,8 +1068,20 @@ fn client_close_notify() {
         do_handshake(&mut client, &mut server);
 
         // check that alerts don't overtake appdata
-        assert_eq!(12, server.writer().write(b"from-server!").unwrap());
-        assert_eq!(12, client.writer().write(b"from-client!").unwrap());
+        assert_eq!(
+            12,
+            server
+                .writer()
+                .write(b"from-server!")
+                .unwrap()
+        );
+        assert_eq!(
+            12,
+            client
+                .writer()
+                .write(b"from-client!")
+                .unwrap()
+        );
         client.send_close_notify();
 
         transfer(&mut client, &mut server);
@@ -928,8 +1108,20 @@ fn server_closes_uncleanly() {
         do_handshake(&mut client, &mut server);
 
         // check that unclean EOF reporting does not overtake appdata
-        assert_eq!(12, server.writer().write(b"from-server!").unwrap());
-        assert_eq!(12, client.writer().write(b"from-client!").unwrap());
+        assert_eq!(
+            12,
+            server
+                .writer()
+                .write(b"from-server!")
+                .unwrap()
+        );
+        assert_eq!(
+            12,
+            client
+                .writer()
+                .write(b"from-client!")
+                .unwrap()
+        );
 
         transfer(&mut server, &mut client);
         transfer_eof(&mut client);
@@ -962,8 +1154,20 @@ fn client_closes_uncleanly() {
         do_handshake(&mut client, &mut server);
 
         // check that unclean EOF reporting does not overtake appdata
-        assert_eq!(12, server.writer().write(b"from-server!").unwrap());
-        assert_eq!(12, client.writer().write(b"from-client!").unwrap());
+        assert_eq!(
+            12,
+            server
+                .writer()
+                .write(b"from-server!")
+                .unwrap()
+        );
+        assert_eq!(
+            12,
+            client
+                .writer()
+                .write(b"from-client!")
+                .unwrap()
+        );
 
         transfer(&mut client, &mut server);
         transfer_eof(&mut server);
@@ -1079,7 +1283,10 @@ struct ServerCheckCertResolve {
 
 impl ResolvesServerCert for ServerCheckCertResolve {
     fn resolve(&self, client_hello: ClientHello) -> Option<Arc<sign::CertifiedKey>> {
-        if client_hello.signature_schemes().is_empty() {
+        if client_hello
+            .signature_schemes()
+            .is_empty()
+        {
             panic!("no signature schemes shared by client");
         }
 
@@ -1088,7 +1295,9 @@ impl ResolvesServerCert for ServerCheckCertResolve {
         }
 
         if let Some(expected_sni) = &self.expected_sni {
-            let sni: &str = client_hello.server_name().expect("sni unexpectedly absent");
+            let sni: &str = client_hello
+                .server_name()
+                .expect("sni unexpectedly absent");
             assert_eq!(expected_sni, sni);
         }
 
@@ -1205,7 +1414,13 @@ fn server_cert_resolve_with_named_groups() {
 
         let mut server_config = make_server_config(*kt, &provider);
         server_config.cert_resolver = Arc::new(ServerCheckCertResolve {
-            expected_named_groups: Some(provider.kx_groups.iter().map(|kx| kx.name()).collect()),
+            expected_named_groups: Some(
+                provider
+                    .kx_groups
+                    .iter()
+                    .map(|kx| kx.name())
+                    .collect(),
+            ),
             ..Default::default()
         });
 
@@ -1638,14 +1853,16 @@ fn client_check_server_certificate_helper_api() {
             _ => KeyType::Rsa2048,
         });
         // Using the correct trust anchors, we should verify without error.
-        assert!(verify_server_cert_signed_by_trust_anchor(
-            &ParsedCertificate::try_from(chain.first().unwrap()).unwrap(),
-            &correct_roots,
-            &[chain.get(1).unwrap().clone()],
-            UnixTime::now(),
-            webpki::ALL_VERIFICATION_ALGS,
-        )
-        .is_ok());
+        assert!(
+            verify_server_cert_signed_by_trust_anchor(
+                &ParsedCertificate::try_from(chain.first().unwrap()).unwrap(),
+                &correct_roots,
+                &[chain.get(1).unwrap().clone()],
+                UnixTime::now(),
+                webpki::ALL_VERIFICATION_ALGS,
+            )
+            .is_ok()
+        );
         // Using the wrong trust anchors, we should get the expected error.
         assert_eq!(
             verify_server_cert_signed_by_trust_anchor(
@@ -1666,7 +1883,11 @@ fn client_check_server_valid_purpose() {
     let chain = KeyType::EcdsaP256.get_client_chain();
     let trust_anchor = chain.last().unwrap();
     let roots = RootCertStore {
-        roots: vec![anchor_from_trusted_cert(trust_anchor).unwrap().to_owned()],
+        roots: vec![
+            anchor_from_trusted_cert(trust_anchor)
+                .unwrap()
+                .to_owned(),
+        ],
     };
 
     let error = verify_server_cert_signed_by_trust_anchor(
@@ -1730,7 +1951,8 @@ impl ResolvesClientCert for ClientCheckCertResolve {
         root_hint_subjects: &[&[u8]],
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<sign::CertifiedKey>> {
-        self.query_count.fetch_add(1, Ordering::SeqCst);
+        self.query_count
+            .fetch_add(1, Ordering::SeqCst);
 
         if sigschemes.is_empty() {
             panic!("no signature schemes shared by server");
@@ -1795,6 +2017,12 @@ fn default_signature_schemes(version: ProtocolVersion) -> Vec<SignatureScheme> {
             SignatureScheme::RSA_PKCS1_SHA384,
             SignatureScheme::RSA_PKCS1_SHA256,
         ]);
+    } else if provider_is_aws_lc_rs() {
+        v.extend_from_slice(&[
+            SignatureScheme::ML_DSA_44,
+            SignatureScheme::ML_DSA_65,
+            SignatureScheme::ML_DSA_87,
+        ]);
     }
 
     v
@@ -1812,7 +2040,11 @@ fn client_cert_resolve_default() {
 
         // In a default configuration we expect that the verifier's trust anchors are used
         // for the hint subjects.
-        let expected_root_hint_subjects = vec![key_type.ca_distinguished_name().to_vec()];
+        let expected_root_hint_subjects = vec![
+            key_type
+                .ca_distinguished_name()
+                .to_vec(),
+        ];
 
         test_client_cert_resolve(*key_type, server_config, expected_root_hint_subjects);
     }
@@ -1841,7 +2073,9 @@ fn client_cert_resolve_server_added_hint() {
     let extra_name = b"0\x1a1\x180\x16\x06\x03U\x04\x03\x0c\x0fponyland IDK CA".to_vec();
     for key_type in KeyType::all_for_provider(&provider) {
         let expected_hint_subjects = vec![
-            key_type.ca_distinguished_name().to_vec(),
+            key_type
+                .ca_distinguished_name()
+                .to_vec(),
             extra_name.clone(),
         ];
         // Create a verifier that adds the extra_name as a hint subject in addition to the ones
@@ -2094,8 +2328,20 @@ fn server_respects_buffer_limit_pre_handshake() {
 
     server.set_buffer_limit(Some(32));
 
-    assert_eq!(server.writer().write(b"01234567890123456789").unwrap(), 20);
-    assert_eq!(server.writer().write(b"01234567890123456789").unwrap(), 12);
+    assert_eq!(
+        server
+            .writer()
+            .write(b"01234567890123456789")
+            .unwrap(),
+        20
+    );
+    assert_eq!(
+        server
+            .writer()
+            .write(b"01234567890123456789")
+            .unwrap(),
+        12
+    );
 
     do_handshake(&mut client, &mut server);
     transfer(&mut server, &mut client);
@@ -2136,8 +2382,20 @@ fn server_respects_buffer_limit_post_handshake() {
     do_handshake(&mut client, &mut server);
     server.set_buffer_limit(Some(48));
 
-    assert_eq!(server.writer().write(b"01234567890123456789").unwrap(), 20);
-    assert_eq!(server.writer().write(b"01234567890123456789").unwrap(), 6);
+    assert_eq!(
+        server
+            .writer()
+            .write(b"01234567890123456789")
+            .unwrap(),
+        20
+    );
+    assert_eq!(
+        server
+            .writer()
+            .write(b"01234567890123456789")
+            .unwrap(),
+        6
+    );
 
     transfer(&mut server, &mut client);
     client.process_new_packets().unwrap();
@@ -2151,8 +2409,20 @@ fn client_respects_buffer_limit_pre_handshake() {
 
     client.set_buffer_limit(Some(32));
 
-    assert_eq!(client.writer().write(b"01234567890123456789").unwrap(), 20);
-    assert_eq!(client.writer().write(b"01234567890123456789").unwrap(), 12);
+    assert_eq!(
+        client
+            .writer()
+            .write(b"01234567890123456789")
+            .unwrap(),
+        20
+    );
+    assert_eq!(
+        client
+            .writer()
+            .write(b"01234567890123456789")
+            .unwrap(),
+        12
+    );
 
     do_handshake(&mut client, &mut server);
     transfer(&mut client, &mut server);
@@ -2192,8 +2462,20 @@ fn client_respects_buffer_limit_post_handshake() {
     do_handshake(&mut client, &mut server);
     client.set_buffer_limit(Some(48));
 
-    assert_eq!(client.writer().write(b"01234567890123456789").unwrap(), 20);
-    assert_eq!(client.writer().write(b"01234567890123456789").unwrap(), 6);
+    assert_eq!(
+        client
+            .writer()
+            .write(b"01234567890123456789")
+            .unwrap(),
+        20
+    );
+    assert_eq!(
+        client
+            .writer()
+            .write(b"01234567890123456789")
+            .unwrap(),
+        6
+    );
 
     transfer(&mut client, &mut server);
     server.process_new_packets().unwrap();
@@ -2205,7 +2487,9 @@ fn client_respects_buffer_limit_post_handshake() {
 fn client_detects_broken_write_vectored_impl() {
     // see https://github.com/rustls/rustls/issues/2316
     let (mut client, _) = make_pair(KeyType::Rsa2048, &provider::default_provider());
-    let err = client.write_tls(&mut BrokenWriteVectored).unwrap_err();
+    let err = client
+        .write_tls(&mut BrokenWriteVectored)
+        .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Other);
     assert!(format!("{err:?}").starts_with(
         "Custom { kind: Other, error: \"illegal write_vectored return value (9999 > "
@@ -2374,7 +2658,8 @@ where
 
     fn write_vectored(&mut self, b: &[io::IoSlice<'_>]) -> io::Result<usize> {
         if self.buffered {
-            self.buffer.extend(b.iter().map(|s| s.to_vec()));
+            self.buffer
+                .extend(b.iter().map(|s| s.to_vec()));
             return Ok(b.iter().map(|s| s.len()).sum());
         }
         self.flush_vectored(b)
@@ -2461,7 +2746,9 @@ fn client_complete_io_for_handshake_eof() {
     let mut input = io::Cursor::new(Vec::new());
 
     assert!(client.is_handshaking());
-    let err = client.complete_io(&mut input).unwrap_err();
+    let err = client
+        .complete_io(&mut input)
+        .unwrap_err();
     assert_eq!(io::ErrorKind::UnexpectedEof, err.kind());
 }
 
@@ -2473,8 +2760,14 @@ fn client_complete_io_for_write() {
 
         do_handshake(&mut client, &mut server);
 
-        client.writer().write_all(b"01234567890123456789").unwrap();
-        client.writer().write_all(b"01234567890123456789").unwrap();
+        client
+            .writer()
+            .write_all(b"01234567890123456789")
+            .unwrap();
+        client
+            .writer()
+            .write_all(b"01234567890123456789")
+            .unwrap();
         {
             let mut pipe = OtherSession::new(&mut server);
             let (rdlen, wrlen) = client.complete_io(&mut pipe).unwrap();
@@ -2553,7 +2846,10 @@ fn client_complete_io_with_nonblocking_io() {
     );
 
     // write
-    client.writer().write_all(b"hello").unwrap();
+    client
+        .writer()
+        .write_all(b"hello")
+        .unwrap();
 
     // no progress
     assert_eq!(
@@ -2587,8 +2883,14 @@ fn buffered_client_complete_io_for_write() {
 
         do_handshake(&mut client, &mut server);
 
-        client.writer().write_all(b"01234567890123456789").unwrap();
-        client.writer().write_all(b"01234567890123456789").unwrap();
+        client
+            .writer()
+            .write_all(b"01234567890123456789")
+            .unwrap();
+        client
+            .writer()
+            .write_all(b"01234567890123456789")
+            .unwrap();
         {
             let mut pipe = OtherSession::new_buffered(&mut server);
             let (rdlen, wrlen) = client.complete_io(&mut pipe).unwrap();
@@ -2611,7 +2913,10 @@ fn client_complete_io_for_read() {
 
         do_handshake(&mut client, &mut server);
 
-        server.writer().write_all(b"01234567890123456789").unwrap();
+        server
+            .writer()
+            .write_all(b"01234567890123456789")
+            .unwrap();
         {
             let mut pipe = OtherSession::new(&mut server);
             let (rdlen, wrlen) = client.complete_io(&mut pipe).unwrap();
@@ -2644,7 +2949,9 @@ fn server_complete_io_for_handshake_eof() {
     let mut input = io::Cursor::new(Vec::new());
 
     assert!(server.is_handshaking());
-    let err = server.complete_io(&mut input).unwrap_err();
+    let err = server
+        .complete_io(&mut input)
+        .unwrap_err();
     assert_eq!(io::ErrorKind::UnexpectedEof, err.kind());
 }
 
@@ -2656,8 +2963,14 @@ fn server_complete_io_for_write() {
 
         do_handshake(&mut client, &mut server);
 
-        server.writer().write_all(b"01234567890123456789").unwrap();
-        server.writer().write_all(b"01234567890123456789").unwrap();
+        server
+            .writer()
+            .write_all(b"01234567890123456789")
+            .unwrap();
+        server
+            .writer()
+            .write_all(b"01234567890123456789")
+            .unwrap();
         {
             let mut pipe = OtherSession::new(&mut client);
             let (rdlen, wrlen) = server.complete_io(&mut pipe).unwrap();
@@ -2680,18 +2993,25 @@ fn server_complete_io_for_write_eof() {
         do_handshake(&mut client, &mut server);
 
         // Queue 20 bytes to write.
-        server.writer().write_all(b"01234567890123456789").unwrap();
+        server
+            .writer()
+            .write_all(b"01234567890123456789")
+            .unwrap();
         {
             const BYTES_BEFORE_EOF: usize = 5;
             let mut eof_writer = EofWriter::<BYTES_BEFORE_EOF>::default();
 
             // Only BYTES_BEFORE_EOF should be written.
-            let (rdlen, wrlen) = server.complete_io(&mut eof_writer).unwrap();
+            let (rdlen, wrlen) = server
+                .complete_io(&mut eof_writer)
+                .unwrap();
             assert_eq!(rdlen, 0);
             assert_eq!(wrlen, BYTES_BEFORE_EOF);
 
             // Now nothing should be written.
-            let (rdlen, wrlen) = server.complete_io(&mut eof_writer).unwrap();
+            let (rdlen, wrlen) = server
+                .complete_io(&mut eof_writer)
+                .unwrap();
             assert_eq!(rdlen, 0);
             assert_eq!(wrlen, 0);
         }
@@ -2729,7 +3049,10 @@ fn server_complete_io_for_read() {
 
         do_handshake(&mut client, &mut server);
 
-        client.writer().write_all(b"01234567890123456789").unwrap();
+        client
+            .writer()
+            .write_all(b"01234567890123456789")
+            .unwrap();
         {
             let mut pipe = OtherSession::new(&mut client);
             let (rdlen, wrlen) = server.complete_io(&mut pipe).unwrap();
@@ -2894,12 +3217,18 @@ fn test_client_write_and_vectored_write_equivalence() {
     const N: usize = 1000;
 
     let data_chunked: Vec<IoSlice> = std::iter::repeat_n(IoSlice::new(b"A"), N).collect();
-    let bytes_written_chunked = client.writer().write_vectored(&data_chunked).unwrap();
+    let bytes_written_chunked = client
+        .writer()
+        .write_vectored(&data_chunked)
+        .unwrap();
     let bytes_sent_chunked = transfer(&mut client, &mut server);
     println!("write_vectored returned {bytes_written_chunked} and sent {bytes_sent_chunked}");
 
     let data_contiguous = &[b'A'; N];
-    let bytes_written_contiguous = client.writer().write(data_contiguous).unwrap();
+    let bytes_written_contiguous = client
+        .writer()
+        .write(data_contiguous)
+        .unwrap();
     let bytes_sent_contiguous = transfer(&mut client, &mut server);
     println!("write returned {bytes_written_contiguous} and sent {bytes_sent_contiguous}");
 
@@ -2942,7 +3271,10 @@ fn stream_write_reports_underlying_io_error_before_plaintext_processed() {
         errkind: io::ErrorKind::ConnectionAborted,
         after: 0,
     };
-    client.writer().write_all(b"hello").unwrap();
+    client
+        .writer()
+        .write_all(b"hello")
+        .unwrap();
     let mut client_stream = Stream::new(&mut client, &mut pipe);
     let rc = client_stream.write(b"world");
     assert!(rc.is_err());
@@ -2959,7 +3291,10 @@ fn stream_write_swallows_underlying_io_error_after_plaintext_processed() {
         errkind: io::ErrorKind::ConnectionAborted,
         after: 1,
     };
-    client.writer().write_all(b"hello").unwrap();
+    client
+        .writer()
+        .write_all(b"hello")
+        .unwrap();
     let mut client_stream = Stream::new(&mut client, &mut pipe);
     let rc = client_stream.write(b"world");
     assert_eq!(format!("{rc:?}"), "Ok(5)");
@@ -3043,7 +3378,10 @@ fn server_stream_handshake_error() {
     let (client_config, server_config) = make_disjoint_suite_configs();
     let (mut client, mut server) = make_pair_for_configs(client_config, server_config);
 
-    client.writer().write_all(b"world").unwrap();
+    client
+        .writer()
+        .write_all(b"world")
+        .unwrap();
 
     {
         let mut pipe = OtherSession::new_fails(&mut client);
@@ -3063,7 +3401,10 @@ fn server_streamowned_handshake_error() {
     let (client_config, server_config) = make_disjoint_suite_configs();
     let (mut client, server) = make_pair_for_configs(client_config, server_config);
 
-    client.writer().write_all(b"world").unwrap();
+    client
+        .writer()
+        .write_all(b"world")
+        .unwrap();
 
     let pipe = OtherSession::new_fails(&mut client);
     let mut server_stream = StreamOwned::new(server, pipe);
@@ -3262,7 +3603,9 @@ fn sni_resolver_rejects_wrong_names() {
 
 fn certificate_error_expecting_name(expected: &str) -> CertificateError {
     CertificateError::NotValidForNameContext {
-        expected: ServerName::try_from(expected).unwrap().to_owned(),
+        expected: ServerName::try_from(expected)
+            .unwrap()
+            .to_owned(),
         presented: vec![
             // ref. examples/internal/test_ca.rs
             r#"DnsName("testserver.com")"#.into(),
@@ -3406,7 +3749,10 @@ impl sign::SigningKey for SigningKeySomeSpki {
     fn public_key(&self) -> Option<pki_types::SubjectPublicKeyInfoDer<'_>> {
         let chain = KeyType::Rsa2048.get_chain();
         let cert = ParsedCertificate::try_from(chain.first().unwrap()).unwrap();
-        Some(cert.subject_public_key_info().into_owned())
+        Some(
+            cert.subject_public_key_info()
+                .into_owned(),
+        )
     }
 
     fn choose_scheme(&self, _offered: &[SignatureScheme]) -> Option<Box<dyn sign::Signer>> {
@@ -3434,12 +3780,16 @@ fn do_exporter_test(client_config: ClientConfig, server_config: ServerConfig) {
     );
     do_handshake(&mut client, &mut server);
 
-    assert!(client
-        .export_keying_material(&mut client_secret, b"label", Some(b"context"))
-        .is_ok());
-    assert!(server
-        .export_keying_material(&mut server_secret, b"label", Some(b"context"))
-        .is_ok());
+    assert!(
+        client
+            .export_keying_material(&mut client_secret, b"label", Some(b"context"))
+            .is_ok()
+    );
+    assert!(
+        server
+            .export_keying_material(&mut server_secret, b"label", Some(b"context"))
+            .is_ok()
+    );
     assert_eq!(client_secret.to_vec(), server_secret.to_vec());
 
     let mut empty = vec![];
@@ -3460,13 +3810,17 @@ fn do_exporter_test(client_config: ClientConfig, server_config: ServerConfig) {
         ))
     );
 
-    assert!(client
-        .export_keying_material(&mut client_secret, b"label", None)
-        .is_ok());
+    assert!(
+        client
+            .export_keying_material(&mut client_secret, b"label", None)
+            .is_ok()
+    );
     assert_ne!(client_secret.to_vec(), server_secret.to_vec());
-    assert!(server
-        .export_keying_material(&mut server_secret, b"label", None)
-        .is_ok());
+    assert!(
+        server
+            .export_keying_material(&mut server_secret, b"label", None)
+            .is_ok()
+    );
     assert_eq!(client_secret.to_vec(), server_secret.to_vec());
 }
 
@@ -3545,7 +3899,10 @@ fn test_tls13_exporter_maximum_output_length() {
 }
 
 fn find_suite(suite: CipherSuite) -> SupportedCipherSuite {
-    for scs in provider::ALL_CIPHER_SUITES.iter().copied() {
+    for scs in provider::ALL_CIPHER_SUITES
+        .iter()
+        .copied()
+    {
         if scs.suite() == suite {
             return scs;
         }
@@ -3912,13 +4269,174 @@ fn key_log_for_tls13() {
     assert_eq!(client_resume_log[4], server_resume_log[5]);
 }
 
+/// A TLS1.3 client must not accept `EncryptedExtensions` carried in the same
+/// plaintext record as `ServerHello`.
+///
+/// The server's first flight is rewritten so the complete `EncryptedExtensions`
+/// message follows `ServerHello` in its unprotected record, and the remaining
+/// handshake messages are re-encrypted under the server handshake traffic secret.
+/// The transcript is unchanged, so only the key change alignment check can
+/// catch this.
+#[test]
+fn client_rejects_encrypted_extensions_in_server_hello_record() {
+    let SupportedCipherSuite::Tls13(suite) = cipher_suite::TLS13_AES_256_GCM_SHA384 else {
+        unreachable!();
+    };
+    let provider = CryptoProvider {
+        cipher_suites: vec![cipher_suite::TLS13_AES_256_GCM_SHA384],
+        ..provider::default_provider()
+    };
+    let kt = KeyType::Rsa2048;
+
+    let key_log = Arc::new(KeyLogToVec::new("server"));
+    let mut server_config = make_server_config(kt, &provider);
+    server_config.key_log = key_log.clone();
+    let (mut client, mut server) =
+        make_pair_for_configs(make_client_config(kt, &provider), server_config);
+
+    transfer(&mut client, &mut server);
+    server.process_new_packets().unwrap();
+    let mut server_flight = Vec::new();
+    while server.wants_write() {
+        server
+            .write_tls(&mut server_flight)
+            .unwrap();
+    }
+
+    let secret = key_log
+        .take()
+        .into_iter()
+        .find(|item| item.label == "SERVER_HANDSHAKE_TRAFFIC_SECRET")
+        .unwrap()
+        .secret;
+    let flight = move_encrypted_extensions_into_server_hello(&server_flight, suite, &secret);
+
+    let mut rd = flight.as_slice();
+    while !rd.is_empty() {
+        client.read_tls(&mut rd).unwrap();
+    }
+    assert_eq!(
+        client
+            .process_new_packets()
+            .unwrap_err(),
+        PeerMisbehaved::KeyEpochWithPendingFragment.into()
+    );
+}
+
+fn move_encrypted_extensions_into_server_hello(
+    flight: &[u8],
+    suite: &rustls::Tls13CipherSuite,
+    secret: &[u8],
+) -> Vec<u8> {
+    let expander = suite
+        .hkdf_provider
+        .expander_for_okm(&OkmBlock::new(secret));
+    let traffic_key = || -> (AeadKey, Iv) {
+        (
+            hkdf_expand_label::<AeadKey, 32>(&*expander, b"key"),
+            hkdf_expand_label::<Iv, 12>(&*expander, b"iv"),
+        )
+    };
+
+    let mut records = Vec::new();
+    let mut rest = flight;
+    while !rest.is_empty() {
+        let len = u16::from_be_bytes([rest[3], rest[4]]) as usize;
+        records.push(rest[..5 + len].to_vec());
+        rest = &rest[5 + len..];
+    }
+
+    let (key, iv) = traffic_key();
+    let mut decrypter = suite.aead_alg.decrypter(key, iv);
+    let mut handshake = Vec::new();
+    for (seq, record) in records
+        .iter_mut()
+        .filter(|record| ContentType::from(record[0]) == ContentType::ApplicationData)
+        .enumerate()
+    {
+        let decrypted = decrypter
+            .decrypt(
+                InboundOpaqueMessage::new(
+                    ContentType::ApplicationData,
+                    ProtocolVersion::TLSv1_2,
+                    &mut record[5..],
+                ),
+                seq as u64,
+            )
+            .unwrap();
+        assert_eq!(decrypted.typ, ContentType::Handshake);
+        handshake.extend_from_slice(decrypted.payload);
+    }
+
+    assert_eq!(
+        HandshakeType::from(handshake[0]),
+        HandshakeType::EncryptedExtensions
+    );
+    let ee_len = 4 + u32::from_be_bytes([0, handshake[1], handshake[2], handshake[3]]) as usize;
+    let (encrypted_extensions, remainder) = handshake.split_at(ee_len);
+
+    let mut output = Vec::new();
+    for record in records
+        .iter()
+        .filter(|record| ContentType::from(record[0]) != ContentType::ApplicationData)
+    {
+        let mut body = record[5..].to_vec();
+        if ContentType::from(record[0]) == ContentType::Handshake {
+            assert_eq!(HandshakeType::from(body[0]), HandshakeType::ServerHello);
+            body.extend_from_slice(encrypted_extensions);
+        }
+        output.extend(encoding::message_framing(
+            ContentType::from(record[0]),
+            ProtocolVersion::TLSv1_2,
+            body,
+        ));
+    }
+
+    let (key, iv) = traffic_key();
+    let mut encrypter = suite.aead_alg.encrypter(key, iv);
+    let remainder = PlainMessage {
+        typ: ContentType::Handshake,
+        version: ProtocolVersion::TLSv1_2,
+        payload: Payload::new(remainder.to_vec()),
+    };
+    output.extend(
+        encrypter
+            .encrypt(remainder.borrow_outbound(), 0)
+            .unwrap()
+            .encode(),
+    );
+    output
+}
+
+fn hkdf_expand_label<T: From<[u8; N]>, const N: usize>(
+    expander: &dyn HkdfExpander,
+    label: &[u8],
+) -> T {
+    expand(
+        expander,
+        &[
+            &(N as u16).to_be_bytes(),
+            &[(b"tls13 ".len() + label.len()) as u8],
+            b"tls13 ",
+            label,
+            &[0],
+        ],
+    )
+}
+
 #[test]
 fn vectored_write_for_server_appdata() {
     let (mut client, mut server) = make_pair(KeyType::Rsa2048, &provider::default_provider());
     do_handshake(&mut client, &mut server);
 
-    server.writer().write_all(b"01234567890123456789").unwrap();
-    server.writer().write_all(b"01234567890123456789").unwrap();
+    server
+        .writer()
+        .write_all(b"01234567890123456789")
+        .unwrap();
+    server
+        .writer()
+        .write_all(b"01234567890123456789")
+        .unwrap();
     {
         let mut pipe = OtherSession::new(&mut client);
         let wrlen = server.write_tls(&mut pipe).unwrap();
@@ -3936,8 +4454,14 @@ fn vectored_write_for_client_appdata() {
     let (mut client, mut server) = make_pair(KeyType::Rsa2048, &provider::default_provider());
     do_handshake(&mut client, &mut server);
 
-    client.writer().write_all(b"01234567890123456789").unwrap();
-    client.writer().write_all(b"01234567890123456789").unwrap();
+    client
+        .writer()
+        .write_all(b"01234567890123456789")
+        .unwrap();
+    client
+        .writer()
+        .write_all(b"01234567890123456789")
+        .unwrap();
     {
         let mut pipe = OtherSession::new(&mut server);
         let wrlen = client.write_tls(&mut pipe).unwrap();
@@ -3960,8 +4484,14 @@ fn vectored_write_for_server_handshake_with_half_rtt_data() {
         server_config,
     );
 
-    server.writer().write_all(b"01234567890123456789").unwrap();
-    server.writer().write_all(b"0123456789").unwrap();
+    server
+        .writer()
+        .write_all(b"01234567890123456789")
+        .unwrap();
+    server
+        .writer()
+        .write_all(b"0123456789")
+        .unwrap();
 
     transfer(&mut client, &mut server);
     server.process_new_packets().unwrap();
@@ -3996,8 +4526,14 @@ fn check_half_rtt_does_not_work(server_config: ServerConfig) {
         server_config,
     );
 
-    server.writer().write_all(b"01234567890123456789").unwrap();
-    server.writer().write_all(b"0123456789").unwrap();
+    server
+        .writer()
+        .write_all(b"01234567890123456789")
+        .unwrap();
+    server
+        .writer()
+        .write_all(b"0123456789")
+        .unwrap();
 
     transfer(&mut client, &mut server);
     server.process_new_packets().unwrap();
@@ -4051,8 +4587,14 @@ fn vectored_write_for_server_handshake_no_half_rtt_by_default() {
 fn vectored_write_for_client_handshake() {
     let (mut client, mut server) = make_pair(KeyType::Rsa2048, &provider::default_provider());
 
-    client.writer().write_all(b"01234567890123456789").unwrap();
-    client.writer().write_all(b"0123456789").unwrap();
+    client
+        .writer()
+        .write_all(b"01234567890123456789")
+        .unwrap();
+    client
+        .writer()
+        .write_all(b"0123456789")
+        .unwrap();
     {
         let mut pipe = OtherSession::new(&mut server);
         let wrlen = client.write_tls(&mut pipe).unwrap();
@@ -4085,7 +4627,10 @@ fn vectored_write_with_slow_client() {
     client.set_buffer_limit(Some(32));
 
     do_handshake(&mut client, &mut server);
-    server.writer().write_all(b"01234567890123456789").unwrap();
+    server
+        .writer()
+        .write_all(b"01234567890123456789")
+        .unwrap();
 
     {
         let mut pipe = OtherSession::new(&mut client);
@@ -4145,17 +4690,20 @@ impl fmt::Debug for ServerStorage {
 
 impl rustls::server::StoresServerSessions for ServerStorage {
     fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
-        self.put_count.fetch_add(1, Ordering::SeqCst);
+        self.put_count
+            .fetch_add(1, Ordering::SeqCst);
         self.storage.put(key, value)
     }
 
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.get_count.fetch_add(1, Ordering::SeqCst);
+        self.get_count
+            .fetch_add(1, Ordering::SeqCst);
         self.storage.get(key)
     }
 
     fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.take_count.fetch_add(1, Ordering::SeqCst);
+        self.take_count
+            .fetch_add(1, Ordering::SeqCst);
         self.storage.take(key)
     }
 
@@ -4218,7 +4766,8 @@ impl rustls::client::ClientSessionStore for ClientStorage {
             .lock()
             .unwrap()
             .push(ClientStorageOp::SetKxHint(server_name.clone(), group));
-        self.storage.set_kx_hint(server_name, group)
+        self.storage
+            .set_kx_hint(server_name, group)
     }
 
     fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<rustls::NamedGroup> {
@@ -4239,7 +4788,8 @@ impl rustls::client::ClientSessionStore for ClientStorage {
             .lock()
             .unwrap()
             .push(ClientStorageOp::SetTls12Session(server_name.clone()));
-        self.storage.set_tls12_session(server_name, value)
+        self.storage
+            .set_tls12_session(server_name, value)
     }
 
     fn tls12_session(
@@ -4262,7 +4812,8 @@ impl rustls::client::ClientSessionStore for ClientStorage {
             .lock()
             .unwrap()
             .push(ClientStorageOp::RemoveTls12Session(server_name.clone()));
-        self.storage.remove_tls12_session(server_name);
+        self.storage
+            .remove_tls12_session(server_name);
     }
 
     fn insert_tls13_ticket(
@@ -4279,14 +4830,17 @@ impl rustls::client::ClientSessionStore for ClientStorage {
             .lock()
             .unwrap()
             .push(ClientStorageOp::InsertTls13Ticket(server_name.clone()));
-        self.storage.insert_tls13_ticket(server_name, value);
+        self.storage
+            .insert_tls13_ticket(server_name, value);
     }
 
     fn take_tls13_ticket(
         &self,
         server_name: &ServerName<'static>,
     ) -> Option<rustls::client::Tls13ClientSessionValue> {
-        let rc = self.storage.take_tls13_ticket(server_name);
+        let rc = self
+            .storage
+            .take_tls13_ticket(server_name);
         self.ops
             .lock()
             .unwrap()
@@ -4317,7 +4871,12 @@ fn tls13_stateful_resumption() {
     assert_eq!(storage.puts(), 2);
     assert_eq!(storage.gets(), 0);
     assert_eq!(storage.takes(), 0);
-    assert_eq!(client.peer_certificates().map(|certs| certs.len()), Some(3));
+    assert_eq!(
+        client
+            .peer_certificates()
+            .map(|certs| certs.len()),
+        Some(3)
+    );
     assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
     assert_eq!(server.handshake_kind(), Some(HandshakeKind::Full));
 
@@ -4329,7 +4888,12 @@ fn tls13_stateful_resumption() {
     assert_eq!(storage.puts(), 4);
     assert_eq!(storage.gets(), 0);
     assert_eq!(storage.takes(), 1);
-    assert_eq!(client.peer_certificates().map(|certs| certs.len()), Some(3));
+    assert_eq!(
+        client
+            .peer_certificates()
+            .map(|certs| certs.len()),
+        Some(3)
+    );
     assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
     assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
 
@@ -4341,7 +4905,12 @@ fn tls13_stateful_resumption() {
     assert_eq!(storage.puts(), 6);
     assert_eq!(storage.gets(), 0);
     assert_eq!(storage.takes(), 2);
-    assert_eq!(client.peer_certificates().map(|certs| certs.len()), Some(3));
+    assert_eq!(
+        client
+            .peer_certificates()
+            .map(|certs| certs.len()),
+        Some(3)
+    );
     assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
     assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
 }
@@ -4365,7 +4934,12 @@ fn tls13_stateless_resumption() {
     assert_eq!(storage.puts(), 0);
     assert_eq!(storage.gets(), 0);
     assert_eq!(storage.takes(), 0);
-    assert_eq!(client.peer_certificates().map(|certs| certs.len()), Some(3));
+    assert_eq!(
+        client
+            .peer_certificates()
+            .map(|certs| certs.len()),
+        Some(3)
+    );
     assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
     assert_eq!(server.handshake_kind(), Some(HandshakeKind::Full));
 
@@ -4377,7 +4951,12 @@ fn tls13_stateless_resumption() {
     assert_eq!(storage.puts(), 0);
     assert_eq!(storage.gets(), 0);
     assert_eq!(storage.takes(), 0);
-    assert_eq!(client.peer_certificates().map(|certs| certs.len()), Some(3));
+    assert_eq!(
+        client
+            .peer_certificates()
+            .map(|certs| certs.len()),
+        Some(3)
+    );
     assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
     assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
 
@@ -4389,7 +4968,12 @@ fn tls13_stateless_resumption() {
     assert_eq!(storage.puts(), 0);
     assert_eq!(storage.gets(), 0);
     assert_eq!(storage.takes(), 0);
-    assert_eq!(client.peer_certificates().map(|certs| certs.len()), Some(3));
+    assert_eq!(
+        client
+            .peer_certificates()
+            .map(|certs| certs.len()),
+        Some(3)
+    );
     assert_eq!(client.handshake_kind(), Some(HandshakeKind::Resumed));
     assert_eq!(server.handshake_kind(), Some(HandshakeKind::Resumed));
 }
@@ -4421,9 +5005,26 @@ fn early_data_is_available_on_resumption() {
 
     let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
     assert!(client.early_data().is_some());
-    assert_eq!(client.early_data().unwrap().bytes_left(), 1234);
-    client.early_data().unwrap().flush().unwrap();
-    assert_eq!(client.early_data().unwrap().write(b"hello").unwrap(), 5);
+    assert_eq!(
+        client
+            .early_data()
+            .unwrap()
+            .bytes_left(),
+        1234
+    );
+    client
+        .early_data()
+        .unwrap()
+        .flush()
+        .unwrap();
+    assert_eq!(
+        client
+            .early_data()
+            .unwrap()
+            .write(b"hello")
+            .unwrap(),
+        5
+    );
     do_handshake(&mut client, &mut server);
 
     let mut received_early_data = [0u8; 5];
@@ -4457,9 +5058,26 @@ fn early_data_can_be_rejected_by_server() {
 
     let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
     assert!(client.early_data().is_some());
-    assert_eq!(client.early_data().unwrap().bytes_left(), 1234);
-    client.early_data().unwrap().flush().unwrap();
-    assert_eq!(client.early_data().unwrap().write(b"hello").unwrap(), 5);
+    assert_eq!(
+        client
+            .early_data()
+            .unwrap()
+            .bytes_left(),
+        1234
+    );
+    client
+        .early_data()
+        .unwrap()
+        .flush()
+        .unwrap();
+    assert_eq!(
+        client
+            .early_data()
+            .unwrap()
+            .write(b"hello")
+            .unwrap(),
+        5
+    );
     server.reject_early_data();
     do_handshake(&mut client, &mut server);
 
@@ -4476,8 +5094,18 @@ fn early_data_is_limited_on_client() {
 
     let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
     assert!(client.early_data().is_some());
-    assert_eq!(client.early_data().unwrap().bytes_left(), 1234);
-    client.early_data().unwrap().flush().unwrap();
+    assert_eq!(
+        client
+            .early_data()
+            .unwrap()
+            .bytes_left(),
+        1234
+    );
+    client
+        .early_data()
+        .unwrap()
+        .flush()
+        .unwrap();
     assert_eq!(
         client
             .early_data()
@@ -4523,10 +5151,24 @@ fn server_detects_excess_early_data() {
 
     let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
     assert!(client.early_data().is_some());
-    assert_eq!(client.early_data().unwrap().bytes_left(), 2024);
-    client.early_data().unwrap().flush().unwrap();
     assert_eq!(
-        client.early_data().unwrap().write(&[0xaa; 2024]).unwrap(),
+        client
+            .early_data()
+            .unwrap()
+            .bytes_left(),
+        2024
+    );
+    client
+        .early_data()
+        .unwrap()
+        .flush()
+        .unwrap();
+    assert_eq!(
+        client
+            .early_data()
+            .unwrap()
+            .write(&[0xaa; 2024])
+            .unwrap(),
         2024
     );
     assert_eq!(
@@ -4544,10 +5186,24 @@ fn server_detects_excess_streamed_early_data() {
 
     let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
     assert!(client.early_data().is_some());
-    assert_eq!(client.early_data().unwrap().bytes_left(), 2024);
-    client.early_data().unwrap().flush().unwrap();
     assert_eq!(
-        client.early_data().unwrap().write(&[0xaa; 1024]).unwrap(),
+        client
+            .early_data()
+            .unwrap()
+            .bytes_left(),
+        2024
+    );
+    client
+        .early_data()
+        .unwrap()
+        .flush()
+        .unwrap();
+    assert_eq!(
+        client
+            .early_data()
+            .unwrap()
+            .write(&[0xaa; 1024])
+            .unwrap(),
         1024
     );
     transfer(&mut client, &mut server);
@@ -4565,7 +5221,11 @@ fn server_detects_excess_streamed_early_data() {
     assert_eq!(&received_early_data[..], [0xaa; 1024]);
 
     assert_eq!(
-        client.early_data().unwrap().write(&[0xbb; 1000]).unwrap(),
+        client
+            .early_data()
+            .unwrap()
+            .write(&[0xbb; 1000])
+            .unwrap(),
         1000
     );
     transfer(&mut client, &mut server);
@@ -4579,8 +5239,8 @@ fn server_detects_excess_streamed_early_data() {
 
 mod test_quic {
     use rustls::{
-        quic::{self, ConnectionCommon},
         CipherSuiteCommon, Tls13CipherSuite,
+        quic::{self, ConnectionCommon},
     };
 
     use super::*;
@@ -4613,7 +5273,9 @@ mod test_quic {
             let mut buf = [0; 32];
             let (header, payload_tag) = buf.split_at_mut(8);
             let (payload, tag_buf) = payload_tag.split_at_mut(8);
-            let tag = x.encrypt_in_place(42, header, payload).unwrap();
+            let tag = x
+                .encrypt_in_place(42, header, payload)
+                .unwrap();
             tag_buf.copy_from_slice(tag.as_ref());
 
             let result = y.decrypt_in_place(42, header, payload_tag);
@@ -4669,22 +5331,38 @@ mod test_quic {
         assert!(client_initial.is_none());
         assert!(client.zero_rtt_keys().is_none());
         assert_eq!(server.quic_transport_parameters(), Some(client_params));
-        let server_hs = step(&mut server, &mut client).unwrap().unwrap();
+        let server_hs = step(&mut server, &mut client)
+            .unwrap()
+            .unwrap();
         assert!(server.zero_rtt_keys().is_none());
-        let client_hs = step(&mut client, &mut server).unwrap().unwrap();
+        let client_hs = step(&mut client, &mut server)
+            .unwrap()
+            .unwrap();
         assert!(compatible_keys(&server_hs, &client_hs));
         assert!(client.is_handshaking());
-        let server_1rtt = step(&mut server, &mut client).unwrap().unwrap();
+        let server_1rtt = step(&mut server, &mut client)
+            .unwrap()
+            .unwrap();
         assert!(!client.is_handshaking());
         assert_eq!(client.quic_transport_parameters(), Some(server_params));
         assert!(server.is_handshaking());
-        let client_1rtt = step(&mut client, &mut server).unwrap().unwrap();
+        let client_1rtt = step(&mut client, &mut server)
+            .unwrap()
+            .unwrap();
         assert!(!server.is_handshaking());
         assert!(compatible_keys(&server_1rtt, &client_1rtt));
         assert!(!compatible_keys(&server_hs, &server_1rtt));
 
-        assert!(step(&mut client, &mut server).unwrap().is_none());
-        assert!(step(&mut server, &mut client).unwrap().is_none());
+        assert!(
+            step(&mut client, &mut server)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            step(&mut server, &mut client)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(client.tls13_tickets_received(), 2);
 
         // 0-RTT handshake
@@ -4695,7 +5373,11 @@ mod test_quic {
             client_params.into(),
         )
         .unwrap();
-        assert!(client.negotiated_cipher_suite().is_some());
+        assert!(
+            client
+                .negotiated_cipher_suite()
+                .is_some()
+        );
 
         let mut server = quic::ServerConnection::new(
             server_config.clone(),
@@ -4714,9 +5396,15 @@ mod test_quic {
                 server_early.packet.as_ref()
             ));
         }
-        step(&mut server, &mut client).unwrap().unwrap();
-        step(&mut client, &mut server).unwrap().unwrap();
-        step(&mut server, &mut client).unwrap().unwrap();
+        step(&mut server, &mut client)
+            .unwrap()
+            .unwrap();
+        step(&mut client, &mut server)
+            .unwrap()
+            .unwrap();
+        step(&mut server, &mut client)
+            .unwrap()
+            .unwrap();
         assert!(client.is_early_data_accepted());
         // 0-RTT rejection
         {
@@ -4741,9 +5429,15 @@ mod test_quic {
             assert_eq!(client.quic_transport_parameters(), Some(server_params));
             assert!(client.zero_rtt_keys().is_some());
             assert!(server.zero_rtt_keys().is_none());
-            step(&mut server, &mut client).unwrap().unwrap();
-            step(&mut client, &mut server).unwrap().unwrap();
-            step(&mut server, &mut client).unwrap().unwrap();
+            step(&mut server, &mut client)
+                .unwrap()
+                .unwrap();
+            step(&mut client, &mut server)
+                .unwrap()
+                .unwrap();
+            step(&mut server, &mut client)
+                .unwrap()
+                .unwrap();
             assert!(!client.is_early_data_accepted());
         }
 
@@ -4761,7 +5455,9 @@ mod test_quic {
                 .unwrap();
 
         step(&mut client, &mut server).unwrap();
-        step(&mut server, &mut client).unwrap().unwrap();
+        step(&mut server, &mut client)
+            .unwrap()
+            .unwrap();
         assert!(step(&mut server, &mut client).is_err());
         assert_eq!(
             client.alert(),
@@ -4835,7 +5531,9 @@ mod test_quic {
                     .unwrap();
 
             assert_eq!(
-                step(&mut client, &mut server).err().unwrap(),
+                step(&mut client, &mut server)
+                    .err()
+                    .unwrap(),
                 Error::NoApplicationProtocol
             );
 
@@ -4858,13 +5556,15 @@ mod test_quic {
         client_config.alpn_protocols = vec!["foo".into()];
         let client_config = Arc::new(client_config);
 
-        assert!(quic::ClientConnection::new(
-            client_config,
-            quic::Version::V1,
-            server_name("localhost"),
-            b"client params".to_vec(),
-        )
-        .is_err());
+        assert!(
+            quic::ClientConnection::new(
+                client_config,
+                quic::Version::V1,
+                server_name("localhost"),
+                b"client params".to_vec(),
+            )
+            .is_err()
+        );
 
         let mut server_config = make_server_config_with_versions(
             KeyType::Ed25519,
@@ -4874,12 +5574,14 @@ mod test_quic {
         server_config.alpn_protocols = vec!["foo".into()];
         let server_config = Arc::new(server_config);
 
-        assert!(quic::ServerConnection::new(
-            server_config,
-            quic::Version::V1,
-            b"server params".to_vec(),
-        )
-        .is_err());
+        assert!(
+            quic::ServerConnection::new(
+                server_config,
+                quic::Version::V1,
+                b"server params".to_vec(),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -5065,9 +5767,15 @@ mod test_quic {
     const TLS13_AES_128_GCM_SHA256_WITHOUT_QUIC: SupportedCipherSuite =
         SupportedCipherSuite::Tls13(&Tls13CipherSuite {
             common: CipherSuiteCommon {
-                suite: TLS13_AES_128_GCM_SHA256_INNER.common.suite,
-                hash_provider: TLS13_AES_128_GCM_SHA256_INNER.common.hash_provider,
-                confidentiality_limit: TLS13_AES_128_GCM_SHA256_INNER.common.confidentiality_limit,
+                suite: TLS13_AES_128_GCM_SHA256_INNER
+                    .common
+                    .suite,
+                hash_provider: TLS13_AES_128_GCM_SHA256_INNER
+                    .common
+                    .hash_provider,
+                confidentiality_limit: TLS13_AES_128_GCM_SHA256_INNER
+                    .common
+                    .confidentiality_limit,
             },
             hkdf_provider: TLS13_AES_128_GCM_SHA256_INNER.hkdf_provider,
             aead_alg: TLS13_AES_128_GCM_SHA256_INNER.aead_alg,
@@ -5084,8 +5792,8 @@ mod test_quic {
     #[test]
     fn packet_key_api() {
         use cipher_suite::TLS13_AES_128_GCM_SHA256;
-        use rustls::quic::{Keys, Version};
         use rustls::Side;
+        use rustls::quic::{Keys, Version};
 
         // Test vectors: https://www.rfc-editor.org/rfc/rfc9001.html#name-client-initial
         const CONNECTION_ID: &[u8] = &[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
@@ -5118,8 +5826,14 @@ mod test_quic {
 
         let client_keys = Keys::initial(
             Version::V1,
-            TLS13_AES_128_GCM_SHA256.tls13().unwrap(),
-            TLS13_AES_128_GCM_SHA256.tls13().unwrap().quic.unwrap(),
+            TLS13_AES_128_GCM_SHA256
+                .tls13()
+                .unwrap(),
+            TLS13_AES_128_GCM_SHA256
+                .tls13()
+                .unwrap()
+                .quic
+                .unwrap(),
             CONNECTION_ID,
             Side::Client,
         );
@@ -5246,8 +5960,14 @@ mod test_quic {
 
         let server_keys = Keys::initial(
             Version::V1,
-            TLS13_AES_128_GCM_SHA256.tls13().unwrap(),
-            TLS13_AES_128_GCM_SHA256.tls13().unwrap().quic.unwrap(),
+            TLS13_AES_128_GCM_SHA256
+                .tls13()
+                .unwrap(),
+            TLS13_AES_128_GCM_SHA256
+                .tls13()
+                .unwrap()
+                .quic
+                .unwrap(),
             CONNECTION_ID,
             Side::Server,
         );
@@ -5680,7 +6400,10 @@ fn test_client_mtu_reduction() {
             panic!()
         }
         fn write_vectored(&mut self, b: &[io::IoSlice<'_>]) -> io::Result<usize> {
-            let writes = b.iter().map(|slice| slice.len()).collect::<Vec<usize>>();
+            let writes = b
+                .iter()
+                .map(|slice| slice.len())
+                .collect::<Vec<usize>>();
             let len = writes.iter().sum();
             self.writevs.push(writes);
             Ok(len)
@@ -5690,7 +6413,9 @@ fn test_client_mtu_reduction() {
     fn collect_write_lengths(client: &mut ClientConnection) -> Vec<usize> {
         let mut collector = CollectWrites { writevs: vec![] };
 
-        client.write_tls(&mut collector).unwrap();
+        client
+            .write_tls(&mut collector)
+            .unwrap();
         assert_eq!(collector.writevs.len(), 1);
         collector.writevs[0].clone()
     }
@@ -5720,7 +6445,10 @@ fn test_server_mtu_reduction() {
     );
 
     let big_data = [0u8; 2048];
-    server.writer().write_all(&big_data).unwrap();
+    server
+        .writer()
+        .write_all(&big_data)
+        .unwrap();
 
     let encryption_overhead = 20; // FIXME: see issue #991
 
@@ -5731,9 +6459,11 @@ fn test_server_mtu_reduction() {
         server.write_tls(&mut pipe).unwrap();
 
         assert_eq!(pipe.writevs.len(), 1);
-        assert!(pipe.writevs[0]
-            .iter()
-            .all(|x| *x <= 64 + encryption_overhead));
+        assert!(
+            pipe.writevs[0]
+                .iter()
+                .all(|x| *x <= 64 + encryption_overhead)
+        );
     }
 
     client.process_new_packets().unwrap();
@@ -5743,9 +6473,11 @@ fn test_server_mtu_reduction() {
         let mut pipe = OtherSession::new(&mut client);
         server.write_tls(&mut pipe).unwrap();
         assert_eq!(pipe.writevs.len(), 1);
-        assert!(pipe.writevs[0]
-            .iter()
-            .all(|x| *x <= 64 + encryption_overhead));
+        assert!(
+            pipe.writevs[0]
+                .iter()
+                .all(|x| *x <= 64 + encryption_overhead)
+        );
     }
 
     client.process_new_packets().unwrap();
@@ -5998,8 +6730,6 @@ fn test_client_tls12_no_resume_after_server_downgrade() {
 
 #[test]
 fn test_acceptor() {
-    use rustls::server::Acceptor;
-
     let provider = provider::default_provider();
     let client_config = Arc::new(make_client_config(KeyType::Ed25519, &provider));
     let mut client = ClientConnection::new(client_config, server_name("localhost")).unwrap();
@@ -6008,7 +6738,9 @@ fn test_acceptor() {
 
     let server_config = Arc::new(make_server_config(KeyType::Ed25519, &provider));
     let mut acceptor = Acceptor::default();
-    acceptor.read_tls(&mut buf.as_slice()).unwrap();
+    acceptor
+        .read_tls(&mut buf.as_slice())
+        .unwrap();
     let accepted = acceptor.accept().unwrap().unwrap();
     let ch = accepted.client_hello();
     assert_eq!(ch.server_name(), Some("localhost"));
@@ -6021,12 +6753,18 @@ fn test_acceptor() {
             .collect::<Vec<NamedGroup>>()
     );
 
-    let server = accepted.into_connection(server_config).unwrap();
+    let server = accepted
+        .into_connection(server_config)
+        .unwrap();
     assert!(server.wants_write());
 
     // Reusing an acceptor is not allowed
     assert_eq!(
-        acceptor.read_tls(&mut [0u8].as_ref()).err().unwrap().kind(),
+        acceptor
+            .read_tls(&mut [0u8].as_ref())
+            .err()
+            .unwrap()
+            .kind(),
         io::ErrorKind::Other,
     );
     assert_eq!(
@@ -6036,10 +6774,14 @@ fn test_acceptor() {
 
     let mut acceptor = Acceptor::default();
     assert!(acceptor.accept().unwrap().is_none());
-    acceptor.read_tls(&mut &buf[..3]).unwrap(); // incomplete message
+    acceptor
+        .read_tls(&mut &buf[..3])
+        .unwrap(); // incomplete message
     assert!(acceptor.accept().unwrap().is_none());
 
-    acceptor.read_tls(&mut [0x80, 0x00].as_ref()).unwrap(); // invalid message (len = 32k bytes)
+    acceptor
+        .read_tls(&mut [0x80, 0x00].as_ref())
+        .unwrap(); // invalid message (len = 32k bytes)
     let (err, mut alert) = acceptor.accept().unwrap_err();
     assert_eq!(err, Error::InvalidMessage(InvalidMessage::MessageTooLarge));
     let mut alert_content = Vec::new();
@@ -6089,9 +6831,101 @@ fn test_acceptor() {
 }
 
 #[test]
-fn test_acceptor_rejected_handshake() {
-    use rustls::server::Acceptor;
+fn client_hello_acceptor_rejects_record_containing_subsequent_messages() {
+    let mut hello = encoding::basic_client_hello(vec![]);
+    hello.extend(encoding::handshake_framing(
+        HandshakeType::EncryptedExtensions,
+        vec![0, 0],
+    ));
+    hello.extend(encoding::handshake_framing(
+        HandshakeType::Finished,
+        vec![0; 32],
+    ));
+    let hello = encoding::message_framing(ContentType::Handshake, ProtocolVersion::TLSv1_2, hello);
 
+    let mut acceptor = Acceptor::default();
+    acceptor
+        .read_tls(&mut hello.as_slice())
+        .unwrap();
+    let (err, mut alert) = acceptor.accept().unwrap_err();
+    assert_eq!(err, PeerMisbehaved::KeyEpochWithPendingFragment.into());
+    let mut alert_content = Vec::new();
+    let _ = alert.write(&mut alert_content);
+    assert_eq!(
+        alert_content,
+        build_alert(AlertLevel::Fatal, AlertDescription::UnexpectedMessage, &[])
+    );
+}
+
+#[test]
+fn client_connection_rejects_record_containing_subsequent_messages() {
+    let mut server_flight = encoding::server_hello(
+        ProtocolVersion::TLSv1_2,
+        &[b'a'; 32],
+        &[0],
+        CipherSuite::TLS13_AES_128_GCM_SHA256,
+        vec![
+            encoding::Extension::new_versions_server_tls13(),
+            encoding::Extension::new_dummy_key_share_server(),
+        ],
+    );
+    server_flight.extend(encoding::handshake_framing(
+        HandshakeType::EncryptedExtensions,
+        vec![0, 0],
+    ));
+    server_flight.extend(encoding::handshake_framing(
+        HandshakeType::Finished,
+        vec![0; 32],
+    ));
+    let server_flight = encoding::message_framing(
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        server_flight,
+    );
+
+    let provider = CryptoProvider {
+        kx_groups: vec![provider::kx_group::SECP256R1],
+        ..provider::default_provider()
+    };
+    let (mut client, _) = make_pair(KeyType::Rsa2048, &provider);
+    client
+        .read_tls(&mut server_flight.as_slice())
+        .unwrap();
+    assert_eq!(
+        client
+            .process_new_packets()
+            .unwrap_err(),
+        PeerMisbehaved::KeyEpochWithPendingFragment.into()
+    );
+}
+
+#[test]
+fn server_connection_rejects_record_containing_subsequent_messages() {
+    let mut client_flight = encoding::basic_client_hello(vec![]);
+    client_flight.extend(encoding::handshake_framing(
+        HandshakeType::Finished,
+        vec![0; 32],
+    ));
+    let client_flight = encoding::message_framing(
+        ContentType::Handshake,
+        ProtocolVersion::TLSv1_2,
+        client_flight,
+    );
+
+    let (_, mut server) = make_pair(KeyType::Rsa2048, &provider::default_provider());
+    server
+        .read_tls(&mut client_flight.as_slice())
+        .unwrap();
+    assert_eq!(
+        server
+            .process_new_packets()
+            .unwrap_err(),
+        PeerMisbehaved::KeyEpochWithPendingFragment.into()
+    );
+}
+
+#[test]
+fn test_acceptor_rejected_handshake() {
     let client_config = finish_client_config(
         KeyType::Ed25519,
         ClientConfig::builder_with_provider(provider::default_provider().into())
@@ -6109,12 +6943,16 @@ fn test_acceptor_rejected_handshake() {
             .unwrap(),
     );
     let mut acceptor = Acceptor::default();
-    acceptor.read_tls(&mut buf.as_slice()).unwrap();
+    acceptor
+        .read_tls(&mut buf.as_slice())
+        .unwrap();
     let accepted = acceptor.accept().unwrap().unwrap();
     let ch = accepted.client_hello();
     assert_eq!(ch.server_name(), Some("localhost"));
 
-    let (err, mut alert) = accepted.into_connection(server_config.into()).unwrap_err();
+    let (err, mut alert) = accepted
+        .into_connection(server_config.into())
+        .unwrap_err();
     assert_eq!(
         err,
         Error::PeerIncompatible(PeerIncompatible::Tls12NotOfferedOrEnabled)
@@ -6215,8 +7053,12 @@ fn test_secret_extraction_enabled() {
         do_handshake(&mut client, &mut server);
 
         // The handshake is finished, we're now able to extract traffic secrets
-        let client_secrets = client.dangerous_extract_secrets().unwrap();
-        let server_secrets = server.dangerous_extract_secrets().unwrap();
+        let client_secrets = client
+            .dangerous_extract_secrets()
+            .unwrap();
+        let server_secrets = server
+            .dangerous_extract_secrets()
+            .unwrap();
 
         // Comparing secrets for equality is something you should never have to
         // do in production code, so ConnectionTrafficSecrets doesn't implement
@@ -6279,8 +7121,12 @@ fn test_secret_extract_produces_correct_variant() {
 
         do_handshake(&mut client, &mut server);
 
-        let client_secrets = client.dangerous_extract_secrets().unwrap();
-        let server_secrets = server.dangerous_extract_secrets().unwrap();
+        let client_secrets = client
+            .dangerous_extract_secrets()
+            .unwrap();
+        let server_secrets = server
+            .dangerous_extract_secrets()
+            .unwrap();
 
         assert!(f(client_secrets.tx.1));
         assert!(f(client_secrets.rx.1));
@@ -6339,11 +7185,15 @@ fn test_secret_extraction_disabled_or_too_early() {
         let (client, server) = make_pair_for_arc_configs(&client_config, &server_config);
 
         assert!(
-            client.dangerous_extract_secrets().is_err(),
+            client
+                .dangerous_extract_secrets()
+                .is_err(),
             "extraction should fail until handshake completes"
         );
         assert!(
-            server.dangerous_extract_secrets().is_err(),
+            server
+                .dangerous_extract_secrets()
+                .is_err(),
             "extraction should fail until handshake completes"
         );
 
@@ -6351,8 +7201,18 @@ fn test_secret_extraction_disabled_or_too_early() {
 
         do_handshake(&mut client, &mut server);
 
-        assert_eq!(server_enable, server.dangerous_extract_secrets().is_ok());
-        assert_eq!(client_enable, client.dangerous_extract_secrets().is_ok());
+        assert_eq!(
+            server_enable,
+            server
+                .dangerous_extract_secrets()
+                .is_ok()
+        );
+        assert_eq!(
+            client_enable,
+            client
+                .dangerous_extract_secrets()
+                .is_ok()
+        );
     }
 }
 
@@ -6382,12 +7242,25 @@ fn test_received_plaintext_backpressure() {
 
     // Fill the server's received plaintext buffer with 16k bytes
     let client_buf = [0; 16_385];
-    dbg!(client.writer().write(&client_buf).unwrap());
+    dbg!(
+        client
+            .writer()
+            .write(&client_buf)
+            .unwrap()
+    );
     let mut network_buf = Vec::with_capacity(32_768);
-    let sent = dbg!(client.write_tls(&mut network_buf).unwrap());
+    let sent = dbg!(
+        client
+            .write_tls(&mut network_buf)
+            .unwrap()
+    );
     let mut read = 0;
     while read < sent {
-        let new = dbg!(server.read_tls(&mut &network_buf[read..sent]).unwrap());
+        let new = dbg!(
+            server
+                .read_tls(&mut &network_buf[read..sent])
+                .unwrap()
+        );
         if new == 4096 {
             read += new;
         } else {
@@ -6397,17 +7270,38 @@ fn test_received_plaintext_backpressure() {
     server.process_new_packets().unwrap();
 
     // Send two more bytes from client to server
-    dbg!(client.writer().write(&client_buf[..2]).unwrap());
-    let sent = dbg!(client.write_tls(&mut network_buf).unwrap());
+    dbg!(
+        client
+            .writer()
+            .write(&client_buf[..2])
+            .unwrap()
+    );
+    let sent = dbg!(
+        client
+            .write_tls(&mut network_buf)
+            .unwrap()
+    );
 
     // Get an error because the received plaintext buffer is full
-    assert!(server.read_tls(&mut &network_buf[..sent]).is_err());
+    assert!(
+        server
+            .read_tls(&mut &network_buf[..sent])
+            .is_err()
+    );
 
     // Read out some of the plaintext
-    server.reader().read_exact(&mut [0; 2]).unwrap();
+    server
+        .reader()
+        .read_exact(&mut [0; 2])
+        .unwrap();
 
     // Now there's room again in the plaintext buffer
-    assert_eq!(server.read_tls(&mut &network_buf[..sent]).unwrap(), 24);
+    assert_eq!(
+        server
+            .read_tls(&mut &network_buf[..sent])
+            .unwrap(),
+        24
+    );
 }
 
 #[test]
@@ -6674,6 +7568,75 @@ fn test_server_fips_service_indicator_includes_require_ems() {
     assert!(!server_config.fips());
 }
 
+// `EchMode::Enable` must restrict the client to TLS 1.3, while ECH GREASE
+// must be negotiable with a TLS 1.2-only server. Negotiation with a
+// TLS-1.2-only server is therefore the observable difference.
+#[cfg(all(feature = "aws_lc_rs", feature = "tls12"))]
+#[test]
+fn with_ech_mode_gates_tls12_negotiation() {
+    let provider = provider::default_provider();
+
+    let suite = ALL_SUPPORTED_SUITES
+        .first()
+        .expect("HPKE suites available");
+    let (public_key, _) = suite.generate_key_pair().unwrap();
+    let suite_id = suite.suite();
+    let ech_config = {
+        let bogus_config = EchConfigPayload::V18(EchConfigContents {
+            key_config: HpkeKeyConfig {
+                config_id: 10,
+                kem_id: suite_id.kem,
+                public_key: PayloadU16::new(public_key.0.clone()),
+                symmetric_cipher_suites: vec![HpkeSymmetricCipherSuite {
+                    kdf_id: suite_id.sym.kdf_id,
+                    aead_id: suite_id.sym.aead_id,
+                }],
+            },
+            maximum_name_length: 0,
+            public_name: DnsName::try_from("example.com").unwrap(),
+            extensions: vec![],
+        });
+        let mut bytes = Vec::new();
+        vec![bogus_config].encode(&mut bytes);
+        EchConfig::new(EchConfigListBytes::from(bytes), &[*suite]).unwrap()
+    };
+
+    let tls12_server = || {
+        Arc::new(make_server_config_with_versions(
+            KeyType::Rsa2048,
+            &[&rustls::version::TLS12],
+            &provider,
+        ))
+    };
+
+    // Enable: with TLS 1.2 unavailable to the client, the handshake must
+    // fail rather than degrade to TLS 1.2 with plaintext SNI.
+    let config = ClientConfig::builder_with_provider(provider.clone().into())
+        .with_ech(EchMode::Enable(ech_config))
+        .unwrap();
+    let client_config = finish_client_config(KeyType::Rsa2048, config);
+    let mut server = ServerConnection::new(tls12_server()).unwrap();
+    let mut client =
+        ClientConnection::new(Arc::new(client_config), server_name("localhost")).unwrap();
+    assert!(
+        do_handshake_until_error(&mut client, &mut server).is_err(),
+        "EchMode::Enable must not negotiate TLS 1.2"
+    );
+
+    // Grease: negotiation with the same TLS 1.2-only server must succeed.
+    let config = ClientConfig::builder_with_provider(provider.clone().into())
+        .with_ech(EchMode::Grease(EchGreaseConfig::new(*suite, public_key)))
+        .unwrap();
+    let client_config = finish_client_config(KeyType::Rsa2048, config);
+    let mut server = ServerConnection::new(tls12_server()).unwrap();
+    let mut client =
+        ClientConnection::new(Arc::new(client_config), server_name("localhost")).unwrap();
+    assert!(
+        do_handshake_until_error(&mut client, &mut server).is_ok(),
+        "EchMode::Grease must still negotiate TLS 1.2"
+    );
+}
+
 #[cfg(feature = "aws_lc_rs")]
 #[test]
 fn test_client_fips_service_indicator_includes_ech_hpke_suite() {
@@ -6755,7 +7718,10 @@ fn test_complete_io_errors_if_close_notify_received_too_early() {
 
     let mut stream = FakeStream(client_hello_followed_by_close_notify_alert);
     assert_eq!(
-        server.complete_io(&mut stream).unwrap_err().kind(),
+        server
+            .complete_io(&mut stream)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::UnexpectedEof
     );
 }
@@ -6764,11 +7730,17 @@ fn test_complete_io_errors_if_close_notify_received_too_early() {
 fn test_complete_io_with_no_io_needed() {
     let (mut client, mut server) = make_pair(KeyType::Rsa2048, &provider::default_provider());
     do_handshake(&mut client, &mut server);
-    client.writer().write_all(b"hello").unwrap();
+    client
+        .writer()
+        .write_all(b"hello")
+        .unwrap();
     client.send_close_notify();
     transfer(&mut client, &mut server);
     server.process_new_packets().unwrap();
-    server.writer().write_all(b"hello").unwrap();
+    server
+        .writer()
+        .write_all(b"hello")
+        .unwrap();
     server.send_close_notify();
     transfer(&mut server, &mut client);
     client.process_new_packets().unwrap();
@@ -6778,15 +7750,28 @@ fn test_complete_io_with_no_io_needed() {
     assert!(!client.wants_read());
     assert!(!server.wants_write());
     assert!(!server.wants_read());
-    assert_eq!(client.complete_io(&mut FakeStream(&[])).unwrap(), (0, 0));
-    assert_eq!(server.complete_io(&mut FakeStream(&[])).unwrap(), (0, 0));
+    assert_eq!(
+        client
+            .complete_io(&mut FakeStream(&[]))
+            .unwrap(),
+        (0, 0)
+    );
+    assert_eq!(
+        server
+            .complete_io(&mut FakeStream(&[]))
+            .unwrap(),
+        (0, 0)
+    );
 }
 
 #[test]
 fn test_junk_after_close_notify_received() {
     let (mut client, mut server) = make_pair(KeyType::Rsa2048, &provider::default_provider());
     do_handshake(&mut client, &mut server);
-    client.writer().write_all(b"hello").unwrap();
+    client
+        .writer()
+        .write_all(b"hello")
+        .unwrap();
     client.send_close_notify();
 
     let mut client_buffer = vec![];
@@ -6806,11 +7791,20 @@ fn test_junk_after_close_notify_received() {
 
     // can read data received prior to close_notify
     let mut received_data = [0u8; 128];
-    let len = server.reader().read(&mut received_data).unwrap();
+    let len = server
+        .reader()
+        .read(&mut received_data)
+        .unwrap();
     assert_eq!(&received_data[..len], b"hello");
 
     // but subsequent reads just report clean EOF
-    assert_eq!(server.reader().read(&mut received_data).unwrap(), 0);
+    assert_eq!(
+        server
+            .reader()
+            .read(&mut received_data)
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -6818,16 +7812,31 @@ fn test_data_after_close_notify_is_ignored() {
     let (mut client, mut server) = make_pair(KeyType::Rsa2048, &provider::default_provider());
     do_handshake(&mut client, &mut server);
 
-    client.writer().write_all(b"before").unwrap();
+    client
+        .writer()
+        .write_all(b"before")
+        .unwrap();
     client.send_close_notify();
-    client.writer().write_all(b"after").unwrap();
+    client
+        .writer()
+        .write_all(b"after")
+        .unwrap();
     transfer(&mut client, &mut server);
     server.process_new_packets().unwrap();
 
     let mut received_data = [0u8; 128];
-    let count = server.reader().read(&mut received_data).unwrap();
+    let count = server
+        .reader()
+        .read(&mut received_data)
+        .unwrap();
     assert_eq!(&received_data[..count], b"before");
-    assert_eq!(server.reader().read(&mut received_data).unwrap(), 0);
+    assert_eq!(
+        server
+            .reader()
+            .read(&mut received_data)
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -6875,7 +7884,12 @@ fn test_read_tls_artificial_eof_after_close_notify() {
     server.process_new_packets().unwrap();
 
     let buf = [1, 2, 3, 4];
-    assert_eq!(server.read_tls(&mut io::Cursor::new(buf)).unwrap(), 0);
+    assert_eq!(
+        server
+            .read_tls(&mut io::Cursor::new(buf))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -7242,7 +8256,9 @@ fn test_illegal_server_renegotiation_attempt_after_tls13_handshake() {
         )),
     };
     raw_server.encrypt_and_send(&msg, &mut client);
-    let err = client.process_new_packets().unwrap_err();
+    let err = client
+        .process_new_packets()
+        .unwrap_err();
     assert_eq!(
         err,
         Error::InappropriateHandshakeMessage {
@@ -7286,7 +8302,9 @@ fn test_illegal_server_renegotiation_attempt_after_tls12_handshake() {
     // second is fatal
     raw_server.encrypt_and_send(&msg, &mut client);
     assert_eq!(
-        client.process_new_packets().unwrap_err(),
+        client
+            .process_new_packets()
+            .unwrap_err(),
         Error::PeerMisbehaved(PeerMisbehaved::TooManyRenegotiationRequests)
     );
 }
@@ -7310,7 +8328,9 @@ fn test_illegal_client_renegotiation_attempt_after_tls13_handshake() {
         payload: Payload::new(encoding::basic_client_hello(vec![])),
     };
     raw_client.encrypt_and_send(&msg, &mut server);
-    let err = server.process_new_packets().unwrap_err();
+    let err = server
+        .process_new_packets()
+        .unwrap_err();
     assert_eq!(
         format!("{err:?}"),
         "InappropriateHandshakeMessage { expect_types: [KeyUpdate], got_type: ClientHello }"
@@ -7338,7 +8358,9 @@ fn test_illegal_client_renegotiation_attempt_during_tls12_handshake() {
         .read_tls(&mut io::Cursor::new(&client_hello))
         .unwrap();
     assert_eq!(
-        server.process_new_packets().unwrap_err(),
+        server
+            .process_new_packets()
+            .unwrap_err(),
         Error::InappropriateHandshakeMessage {
             expect_types: vec![HandshakeType::ClientKeyExchange],
             got_type: HandshakeType::ClientHello
@@ -7350,11 +8372,15 @@ fn test_illegal_client_renegotiation_attempt_during_tls12_handshake() {
 fn test_refresh_traffic_keys_during_handshake() {
     let (mut client, mut server) = make_pair(KeyType::Ed25519, &provider::default_provider());
     assert_eq!(
-        client.refresh_traffic_keys().unwrap_err(),
+        client
+            .refresh_traffic_keys()
+            .unwrap_err(),
         Error::HandshakeNotComplete
     );
     assert_eq!(
-        server.refresh_traffic_keys().unwrap_err(),
+        server
+            .refresh_traffic_keys()
+            .unwrap_err(),
         Error::HandshakeNotComplete
     );
 }
@@ -7365,8 +8391,14 @@ fn test_refresh_traffic_keys() {
     do_handshake(&mut client, &mut server);
 
     fn check_both_directions(client: &mut ClientConnection, server: &mut ServerConnection) {
-        client.writer().write_all(b"to-server-1").unwrap();
-        server.writer().write_all(b"to-client-1").unwrap();
+        client
+            .writer()
+            .write_all(b"to-server-1")
+            .unwrap();
+        server
+            .writer()
+            .write_all(b"to-client-1")
+            .unwrap();
         transfer(client, server);
         server.process_new_packets().unwrap();
 
@@ -7418,7 +8450,10 @@ fn test_automatic_refresh_traffic_keys() {
 
     for i in 0..(CONFIDENTIALITY_LIMIT + 16) {
         let message = format!("{i:08}");
-        client.writer().write_all(message.as_bytes()).unwrap();
+        client
+            .writer()
+            .write_all(message.as_bytes())
+            .unwrap();
         let transferred = transfer(&mut client, &mut server);
         println!(
             "{}: {} -> {:?}",
@@ -7443,7 +8478,10 @@ fn test_automatic_refresh_traffic_keys() {
 
     // finally, server writes and pumps its key_update response
     let message = b"finished";
-    server.writer().write_all(message).unwrap();
+    server
+        .writer()
+        .write_all(message)
+        .unwrap();
     let transferred = transfer(&mut server, &mut client);
 
     println!(
@@ -7477,7 +8515,10 @@ fn tls12_connection_fails_after_key_reaches_confidentiality_limit() {
 
     for i in 0..CONFIDENTIALITY_LIMIT {
         let message = format!("{i:08}");
-        client.writer().write_all(message.as_bytes()).unwrap();
+        client
+            .writer()
+            .write_all(message.as_bytes())
+            .unwrap();
         let transferred = transfer(&mut client, &mut server);
         println!(
             "{}: {} -> {:?}",
@@ -7534,10 +8575,14 @@ fn tls13_packed_handshake() {
         ClientConnection::new(Arc::new(client_config), server_name("localhost")).unwrap();
 
     let mut hello = Vec::new();
-    client.write_tls(&mut io::Cursor::new(&mut hello)).unwrap();
+    client
+        .write_tls(&mut io::Cursor::new(&mut hello))
+        .unwrap();
 
     let first_flight = include_bytes!("data/bug2040-message-1.bin");
-    client.read_tls(&mut io::Cursor::new(first_flight)).unwrap();
+    client
+        .read_tls(&mut io::Cursor::new(first_flight))
+        .unwrap();
     client.process_new_packets().unwrap();
 
     let second_flight = include_bytes!("data/bug2040-message-2.bin");
@@ -7545,7 +8590,9 @@ fn tls13_packed_handshake() {
         .read_tls(&mut io::Cursor::new(second_flight))
         .unwrap();
     assert_eq!(
-        client.process_new_packets().unwrap_err(),
+        client
+            .process_new_packets()
+            .unwrap_err(),
         Error::InvalidCertificate(CertificateError::UnknownIssuer),
     );
 }
@@ -7604,7 +8651,9 @@ fn hybrid_kx_component_share_offered_but_server_chooses_something_else() {
     server.process_new_packets().unwrap();
     transfer(&mut server, &mut client_1);
     assert_eq!(
-        client_1.process_new_packets().unwrap_err(),
+        client_1
+            .process_new_packets()
+            .unwrap_err(),
         PeerMisbehaved::WrongGroupForKeyShare.into()
     );
 }
@@ -7773,4 +8822,52 @@ fn tls13_ticket_request_not_sent_when_none() {
         .filter(|op| matches!(op, ClientStorageOp::InsertTls13Ticket(_)))
         .count();
     assert_eq!(ticket_inserts, 2);
+}
+
+#[cfg(feature = "aws_lc_rs")]
+#[test]
+fn ml_dsa() {
+    if !provider_is_aws_lc_rs() {
+        return;
+    }
+
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_44).unwrap();
+    let mut ca_params = CertificateParams::new(vec!["Test CA".into()]).unwrap();
+    ca_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyCertSign,
+    ];
+    ca_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let issuer = CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+
+    let ee_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+    let ee_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+    let ee_cert = ee_params
+        .signed_by(&ee_key, &issuer)
+        .unwrap();
+
+    let provider = Arc::new(provider::default_provider());
+    let server_config = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![ee_cert.der().clone()],
+            PrivateKeyDer::try_from(ee_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(issuer.der().clone()).unwrap();
+    let client_config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+    let mut client =
+        ClientConnection::new(Arc::new(client_config), "localhost".try_into().unwrap()).unwrap();
+    let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
+    do_handshake(&mut client, &mut server);
 }

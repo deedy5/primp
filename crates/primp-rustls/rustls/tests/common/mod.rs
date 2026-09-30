@@ -3,10 +3,10 @@
 
 pub use std::sync::Arc;
 
+use rustls::RootCertStore;
 use rustls::client::{ClientConfig, ServerCertVerifierBuilder, WebPkiServerVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::server::{ClientCertVerifierBuilder, ServerConfig, WebPkiClientVerifier};
-use rustls::RootCertStore;
 pub use rustls_test::*;
 
 pub fn server_config_builder(

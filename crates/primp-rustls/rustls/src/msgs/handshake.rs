@@ -20,7 +20,7 @@ use crate::error::InvalidMessage;
 #[cfg(feature = "tls12")]
 use crate::ffdhe_groups::FfdheGroup;
 use crate::log::warn;
-use crate::msgs::base::{MaybeEmpty, NonEmpty, Payload, PayloadU16, PayloadU24, PayloadU8};
+use crate::msgs::base::{MaybeEmpty, NonEmpty, Payload, PayloadU8, PayloadU16, PayloadU24};
 use crate::msgs::codec::{
     self, Codec, LengthPrefixedBuffer, ListLength, Reader, TlsListElement, TlsListIter,
 };
@@ -308,7 +308,9 @@ impl<'a> Codec<'a> for ServerNamePayload<'a> {
         ServerNameType::HostName.encode(server_name_list.buf);
         let name_slice = dns_name.as_ref().as_bytes();
         (name_slice.len() as u16).encode(server_name_list.buf);
-        server_name_list.buf.extend_from_slice(name_slice);
+        server_name_list
+            .buf
+            .extend_from_slice(name_slice);
     }
 
     fn read(r: &mut Reader<'a>) -> Result<Self, InvalidMessage> {
@@ -895,9 +897,6 @@ extension_struct! {
         ExtensionType::ServerName =>
             pub(crate) server_name: Option<ServerNamePayload<'a>>,
 
-        /// Maximum fragment length (RFC6066)
-        ExtensionType::MaxFragmentLength =>
-            pub(crate) max_fragment_length: Option<u8>,
 
         /// Certificate status is requested (RFC6066)
         ExtensionType::StatusRequest =>
@@ -907,9 +906,6 @@ extension_struct! {
         ExtensionType::SCT =>
             pub(crate) signed_certificate_timestamp: Option<()>,
 
-        /// Padding extension (RFC7685)
-        ExtensionType::Padding =>
-            pub(crate) padding: Option<u16>,
 
         /// Supported groups (RFC4492/RFC8446)
         ExtensionType::EllipticCurves =>
@@ -1003,9 +999,6 @@ extension_struct! {
         ExtensionType::EncryptedClientHelloOuterExtensions =>
             pub(crate) encrypted_client_hello_outer: Option<Vec<ExtensionType>>,
 
-        /// Application Settings (ALPS) extension for Chrome fingerprinting
-        ExtensionType::ApplicationSettings =>
-            pub(crate) application_settings: Option<Payload<'a>>,
 
         /// Delegated credentials extension for Firefox fingerprinting (RFC 9347)
         ExtensionType::DelegatedCredentials =>
@@ -1021,9 +1014,6 @@ extension_struct! {
         /// Used for GREASE and other non-standard extensions.
         pub(crate) unknown_extensions: Vec<(ExtensionType, Payload<'a>)>,
 
-        /// When true, ECH extension is inserted before trailing GREASE extensions
-        /// in contiguous_extensions (for Chrome fingerprinting compatibility).
-        pub(crate) ech_before_trailing_grease: bool,
     }
 }
 
@@ -1031,10 +1021,8 @@ impl ClientExtensions<'_> {
     pub(crate) fn into_owned(self) -> ClientExtensions<'static> {
         let Self {
             server_name,
-            max_fragment_length,
             certificate_status_request,
             signed_certificate_timestamp,
-            padding,
             named_groups,
             ec_point_formats,
             signature_schemes,
@@ -1058,19 +1046,15 @@ impl ClientExtensions<'_> {
             transport_parameters_draft,
             encrypted_client_hello,
             encrypted_client_hello_outer,
-            application_settings,
             delegated_credentials,
             order_seed,
             contiguous_extensions,
             unknown_extensions,
-            ech_before_trailing_grease,
         } = self;
         ClientExtensions {
             server_name: server_name.map(|x| x.into_owned()),
-            max_fragment_length,
             certificate_status_request,
             signed_certificate_timestamp,
-            padding,
             named_groups,
             ec_point_formats,
             signature_schemes,
@@ -1080,7 +1064,6 @@ impl ClientExtensions<'_> {
             extended_master_secret_request,
             certificate_compression_algorithms,
             record_size_limit,
-            application_settings: application_settings.map(|x| x.into_owned()),
             session_ticket,
             preshared_key_offer,
             early_data_request,
@@ -1102,7 +1085,6 @@ impl ClientExtensions<'_> {
                 .into_iter()
                 .map(|(t, p)| (t, p.into_owned()))
                 .collect(),
-            ech_before_trailing_grease,
         }
     }
 
@@ -1121,55 +1103,27 @@ impl ClientExtensions<'_> {
             .copied()
             .filter(|ext| match *ext {
                 ExtensionType::EncryptedClientHello => self.encrypted_client_hello.is_some(),
-                ExtensionType::CompressCertificate => {
-                    self.certificate_compression_algorithms.is_some()
-                }
+                ExtensionType::CompressCertificate => self
+                    .certificate_compression_algorithms
+                    .is_some(),
                 _ => true,
             })
             .collect::<Vec<_>>();
 
-        if self.ech_before_trailing_grease
-            && (self.encrypted_client_hello_outer.is_some()
-                || self.encrypted_client_hello.is_some())
+        exts.extend(&contiguous);
+
+        // Add ECH only if not already in contiguous_extensions
+        if self
+            .encrypted_client_hello_outer
+            .is_some()
+            && !contiguous.contains(&ExtensionType::EncryptedClientHelloOuterExtensions)
         {
-            // Chrome mode: insert ECH before trailing GREASE extensions in contiguous list.
-            // Count trailing GREASE extensions (0x?A?A pattern).
-            let trailing_grease_count = contiguous
-                .iter()
-                .rev()
-                .take_while(|ext| {
-                    let val = u16::from(**ext);
-                    let bytes = val.to_be_bytes();
-                    bytes[0] == bytes[1] && (bytes[0] & 0x0f) == 0x0a
-                })
-                .count();
-
-            let split_pos = contiguous.len() - trailing_grease_count;
-
-            exts.extend(&contiguous[..split_pos]);
-
-            if self.encrypted_client_hello_outer.is_some() {
-                exts.push(ExtensionType::EncryptedClientHelloOuterExtensions);
-            }
-            if self.encrypted_client_hello.is_some() {
-                exts.push(ExtensionType::EncryptedClientHello);
-            }
-
-            exts.extend(&contiguous[split_pos..]);
-        } else {
-            exts.extend(&contiguous);
-
-            // Add ECH and PSK only if not already in contiguous_extensions
-            if self.encrypted_client_hello_outer.is_some()
-                && !contiguous.contains(&ExtensionType::EncryptedClientHelloOuterExtensions)
-            {
-                exts.push(ExtensionType::EncryptedClientHelloOuterExtensions);
-            }
-            if self.encrypted_client_hello.is_some()
-                && !contiguous.contains(&ExtensionType::EncryptedClientHello)
-            {
-                exts.push(ExtensionType::EncryptedClientHello);
-            }
+            exts.push(ExtensionType::EncryptedClientHelloOuterExtensions);
+        }
+        if self.encrypted_client_hello.is_some()
+            && !contiguous.contains(&ExtensionType::EncryptedClientHello)
+        {
+            exts.push(ExtensionType::EncryptedClientHello);
         }
 
         if self.preshared_key_offer.is_some() {
@@ -1228,7 +1182,10 @@ impl<'a> Codec<'a> for ClientExtensions<'a> {
 
             // If it's an unknown extension in contiguous_extensions, encode it here
             // This ensures unknown extensions are in their proper position
-            if self.contiguous_extensions.contains(&item) {
+            if self
+                .contiguous_extensions
+                .contains(&item)
+            {
                 for (ext_type, payload) in &self.unknown_extensions {
                     if *ext_type == item {
                         ext_type.encode(body.buf);
@@ -1272,7 +1229,9 @@ fn trim_hostname_trailing_dot_for_sni(dns_name: &DnsName<'_>) -> DnsName<'static
     // ASCII encoding without a trailing dot"
     if dns_name_str.ends_with('.') {
         let trimmed = &dns_name_str[0..dns_name_str.len() - 1];
-        DnsName::try_from(trimmed).unwrap().to_owned()
+        DnsName::try_from(trimmed)
+            .unwrap()
+            .to_owned()
     } else {
         dns_name.to_owned()
     }
@@ -1505,7 +1464,11 @@ impl ClientHelloPayload {
         self.key_shares
             .as_ref()
             .map(|entries| {
-                has_duplicates::<_, _, u16>(entries.iter().map(|kse| u16::from(kse.group)))
+                has_duplicates::<_, _, u16>(
+                    entries
+                        .iter()
+                        .map(|kse| u16::from(kse.group)),
+                )
             })
             .unwrap_or_default()
     }
@@ -1618,7 +1581,11 @@ impl<'a> Codec<'a> for HelloRetryRequestExtensions<'a> {
     fn encode(&self, bytes: &mut Vec<u8>) {
         let extensions = LengthPrefixedBuffer::new(ListLength::U16, bytes);
 
-        for ext in self.order.as_deref().unwrap_or(Self::ALL_EXTENSIONS) {
+        for ext in self
+            .order
+            .as_deref()
+            .unwrap_or(Self::ALL_EXTENSIONS)
+        {
             self.encode_one(*ext, extensions.buf);
         }
     }
@@ -1691,7 +1658,12 @@ impl HelloRetryRequest {
             //
             // See draft-ietf-tls-esni-18 7.2.1:
             // <https://datatracker.ietf.org/doc/html/draft-ietf-tls-esni-18#name-sending-helloretryrequest-2>
-            Encoding::EchConfirmation if self.extensions.encrypted_client_hello.is_some() => {
+            Encoding::EchConfirmation
+                if self
+                    .extensions
+                    .encrypted_client_hello
+                    .is_some() =>
+            {
                 let hrr_confirmation = [0u8; 8];
                 HelloRetryRequestExtensions {
                     encrypted_client_hello: Some(Payload::Borrowed(&hrr_confirmation)),
@@ -1760,7 +1732,8 @@ impl Codec<'_> for ServerHelloPayload {
             extensions,
         };
 
-        r.expect_empty("ServerHelloPayload").map(|_| ret)
+        r.expect_empty("ServerHelloPayload")
+            .map(|_| ret)
     }
 }
 
@@ -1798,7 +1771,12 @@ pub(crate) struct CertificateChain<'a>(pub(crate) Vec<CertificateDer<'a>>);
 
 impl CertificateChain<'_> {
     pub(crate) fn into_owned(self) -> CertificateChain<'static> {
-        CertificateChain(self.0.into_iter().map(|c| c.into_owned()).collect())
+        CertificateChain(
+            self.0
+                .into_iter()
+                .map(|c| c.into_owned())
+                .collect(),
+        )
     }
 }
 
@@ -1865,11 +1843,20 @@ impl<'a> Codec<'a> for CertificateExtensions<'a> {
         let mut sub = r.sub(len)?;
 
         while sub.any_left() {
-            // Ignore unrecognized certificate extensions, consistent with
-            // ClientExtensions, ServerExtensions, and NewSessionTicketExtensions.
-            // See: https://datatracker.ietf.org/doc/html/rfc8446#section-4.4.2
-            // See: https://www.iana.org/assignments/tls-extensiontype-values
-            out.read_one(&mut sub, |_unk| Ok(()))?;
+            out.read_one(&mut sub, |typ| match typ {
+                // Fork divergence. RFC 8446 4.4.2 allows a server to return a
+                // CertificateEntry extension only if we advertised it, and
+                // 4.4.2.1 carries signed_certificate_timestamp there in
+                // TLS 1.3. We advertise both of these when emulating a
+                // browser, so tolerate them rather than fail the handshake:
+                //   18 signed_certificate_timestamp - every profile
+                //   34 delegated_credential (RFC 9345 4.1.1) - Firefox only
+                // status_request (5) is already parsed into `status` above.
+                // Everything else stays an error as upstream intends, notably
+                // status_request_v2 (0x0015), which 4.4.2.1 forbids here.
+                ExtensionType::SCT | ExtensionType::DelegatedCredentials => Ok(()),
+                _ => Err(InvalidMessage::UnknownCertificateExtension),
+            })?;
         }
 
         Ok(out)
@@ -1985,12 +1972,23 @@ impl<'a> CertificatePayloadTls13<'a> {
             .extensions
             .status
             .as_ref()
-            .map(|status| status.ocsp_response.0.clone().into_vec())
+            .map(|status| {
+                status
+                    .ocsp_response
+                    .0
+                    .clone()
+                    .into_vec()
+            })
             .unwrap_or_default()
     }
 
     pub(crate) fn into_certificate_chain(self) -> CertificateChain<'a> {
-        CertificateChain(self.entries.into_iter().map(|e| e.cert).collect())
+        CertificateChain(
+            self.entries
+                .into_iter()
+                .map(|e| e.cert)
+                .collect(),
+        )
     }
 }
 
@@ -2581,7 +2579,8 @@ impl Codec<'_> for NewSessionTicketPayloadTls13 {
 /// Only supports OCSP
 #[derive(Clone, Debug)]
 pub(crate) struct CertificateStatus<'a> {
-    pub(crate) ocsp_response: PayloadU24<'a>,
+    /// `opaque OCSPResponse<1..2^24-1>;`
+    pub(crate) ocsp_response: PayloadU24<'a, NonEmpty>,
 }
 
 impl<'a> Codec<'a> for CertificateStatus<'a> {
@@ -2605,7 +2604,7 @@ impl<'a> Codec<'a> for CertificateStatus<'a> {
 impl<'a> CertificateStatus<'a> {
     pub(crate) fn new(ocsp: &'a [u8]) -> Self {
         CertificateStatus {
-            ocsp_response: PayloadU24(Payload::Borrowed(ocsp)),
+            ocsp_response: PayloadU24::from(Payload::Borrowed(ocsp)),
         }
     }
 
@@ -2658,7 +2657,7 @@ impl CompressedCertificatePayload<'_> {
         CompressedCertificatePayload {
             alg: self.alg,
             uncompressed_len: self.uncompressed_len,
-            compressed: PayloadU24(Payload::Borrowed(self.compressed.0.bytes())),
+            compressed: PayloadU24::from(Payload::Borrowed(self.compressed.0.bytes())),
         }
     }
 }
@@ -2892,7 +2891,9 @@ impl<'a> HandshakeMessagePayload<'a> {
 
     pub(crate) fn encoding_for_binder_signing(&self) -> Vec<u8> {
         let mut ret = self.get_encoding();
-        let ret_len = ret.len().saturating_sub(self.total_binder_length());
+        let ret_len = ret
+            .len()
+            .saturating_sub(self.total_binder_length());
         ret.truncate(ret_len);
         ret
     }
@@ -2902,7 +2903,9 @@ impl<'a> HandshakeMessagePayload<'a> {
             HandshakePayload::ClientHello(ch) => match &ch.preshared_key_offer {
                 Some(offer) => {
                     let mut binders_encoding = Vec::new();
-                    offer.binders.encode(&mut binders_encoding);
+                    offer
+                        .binders
+                        .encode(&mut binders_encoding);
                     binders_encoding.len()
                 }
                 _ => 0,
@@ -2913,7 +2916,9 @@ impl<'a> HandshakeMessagePayload<'a> {
 
     pub(crate) fn payload_encode(&self, bytes: &mut Vec<u8>, encoding: Encoding) {
         // output type, length, and encoded payload
-        self.0.wire_handshake_type().encode(bytes);
+        self.0
+            .wire_handshake_type()
+            .encode(bytes);
 
         let nested = LengthPrefixedBuffer::new(
             ListLength::U24 {
@@ -2986,7 +2991,8 @@ impl Codec<'_> for HpkeKeyConfig {
         self.config_id.encode(bytes);
         self.kem_id.encode(bytes);
         self.public_key.encode(bytes);
-        self.symmetric_cipher_suites.encode(bytes);
+        self.symmetric_cipher_suites
+            .encode(bytes);
     }
 
     fn read(r: &mut Reader<'_>) -> Result<Self, InvalidMessage> {
@@ -3011,7 +3017,11 @@ impl EchConfigContents {
     /// Returns true if there is more than one extension of a given
     /// type.
     pub(crate) fn has_duplicate_extension(&self) -> bool {
-        has_duplicates::<_, _, u16>(self.extensions.iter().map(|ext| ext.ext_type()))
+        has_duplicates::<_, _, u16>(
+            self.extensions
+                .iter()
+                .map(|ext| ext.ext_type()),
+        )
     }
 
     /// Returns true if there is at least one mandatory unsupported extension.
@@ -3040,9 +3050,13 @@ impl Codec<'_> for EchConfigContents {
             key_config: HpkeKeyConfig::read(r)?,
             maximum_name_length: u8::read(r)?,
             public_name: {
-                DnsName::try_from(PayloadU8::<MaybeEmpty>::read(r)?.0.as_slice())
-                    .map_err(|_| InvalidMessage::InvalidServerName)?
-                    .to_owned()
+                DnsName::try_from(
+                    PayloadU8::<MaybeEmpty>::read(r)?
+                        .0
+                        .as_slice(),
+                )
+                .map_err(|_| InvalidMessage::InvalidServerName)?
+                .to_owned()
             },
             extensions: Vec::read(r)?,
         })
@@ -3134,7 +3148,8 @@ impl Codec<'_> for EchConfigExtension {
             _ => Self::Unknown(UnknownExtension::read(typ, &mut sub)),
         };
 
-        sub.expect_empty("EchConfigExtension").map(|_| ext)
+        sub.expect_empty("EchConfigExtension")
+            .map(|_| ext)
     }
 }
 
@@ -3280,11 +3295,17 @@ impl DuplicateExtensionChecker {
 }
 
 fn low_quality_integer_hash(mut x: u32) -> u32 {
-    x = x.wrapping_add(0x7ed55d16).wrapping_add(x << 12);
+    x = x
+        .wrapping_add(0x7ed55d16)
+        .wrapping_add(x << 12);
     x = (x ^ 0xc761c23c) ^ (x >> 19);
-    x = x.wrapping_add(0x165667b1).wrapping_add(x << 5);
+    x = x
+        .wrapping_add(0x165667b1)
+        .wrapping_add(x << 5);
     x = x.wrapping_add(0xd3a2646c) ^ (x << 9);
-    x = x.wrapping_add(0xfd7046c5).wrapping_add(x << 3);
+    x = x
+        .wrapping_add(0xfd7046c5)
+        .wrapping_add(x << 3);
     x = (x ^ 0xb55a4f09) ^ (x >> 16);
     x
 }
@@ -3338,7 +3359,9 @@ mod tests {
             payload: Payload::new(vec![0x42]),
         });
         let mut config = config_template();
-        config.extensions.push(unknown_ext.clone());
+        config
+            .extensions
+            .push(unknown_ext.clone());
         config.extensions.push(unknown_ext);
 
         assert!(config.has_duplicate_extension());
@@ -3352,7 +3375,9 @@ mod tests {
             payload: Payload::new(vec![0x42]),
         });
         let mut config = config_template();
-        config.extensions.push(mandatory_unknown_ext);
+        config
+            .extensions
+            .push(mandatory_unknown_ext);
 
         assert!(!config.has_duplicate_extension());
         assert!(config.has_unknown_mandatory_extension());
@@ -3373,12 +3398,5 @@ mod tests {
             public_name: DnsName::try_from("example.com").unwrap(),
             extensions: vec![],
         }
-    }
-
-    #[test]
-    fn test_certificate_ext_ignores_unknown_type() {
-        let bytes = [0x00u8, 0x06, 0x99, 0x99, 0x00, 0x02, 0xAB, 0xCD];
-        let ext = CertificateExtensions::read_bytes(&bytes).unwrap();
-        assert!(ext.status.is_none());
     }
 }

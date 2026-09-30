@@ -7,13 +7,13 @@ use super::*;
 mod common;
 
 use common::{
-    client_config_builder, do_handshake, do_handshake_until_both_error, do_handshake_until_error,
-    make_client_config_with_versions, make_pair_for_arc_configs, make_server_config,
-    server_config_builder, Arc, ErrorFromPeer, KeyType, MockServerVerifier,
+    Arc, ErrorFromPeer, KeyType, MockServerVerifier, client_config_builder, do_handshake,
+    do_handshake_until_both_error, do_handshake_until_error, make_client_config_with_versions,
+    make_pair_for_arc_configs, make_server_config, server_config_builder,
 };
 use pki_types::{CertificateDer, ServerName};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{
@@ -87,7 +87,9 @@ fn client_can_override_certificate_verification_and_reject_tls12_signatures() {
             Error::InvalidMessage(InvalidMessage::HandshakePayloadTooLarge),
         ));
 
-        client_config.dangerous().set_certificate_verifier(verifier);
+        client_config
+            .dangerous()
+            .set_certificate_verifier(verifier);
 
         let server_config = Arc::new(make_server_config(*kt, &provider));
 
@@ -119,7 +121,9 @@ fn client_can_override_certificate_verification_and_reject_tls13_signatures() {
             Error::InvalidMessage(InvalidMessage::HandshakePayloadTooLarge),
         ));
 
-        client_config.dangerous().set_certificate_verifier(verifier);
+        client_config
+            .dangerous()
+            .set_certificate_verifier(verifier);
 
         let server_config = Arc::new(make_server_config(*kt, &provider));
 
@@ -179,8 +183,11 @@ fn client_can_request_certain_trusted_cas() {
             .iter()
             .map(|kt| {
                 (
-                    kt.ca_distinguished_name().to_vec().into(),
-                    kt.certified_key_with_cert_chain(&provider).unwrap(),
+                    kt.ca_distinguished_name()
+                        .to_vec()
+                        .into(),
+                    kt.certified_key_with_cert_chain(&provider)
+                        .unwrap(),
                 )
             })
             .collect(),
@@ -196,7 +203,9 @@ fn client_can_request_certain_trusted_cas() {
 
     for key_type in key_types {
         let mut root_store = RootCertStore::empty();
-        root_store.add(key_type.ca_cert()).unwrap();
+        root_store
+            .add(key_type.ca_cert())
+            .unwrap();
         let server_verifier = WebPkiServerVerifier::builder_with_provider(
             Arc::new(root_store),
             Arc::new(provider.clone()),
@@ -207,7 +216,9 @@ fn client_can_request_certain_trusted_cas() {
         let cas_sending_server_verifier = Arc::new(ServerCertVerifierWithCasExt {
             verifier: server_verifier.clone(),
             ca_names: vec![DistinguishedName::from(
-                key_type.ca_distinguished_name().to_vec(),
+                key_type
+                    .ca_distinguished_name()
+                    .to_vec(),
             )],
         });
 
@@ -259,7 +270,9 @@ impl ResolvesServerCert for ResolvesCertChainByCaName {
             return Some(self.0[0].1.clone());
         };
         for (name, certified_key) in self.0.iter() {
-            let name = X509Name::from_der(name.as_ref()).unwrap().1;
+            let name = X509Name::from_der(name.as_ref())
+                .unwrap()
+                .1;
             if cas_extension.iter().any(|ca_name| {
                 X509Name::from_der(ca_name.as_ref()).is_ok_and(|(_, ca_name)| ca_name == name)
             }) {
@@ -297,7 +310,8 @@ impl ServerCertVerifier for ServerCertVerifierWithCasExt {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.verifier.verify_tls12_signature(message, cert, dss)
+        self.verifier
+            .verify_tls12_signature(message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -306,7 +320,8 @@ impl ServerCertVerifier for ServerCertVerifierWithCasExt {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.verifier.verify_tls13_signature(message, cert, dss)
+        self.verifier
+            .verify_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {

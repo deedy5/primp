@@ -137,7 +137,7 @@ fn refuses_server_ext_with_unparsed_bytes() {
 #[test]
 fn refuses_certificate_ext_with_unparsed_bytes() {
     let bytes = [
-        0x00u8, 0x09, 0x00, 0x05, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x00u8, 0x0a, 0x00, 0x05, 0x00, 0x06, 0x01, 0x00, 0x00, 0x01, 0xcc, 0x01,
     ];
     assert_eq!(
         CertificateExtensions::read_bytes(&bytes).unwrap_err(),
@@ -151,6 +151,58 @@ fn refuses_certificate_ext_with_unknown_type() {
     assert_eq!(
         CertificateExtensions::read_bytes(&bytes).unwrap_err(),
         InvalidMessage::InvalidCertificateStatusType
+    );
+}
+
+#[test]
+fn accepts_certificate_ext_signed_certificate_timestamp() {
+    // RFC 8446 4.4.2/4.4.2.1: a server may return a signed certificate
+    // timestamp in the CertificateEntry, which carries a non-empty body.
+    // primp advertises extension 18 when emulating a browser, so accept it.
+    let bytes = [0x00u8, 0x07, 0x00, 0x12, 0x00, 0x03, 0xaa, 0xbb, 0xcc];
+    let ext = CertificateExtensions::read_bytes(&bytes).unwrap();
+    assert!(ext.status.is_none());
+}
+
+#[test]
+fn accepts_certificate_ext_delegated_credential() {
+    // RFC 9345 4.1.1: a server using a delegated credential MUST send it in
+    // the CertificateEntry, and the Firefox profile advertises extension 34.
+    let bytes = [0x00u8, 0x07, 0x00, 0x22, 0x00, 0x03, 0x04, 0x03, 0x05];
+    let ext = CertificateExtensions::read_bytes(&bytes).unwrap();
+    assert!(ext.status.is_none());
+}
+
+#[test]
+fn refuses_certificate_ext_unrelated_unknown_type() {
+    // Only the extensions we advertise may come back; anything else stays
+    // fatal, as upstream intends.
+    let bytes = [0x00u8, 0x06, 0x00, 0x99, 0x00, 0x02, 0xab, 0xcd];
+    assert_eq!(
+        CertificateExtensions::read_bytes(&bytes).unwrap_err(),
+        InvalidMessage::UnknownCertificateExtension
+    );
+}
+
+#[test]
+fn refuses_certificate_ext_status_request_v2() {
+    // 0x0015 is status_request_v2. RFC 8446 4.4.2.1 forbids it in a
+    // CertificateEntry, so the divergence that tolerates 18 and 34 must not
+    // be read as tolerating every extension we happen to advertise.
+    let bytes = [0x00u8, 0x04, 0x00, 0x15, 0x00, 0x00];
+    assert_eq!(
+        CertificateExtensions::read_bytes(&bytes).unwrap_err(),
+        InvalidMessage::UnknownCertificateExtension
+    );
+}
+
+#[test]
+fn refuses_certificate_ext_status_request_v2() {
+    // 17 is status_request_v2 (RFC 6961); not valid in CertificateEntry.
+    let bytes = [0x00u8, 0x04, 0x00, 0x11, 0x00, 0x00];
+    assert_eq!(
+        CertificateExtensions::read_bytes(&bytes).unwrap_err(),
+        InvalidMessage::UnknownCertificateExtension
     );
 }
 
@@ -960,7 +1012,7 @@ fn sample_certificate_payload_tls13() -> CertificatePayloadTls13<'static> {
             cert: CertificateDer::from(vec![3, 4, 5]),
             extensions: CertificateExtensions {
                 status: Some(CertificateStatus {
-                    ocsp_response: PayloadU24(Payload::new(vec![1, 2, 3])),
+                    ocsp_response: PayloadU24::from(Payload::new(vec![1, 2, 3])),
                 }),
             },
         }],
@@ -971,7 +1023,7 @@ fn sample_compressed_certificate() -> CompressedCertificatePayload<'static> {
     CompressedCertificatePayload {
         alg: CertificateCompressionAlgorithm::Brotli,
         uncompressed_len: 123,
-        compressed: PayloadU24(Payload::new(vec![1, 2, 3])),
+        compressed: PayloadU24::from(Payload::new(vec![1, 2, 3])),
     }
 }
 
@@ -1047,6 +1099,6 @@ fn sample_encrypted_extensions() -> Box<ServerExtensions<'static>> {
 
 fn sample_certificate_status() -> CertificateStatus<'static> {
     CertificateStatus {
-        ocsp_response: PayloadU24(Payload::new(vec![1, 2, 3])),
+        ocsp_response: PayloadU24::from(Payload::new(vec![1, 2, 3])),
     }
 }

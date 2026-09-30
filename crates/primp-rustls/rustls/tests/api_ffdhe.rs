@@ -108,11 +108,17 @@ fn server_avoids_dhe_cipher_suites_when_client_has_no_known_dhe_in_groups_ext() 
     let (mut client, mut server) = make_pair_for_configs(client_config, server_config);
     do_handshake(&mut client, &mut server);
     assert_eq!(
-        server.negotiated_cipher_suite().unwrap().suite(),
+        server
+            .negotiated_cipher_suite()
+            .unwrap()
+            .suite(),
         CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
     );
     assert_eq!(
-        server.negotiated_key_exchange_group().unwrap().name(),
+        server
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name(),
         NamedGroup::secp256r1,
     )
 }
@@ -226,12 +232,17 @@ fn server_avoids_cipher_suite_with_no_common_kx_groups() {
         let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
         do_handshake(&mut client, &mut server);
         assert_eq!(
-            server.negotiated_cipher_suite().unwrap().suite(),
+            server
+                .negotiated_cipher_suite()
+                .unwrap()
+                .suite(),
             expected_cipher_suite
         );
         assert_eq!(server.protocol_version(), Some(protocol_version.version));
         assert_eq!(
-            server.negotiated_key_exchange_group().map(|kx| kx.name()),
+            server
+                .negotiated_key_exchange_group()
+                .map(|kx| kx.name()),
             expected_group,
         );
     }
@@ -252,7 +263,7 @@ mod ffdhe {
         SupportedKxGroup,
     };
     use rustls::ffdhe_groups::FfdheGroup;
-    use rustls::{ffdhe_groups, CipherSuite, NamedGroup, SupportedCipherSuite, Tls12CipherSuite};
+    use rustls::{CipherSuite, NamedGroup, SupportedCipherSuite, Tls12CipherSuite, ffdhe_groups};
 
     use super::provider;
 
@@ -302,7 +313,9 @@ mod ffdhe {
     impl SupportedKxGroup for FfdheKxGroup {
         fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
             let mut x = vec![0; 64];
-            ffdhe_provider().secure_random.fill(&mut x)?;
+            ffdhe_provider()
+                .secure_random
+                .fill(&mut x)?;
             let x = BigUint::from_bytes_be(&x);
 
             let p = BigUint::from_bytes_be(self.1.p);

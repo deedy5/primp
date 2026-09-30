@@ -5,19 +5,19 @@ use pki_types::{CertificateDer, PrivateKeyDer};
 
 use super::client_conn::Resumption;
 use crate::builder::{ConfigBuilder, WantsVerifier};
-use crate::client::{handy, ClientConfig, EchMode, ResolvesClientCert};
+use crate::client::{ClientConfig, EchMode, ResolvesClientCert, handy};
 use crate::error::Error;
 use crate::key_log::NoKeyLog;
 use crate::sign::{CertifiedKey, SingleCertAndKey};
 use crate::sync::Arc;
 use crate::webpki::{self, WebPkiServerVerifier};
-use crate::{compress, verify, versions, WantsVersions};
+use crate::{WantsVersions, compress, verify, versions};
 
 impl ConfigBuilder<ClientConfig, WantsVersions> {
     /// Enable Encrypted Client Hello (ECH) in the given mode.
     ///
-    /// Note: ECH GREASE mode can work with both TLS 1.2 and TLS 1.3 enabled.
-    /// The protocol version will be negotiated during the handshake.
+    /// Note: [`EchMode::Enable`] always restricts the protocol to TLS 1.3.
+    /// ECH GREASE mode can be negotiated on both TLS 1.2 and TLS 1.3.
     ///
     /// The `ClientConfig` that will be produced by this builder will be specific to the provided
     /// [`crate::client::EchConfig`] and may not be appropriate for all connections made by the program.
@@ -27,8 +27,16 @@ impl ConfigBuilder<ClientConfig, WantsVersions> {
         self,
         mode: EchMode,
     ) -> Result<ConfigBuilder<ClientConfig, WantsVerifier>, Error> {
-        // Use the default protocol versions (both TLS 1.2 and TLS 1.3 if enabled)
-        let mut res = self.with_safe_default_protocol_versions()?;
+        // Fork divergence. Upstream pins TLS 1.3 for every mode, because ECH
+        // acceptance is only enforced in the TLS 1.3 state machine
+        // (`client/tls13.rs`): with TLS 1.2 on offer, a server that rejects
+        // ECH completes the handshake with plaintext SNI and no alert.
+        // Grease needs no such guarantee, and pinning TLS 1.3 there would
+        // cost fidelity against TLS 1.2-capable peers.
+        let mut res = match mode {
+            EchMode::Enable(_) => self.with_protocol_versions(&[&versions::TLS13][..])?,
+            EchMode::Grease(_) => self.with_safe_default_protocol_versions()?,
+        };
         res.state.client_ech_mode = Some(mode);
         Ok(res)
     }
@@ -52,7 +60,9 @@ impl ConfigBuilder<ClientConfig, WantsVerifier> {
         self,
         root_store: impl Into<Arc<webpki::RootCertStore>>,
     ) -> ConfigBuilder<ClientConfig, WantsClientCert> {
-        let algorithms = self.provider.signature_verification_algorithms;
+        let algorithms = self
+            .provider
+            .signature_verification_algorithms;
         self.with_webpki_verifier(
             WebPkiServerVerifier::new_without_revocation(root_store, algorithms).into(),
         )
@@ -91,7 +101,7 @@ pub(super) mod danger {
 
     use crate::client::WantsClientCert;
     use crate::sync::Arc;
-    use crate::{verify, ClientConfig, ConfigBuilder, WantsVerifier};
+    use crate::{ClientConfig, ConfigBuilder, WantsVerifier, verify};
 
     /// Accessor for dangerous configuration options.
     #[derive(Debug)]

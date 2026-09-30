@@ -118,7 +118,7 @@ impl SupportedCipherSuite {
             Self::Tls12(inner) => inner
                 .sign
                 .iter()
-                .any(|scheme| scheme.algorithm() == _sig_alg),
+                .any(|scheme| scheme.algorithm() == Some(_sig_alg)),
         }
     }
 
@@ -129,7 +129,10 @@ impl SupportedCipherSuite {
     pub(crate) fn usable_for_protocol(&self, proto: Protocol) -> bool {
         match proto {
             Protocol::Tcp => true,
-            Protocol::Quic => self.tls13().and_then(|cs| cs.quic).is_some(),
+            Protocol::Quic => self
+                .tls13()
+                .and_then(|cs| cs.quic)
+                .is_some(),
         }
     }
 
@@ -178,10 +181,12 @@ pub(crate) fn compatible_sigscheme_for_suites(
     sigscheme: SignatureScheme,
     common_suites: &[SupportedCipherSuite],
 ) -> bool {
-    let sigalg = sigscheme.algorithm();
     common_suites
         .iter()
-        .any(|&suite| suite.usable_for_signature_algorithm(sigalg))
+        .any(|&suite| match sigscheme.algorithm() {
+            Some(sigalg) => suite.usable_for_signature_algorithm(sigalg),
+            None => suite.tls13().is_some(),
+        })
 }
 
 /// Secrets for transmitting/receiving data over a TLS session.
@@ -252,15 +257,19 @@ mod tests {
 
     #[test]
     fn test_can_resume_to() {
-        assert!(TLS13_AES_128_GCM_SHA256
-            .tls13()
-            .unwrap()
-            .can_resume_from(TLS13_CHACHA20_POLY1305_SHA256_INTERNAL)
-            .is_some());
-        assert!(TLS13_AES_256_GCM_SHA384
-            .tls13()
-            .unwrap()
-            .can_resume_from(TLS13_CHACHA20_POLY1305_SHA256_INTERNAL)
-            .is_none());
+        assert!(
+            TLS13_AES_128_GCM_SHA256
+                .tls13()
+                .unwrap()
+                .can_resume_from(TLS13_CHACHA20_POLY1305_SHA256_INTERNAL)
+                .is_some()
+        );
+        assert!(
+            TLS13_AES_256_GCM_SHA384
+                .tls13()
+                .unwrap()
+                .can_resume_from(TLS13_CHACHA20_POLY1305_SHA256_INTERNAL)
+                .is_none()
+        );
     }
 }

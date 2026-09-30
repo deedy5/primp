@@ -35,8 +35,9 @@ impl SupportedKxGroup for MlKem {
         let encaps_key =
             kem::EncapsulationKey::new(self.alg, client_share).map_err(|_| INVALID_KEY_SHARE)?;
 
-        let (ciphertext, shared_secret) =
-            encaps_key.encapsulate().map_err(|_| INVALID_KEY_SHARE)?;
+        let (ciphertext, shared_secret) = encaps_key
+            .encapsulate()
+            .map_err(|_| INVALID_KEY_SHARE)?;
 
         Ok(CompletedKeyExchange {
             group: self.name(),
@@ -59,7 +60,7 @@ impl SupportedKxGroup for MlKem {
         // is FIPS-pending.  Some regulatory regimes (eg, FedRAMP rev 5 SC-13) allow
         // use of implementations in this state, as if they are already approved.
         //
-        // We follow this liberal interpretation, and say MlKem is FIPS-compliant
+        // We follow this liberal interpretation, and say MlKem768 is FIPS-compliant
         // if the underlying library is in FIPS mode.
         //
         // TODO: adjust the `fips()` function return type to allow more policies to
