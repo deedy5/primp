@@ -85,8 +85,8 @@ pub struct BrowserEmulator {
     pub named_groups: Option<Vec<NamedGroup>>,
     /// Optional OS type for platform-specific fingerprinting
     pub os_type: Option<BrowserEmulatorOS>,
-    /// Whether to include status_request_v2 extension (0x0015) for Safari fingerprinting
-    pub include_status_request_v2: bool,
+    /// Include padding ext (21) for Safari.
+    pub include_padding: bool,
 }
 
 /// OS types for browser emulation
@@ -117,7 +117,7 @@ impl BrowserEmulator {
             signature_algorithms: None,
             named_groups: None,
             os_type: None,
-            include_status_request_v2: false,
+            include_padding: false,
         }
     }
 

@@ -68,10 +68,10 @@ const GREASE_EXT_LAST_PLACEHOLDER: u16 = 0x0a0a;
 /// Exact ordered ClientHello extension list for a browser-emulation profile,
 /// taken verbatim from real captures.
 ///
-/// Branched by `version.major`: Chrome/Edge 148/149/150/151 each have their
-/// own list (147 falls back to 146); Opera 131/132/133/134 each have their
-/// own list (130 falls back to 129). Firefox and Safari return `None` for
-/// rustls' default seed-randomized ordering.
+/// Branched by `version.major`: Chrome and Edge 148-154 and Opera 131-136
+/// each have their own list (Chrome/Edge 147 fall back to 146; Opera 130
+/// to 129). Firefox and Safari return `None` for rustls' seed-randomized
+/// default ordering.
 ///
 /// Unlisted extensions (e.g. `cookie`, `ticket_request`) take a best-effort
 /// seed-sorted slot, since captures are first-hello only. The two GREASE
@@ -84,7 +84,30 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
 
     match be.browser_type {
         BrowserType::Chrome => {
-            if be.version.major >= 153 {
+            if be.version.major >= 154 {
+                // Chrome 154 order (tls_real_profiles/chrome_154.txt).
+                Some(vec![
+                    grease_first,
+                    KeyShare,
+                    SupportedVersions,
+                    PSKKeyExchangeModes,
+                    ExtendedMasterSecret,
+                    Unknown(0xCA34),
+                    Unknown(0x44cd),
+                    SessionTicket,
+                    StatusRequest,
+                    SignatureAlgorithms,
+                    EncryptedClientHello,
+                    ServerName,
+                    SCT,
+                    CompressCertificate,
+                    EllipticCurves,
+                    ECPointFormats,
+                    RenegotiationInfo,
+                    ALProtocolNegotiation,
+                    grease_last,
+                ])
+            } else if be.version.major >= 153 {
                 // Chrome 153 order.
                 Some(vec![
                     grease_first,
@@ -259,7 +282,29 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
             }
         }
         BrowserType::Edge => {
-            if be.version.major >= 153 {
+            if be.version.major >= 154 {
+                // Edge 154 order, still no trust_anchors (tls_real_profiles/edge_154.txt).
+                Some(vec![
+                    grease_first,
+                    Unknown(0x44cd),
+                    RenegotiationInfo,
+                    ALProtocolNegotiation,
+                    ExtendedMasterSecret,
+                    StatusRequest,
+                    EncryptedClientHello,
+                    SCT,
+                    KeyShare,
+                    SessionTicket,
+                    EllipticCurves,
+                    CompressCertificate,
+                    ServerName,
+                    PSKKeyExchangeModes,
+                    ECPointFormats,
+                    SignatureAlgorithms,
+                    SupportedVersions,
+                    grease_last,
+                ])
+            } else if be.version.major >= 153 {
                 // Edge 153 order.
                 Some(vec![
                     grease_first,
@@ -426,7 +471,30 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
             }
         }
         BrowserType::Opera => {
-            if be.version.major == 135 {
+            if be.version.major >= 136 {
+                // Opera 136 order, Chrome-152-based (tls_real_profiles/opera_136.txt).
+                Some(vec![
+                    grease_first,
+                    KeyShare,
+                    RenegotiationInfo,
+                    StatusRequest,
+                    Unknown(0xCA34),
+                    ALProtocolNegotiation,
+                    CompressCertificate,
+                    SessionTicket,
+                    EncryptedClientHello,
+                    SCT,
+                    Unknown(0x44cd),
+                    PSKKeyExchangeModes,
+                    ECPointFormats,
+                    ExtendedMasterSecret,
+                    SignatureAlgorithms,
+                    ServerName,
+                    SupportedVersions,
+                    EllipticCurves,
+                    grease_last,
+                ])
+            } else if be.version.major == 135 {
                 // Real Opera 135 (capture): Chrome-151-based
                 // (UA "Chrome/151.0.0.0 ... OPR/135.0.0.0") with its own order:
                 // GREASE, status_request, signature_algorithms, key_share, SCT,
@@ -1183,37 +1251,31 @@ fn emit_client_hello_for_retry(
                 exts.renegotiation_info = Some(PayloadU8::empty());
                 // Note: Safari does NOT enable session ticket
                 // Note: Safari doesn't use ECH GREASE
-                // Note: contiguous_extensions should not include SNI (0x0000) or ALPN (0x0010)
-                //       as they are handled separately
-
-                // Extensions must be in ascending numeric order
-                // Extensions included in JA4_b hash (excluding SNI=0, ALPN=0x0010, and SCT=0x0012):
-                // Safari 26: 0005,000a,000b,000d,0017,001b,002b,002d,0033,ff01 (10) - no 0x0015
-                // Safari 18.5: 0005,000a,000b,000d,0015,0017,001b,002b,002d,0033,ff01 (11) - adds 0x0015
+                // Real Safari wire order (thumbprint.me captures), macOS 15
+                // and 26 shapes; padding (0x0015) is macOS 15 only.
                 exts.contiguous_extensions = vec![
-                    ExtensionType::StatusRequest,       // 0x0005 - OCSP stapling
-                    ExtensionType::EllipticCurves,      // 0x000a - Supported groups
-                    ExtensionType::ECPointFormats,      // 0x000b
-                    ExtensionType::SignatureAlgorithms, // 0x000d
+                    ExtensionType::ServerName,            // 0x0000
+                    ExtensionType::ExtendedMasterSecret,  // 0x0017
+                    ExtensionType::RenegotiationInfo,     // 0xff01
+                    ExtensionType::EllipticCurves,        // 0x000a
+                    ExtensionType::ECPointFormats,        // 0x000b
+                    ExtensionType::ALProtocolNegotiation, // 0x0010
+                    ExtensionType::StatusRequest,         // 0x0005
+                    ExtensionType::SignatureAlgorithms,   // 0x000d
+                    ExtensionType::SCT,                   // 0x0012
+                    ExtensionType::KeyShare,              // 0x0033
+                    ExtensionType::PSKKeyExchangeModes,   // 0x002d
+                    ExtensionType::SupportedVersions,     // 0x002b
+                    ExtensionType::CompressCertificate,   // 0x001b
                 ];
 
-                // Only add status_request_v2 extension (0x0015) for Safari 18.5 fingerprint
-                if be.include_status_request_v2 {
+                // Padding (21), macOS 15 only (JA4 ..._e42f...).
+                if be.include_padding {
                     exts.contiguous_extensions
-                        .push(ExtensionType::Unknown(0x0015));
+                        .push(ExtensionType::Padding);
                     exts.unknown_extensions
-                        .push((ExtensionType::Unknown(0x0015), Payload::empty()));
+                        .push((ExtensionType::Padding, Payload::empty()));
                 }
-
-                exts.contiguous_extensions
-                    .extend_from_slice(&[
-                        ExtensionType::ExtendedMasterSecret, // 0x0017
-                        ExtensionType::CompressCertificate,  // 0x001b - Cert compression
-                        ExtensionType::SupportedVersions,    // 0x002b
-                        ExtensionType::PSKKeyExchangeModes,  // 0x002d
-                        ExtensionType::KeyShare,             // 0x0033
-                        ExtensionType::RenegotiationInfo,    // 0xff01 - Renegotiation info
-                    ]);
             }
         }
     }
@@ -2530,12 +2592,25 @@ mod tests {
                 "must be absent for {major}"
             );
         }
-        // Edge never sends trust_anchors (even 152/153 per real captures).
-        for major in [150, 151, 152, 153] {
+        // Edge never sends trust_anchors (through 154).
+        for major in [150, 151, 152, 153, 154] {
             let be = BrowserEmulator::new(BrowserType::Edge, BrowserVersion::new(major, 0, 0));
             assert!(
                 trust_anchors_payload(&be).is_none(),
                 "Edge must never send trust_anchors (major={major})"
+            );
+        }
+        // Opera 136+ sends trust_anchors; earlier does not.
+        for major in [136, 200] {
+            let be = BrowserEmulator::new(BrowserType::Opera, BrowserVersion::new(major, 0, 0));
+            let payload = trust_anchors_payload(&be).expect("must be present");
+            assert_eq!(payload.bytes(), &[0, 0], "wrong bytes for {major}");
+        }
+        for major in [129, 134, 135] {
+            let be = BrowserEmulator::new(BrowserType::Opera, BrowserVersion::new(major, 0, 0));
+            assert!(
+                trust_anchors_payload(&be).is_none(),
+                "must be absent for Opera {major}"
             );
         }
     }
@@ -3090,6 +3165,98 @@ mod tests {
                 RenegotiationInfo,
                 PSKKeyExchangeModes,
                 ALProtocolNegotiation,
+                gl,
+            ]
+        );
+
+        // tls_real_profiles/chrome_154.txt raw order.
+        let chrome154 = emulator_extension_order(&BrowserEmulator::new(
+            BrowserType::Chrome,
+            BrowserVersion::new(154, 0, 0),
+        ))
+        .unwrap();
+        assert_eq!(
+            chrome154,
+            vec![
+                gf,
+                KeyShare,
+                SupportedVersions,
+                PSKKeyExchangeModes,
+                ExtendedMasterSecret,
+                Unknown(0xCA34),
+                Unknown(0x44cd),
+                SessionTicket,
+                StatusRequest,
+                SignatureAlgorithms,
+                EncryptedClientHello,
+                ServerName,
+                SCT,
+                CompressCertificate,
+                EllipticCurves,
+                ECPointFormats,
+                RenegotiationInfo,
+                ALProtocolNegotiation,
+                gl,
+            ]
+        );
+
+        // tls_real_profiles/edge_154.txt raw order (still no trust_anchors).
+        let edge154 = emulator_extension_order(&BrowserEmulator::new(
+            BrowserType::Edge,
+            BrowserVersion::new(154, 0, 0),
+        ))
+        .unwrap();
+        assert_eq!(
+            edge154,
+            vec![
+                gf,
+                Unknown(0x44cd),
+                RenegotiationInfo,
+                ALProtocolNegotiation,
+                ExtendedMasterSecret,
+                StatusRequest,
+                EncryptedClientHello,
+                SCT,
+                KeyShare,
+                SessionTicket,
+                EllipticCurves,
+                CompressCertificate,
+                ServerName,
+                PSKKeyExchangeModes,
+                ECPointFormats,
+                SignatureAlgorithms,
+                SupportedVersions,
+                gl,
+            ]
+        );
+
+        // tls_real_profiles/opera_136.txt raw order (Chrome-152-based).
+        let opera136 = emulator_extension_order(&BrowserEmulator::new(
+            BrowserType::Opera,
+            BrowserVersion::new(136, 0, 0),
+        ))
+        .unwrap();
+        assert_eq!(
+            opera136,
+            vec![
+                gf,
+                KeyShare,
+                RenegotiationInfo,
+                StatusRequest,
+                Unknown(0xCA34),
+                ALProtocolNegotiation,
+                CompressCertificate,
+                SessionTicket,
+                EncryptedClientHello,
+                SCT,
+                Unknown(0x44cd),
+                PSKKeyExchangeModes,
+                ECPointFormats,
+                ExtendedMasterSecret,
+                SignatureAlgorithms,
+                ServerName,
+                SupportedVersions,
+                EllipticCurves,
                 gl,
             ]
         );

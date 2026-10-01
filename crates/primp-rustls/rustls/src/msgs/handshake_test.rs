@@ -185,10 +185,8 @@ fn refuses_certificate_ext_unrelated_unknown_type() {
 }
 
 #[test]
-fn refuses_certificate_ext_status_request_v2() {
-    // 0x0015 is status_request_v2. RFC 8446 4.4.2.1 forbids it in a
-    // CertificateEntry, so the divergence that tolerates 18 and 34 must not
-    // be read as tolerating every extension we happen to advertise.
+fn refuses_certificate_ext_padding() {
+    // 21 is padding; forbidden in CertificateEntry.
     let bytes = [0x00u8, 0x04, 0x00, 0x15, 0x00, 0x00];
     assert_eq!(
         CertificateExtensions::read_bytes(&bytes).unwrap_err(),

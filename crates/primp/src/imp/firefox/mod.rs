@@ -54,6 +54,11 @@ pub(crate) fn build_firefox_settings(
             EMU.get_or_init(|| Arc::new(new_firefox_emulator(151)))
                 .clone()
         }
+        Impersonate::FirefoxV153 => {
+            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
+            EMU.get_or_init(|| Arc::new(new_firefox_emulator(153)))
+                .clone()
+        }
         _ => unreachable!(),
     };
 
@@ -70,7 +75,12 @@ pub(crate) fn build_firefox_settings(
 
 fn new_firefox_emulator(major: u16) -> BrowserEmulator {
     let mut emulator = BrowserEmulator::new(BrowserType::Firefox, BrowserVersion::new(major, 0, 0));
-    emulator.cipher_suites = Some(emulation::cipher_suites::FIREFOX.to_vec());
+    // 150 dropped c009. Sigs/groups unchanged.
+    emulator.cipher_suites = Some(if major >= 150 {
+        emulation::cipher_suites::FIREFOX_V150.to_vec()
+    } else {
+        emulation::cipher_suites::FIREFOX.to_vec()
+    });
     emulator.signature_algorithms = Some(emulation::signature_algorithms::FIREFOX.to_vec());
     emulator.named_groups = Some(emulation::named_groups::FIREFOX.to_vec());
     emulator.extension_order_seed = Some(emulation::extension_order::FIREFOX);
@@ -134,6 +144,14 @@ fn build_user_agent(firefox: Impersonate, os: crate::imp::ImpersonateOS) -> &'st
             crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64; rv:151.0) Gecko/20100101 Firefox/151.0",
             crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Android 14; Mobile; rv:151.0) Gecko/151.0 Firefox/151.0",
             crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/151.0 Mobile/15E148 Safari/605.1.15",
+            _ => unreachable!(),
+        },
+        Impersonate::FirefoxV153 => match os {
+            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0",
+            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.7; rv:153.0) Gecko/20100101 Firefox/153.0",
+            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0",
+            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Android 14; Mobile; rv:153.0) Gecko/153.0 Firefox/153.0",
+            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/153.0 Mobile/15E148 Safari/605.1.15",
             _ => unreachable!(),
         },
         _ => unreachable!(),
@@ -315,6 +333,72 @@ mod tests {
         assert_eq!(
             hash, FIREFOX_AKAMAI_HASH,
             "Firefox 148 akamai_hash mismatch"
+        );
+    }
+
+    // Firefox 150: dropped c009 (16 ciphers).
+    const FIREFOX150_JA4: &str = "t13d1617h2_86a278354501_3cbfd9057e0d";
+    const FIREFOX150_JA4_RO: &str = "t13d1617h2_1301,1303,1302,c02b,c02f,cca9,cca8,c02c,c030,c00a,c013,c014,009c,009d,002f,0035_0000,0017,ff01,000a,000b,0023,0010,0005,0022,0012,0033,002b,000d,002d,001c,001b,fe0d_0403,0503,0603,0804,0805,0806,0401,0501,0601,0203,0201";
+    const FIREFOX150_USER_AGENT: &str =
+        "Mozilla/5.0 (X11; Linux x86_64; rv:150.0) Gecko/20100101 Firefox/150.0";
+
+    #[test]
+    fn firefox150_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::FirefoxV150);
+        assert_eq!(ja4, FIREFOX150_JA4, "Firefox 150 JA4 mismatch");
+        assert_eq!(ja4_ro, FIREFOX150_JA4_RO, "Firefox 150 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::FirefoxV150, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            FIREFOX150_USER_AGENT
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        let hash = super::super::compute_akamai_hash(&text);
+        assert_eq!(
+            text, FIREFOX_AKAMAI_TEXT,
+            "Firefox 150 akamai_text mismatch"
+        );
+        assert_eq!(
+            hash, FIREFOX_AKAMAI_HASH,
+            "Firefox 150 akamai_hash mismatch"
+        );
+    }
+
+    // Firefox 153: same cipher list as 150.
+    const FIREFOX153_JA4: &str = "t13d1617h2_86a278354501_3cbfd9057e0d";
+    const FIREFOX153_JA4_RO: &str = "t13d1617h2_1301,1303,1302,c02b,c02f,cca9,cca8,c02c,c030,c00a,c013,c014,009c,009d,002f,0035_0000,0017,ff01,000a,000b,0023,0010,0005,0022,0012,0033,002b,000d,002d,001c,001b,fe0d_0403,0503,0603,0804,0805,0806,0401,0501,0601,0203,0201";
+    const FIREFOX153_USER_AGENT: &str =
+        "Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0";
+
+    #[test]
+    fn firefox153_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::FirefoxV153);
+        assert_eq!(ja4, FIREFOX153_JA4, "Firefox 153 JA4 mismatch");
+        assert_eq!(ja4_ro, FIREFOX153_JA4_RO, "Firefox 153 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::FirefoxV153, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            FIREFOX153_USER_AGENT
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        let hash = super::super::compute_akamai_hash(&text);
+        assert_eq!(
+            text, FIREFOX_AKAMAI_TEXT,
+            "Firefox 153 akamai_text mismatch"
+        );
+        assert_eq!(
+            hash, FIREFOX_AKAMAI_HASH,
+            "Firefox 153 akamai_hash mismatch"
         );
     }
 }

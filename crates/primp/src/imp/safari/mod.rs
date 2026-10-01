@@ -214,13 +214,13 @@ fn new_safari_18_5_emulator() -> BrowserEmulator {
     emulator.named_groups = Some(emulation::named_groups::SAFARI.to_vec());
     emulator.signature_algorithms = Some(emulation::signature_algorithms::SAFARI.to_vec());
     emulator.extension_order_seed = Some(emulation::extension_order::SAFARI_18_5);
-    emulator.include_status_request_v2 = true;
+    emulator.include_padding = true;
     emulator
 }
 
 fn new_safari_26_emulator() -> BrowserEmulator {
     let mut emulator = BrowserEmulator::new(BrowserType::Safari, BrowserVersion::new(26, 0, 0));
-    emulator.cipher_suites = Some(emulation::cipher_suites::SAFARI.to_vec());
+    emulator.cipher_suites = Some(emulation::cipher_suites::SAFARI_26.to_vec());
     emulator.named_groups = Some(emulation::named_groups::SAFARI.to_vec());
     emulator.signature_algorithms = Some(emulation::signature_algorithms::SAFARI.to_vec());
     emulator.extension_order_seed = Some(emulation::extension_order::SAFARI_26);
@@ -229,7 +229,7 @@ fn new_safari_26_emulator() -> BrowserEmulator {
 
 fn new_safari_26_3_ios_emulator() -> BrowserEmulator {
     let mut emulator = BrowserEmulator::new(BrowserType::Safari, BrowserVersion::new(26, 3, 0));
-    emulator.cipher_suites = Some(emulation::cipher_suites::SAFARI.to_vec());
+    emulator.cipher_suites = Some(emulation::cipher_suites::SAFARI_26.to_vec());
     emulator.named_groups = Some(emulation::named_groups::SAFARI.to_vec());
     emulator.signature_algorithms = Some(emulation::signature_algorithms::SAFARI.to_vec());
     emulator.extension_order_seed = Some(emulation::extension_order::SAFARI_26);
@@ -243,14 +243,14 @@ fn new_safari_26_3_macos_emulator() -> BrowserEmulator {
     emulator.named_groups = Some(emulation::named_groups::SAFARI.to_vec());
     emulator.signature_algorithms = Some(emulation::signature_algorithms::SAFARI.to_vec());
     emulator.extension_order_seed = Some(emulation::extension_order::SAFARI_18_5);
-    emulator.include_status_request_v2 = true;
+    emulator.include_padding = true;
     emulator.os_type = Some(BrowserEmulatorOS::MacOS);
     emulator
 }
 
 fn new_safari_26_4_ios_emulator() -> BrowserEmulator {
     let mut emulator = BrowserEmulator::new(BrowserType::Safari, BrowserVersion::new(26, 4, 0));
-    emulator.cipher_suites = Some(emulation::cipher_suites::SAFARI.to_vec());
+    emulator.cipher_suites = Some(emulation::cipher_suites::SAFARI_26.to_vec());
     emulator.named_groups = Some(emulation::named_groups::SAFARI.to_vec());
     emulator.signature_algorithms = Some(emulation::signature_algorithms::SAFARI.to_vec());
     emulator.extension_order_seed = Some(emulation::extension_order::SAFARI_26);
@@ -264,7 +264,7 @@ fn new_safari_26_4_macos_emulator() -> BrowserEmulator {
     emulator.named_groups = Some(emulation::named_groups::SAFARI.to_vec());
     emulator.signature_algorithms = Some(emulation::signature_algorithms::SAFARI.to_vec());
     emulator.extension_order_seed = Some(emulation::extension_order::SAFARI_18_5);
-    emulator.include_status_request_v2 = true;
+    emulator.include_padding = true;
     emulator.os_type = Some(BrowserEmulatorOS::MacOS);
     emulator
 }
@@ -310,17 +310,17 @@ mod tests {
     const SAFARI_AKAMAI_HASH: &str = "c52879e43202aeb92740be6e8c86ea96";
 
     const SAFARI185_MACOS_JA4: &str = "t13d2014h2_a09f3c656075_e42f34c56612";
-    const SAFARI185_MACOS_JA4_RO: &str = "t13d2014h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0012,0010,0005,000a,000b,000d,0015,0017,001b,002b,002d,0033,ff01_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
+    const SAFARI185_MACOS_JA4_RO: &str = "t13d2014h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0017,ff01,000a,000b,0010,0005,000d,0012,0033,002d,002b,001b,0015_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
     const SAFARI185_IOS_JA4: &str = "t13d2014h2_a09f3c656075_e42f34c56612";
-    const SAFARI185_IOS_JA4_RO: &str = "t13d2014h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0012,0010,0005,000a,000b,000d,0015,0017,001b,002b,002d,0033,ff01_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
+    const SAFARI185_IOS_JA4_RO: &str = "t13d2014h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0017,ff01,000a,000b,0010,0005,000d,0012,0033,002d,002b,001b,0015_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
     const SAFARI26_MACOS_JA4: &str = "t13d2013h2_a09f3c656075_7f0f34a4126d";
-    const SAFARI26_MACOS_JA4_RO: &str = "t13d2013h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0012,0000,0010,0005,000a,000b,000d,0017,001b,002b,002d,0033,ff01_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
+    const SAFARI26_MACOS_JA4_RO: &str = "t13d2013h2_1302,1303,1301,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0017,ff01,000a,000b,0010,0005,000d,0012,0033,002d,002b,001b_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
     const SAFARI26_IOS_JA4: &str = "t13d2013h2_a09f3c656075_7f0f34a4126d";
-    const SAFARI26_IOS_JA4_RO: &str = "t13d2013h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0012,0000,0010,0005,000a,000b,000d,0017,001b,002b,002d,0033,ff01_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
+    const SAFARI26_IOS_JA4_RO: &str = "t13d2013h2_1302,1303,1301,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0017,ff01,000a,000b,0010,0005,000d,0012,0033,002d,002b,001b_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
     const SAFARI26_3_MACOS_JA4: &str = "t13d2014h2_a09f3c656075_e42f34c56612";
-    const SAFARI26_3_MACOS_JA4_RO: &str = "t13d2014h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0012,0010,0005,000a,000b,000d,0015,0017,001b,002b,002d,0033,ff01_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
+    const SAFARI26_3_MACOS_JA4_RO: &str = "t13d2014h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0017,ff01,000a,000b,0010,0005,000d,0012,0033,002d,002b,001b,0015_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
     const SAFARI26_3_IOS_JA4: &str = "t13d2013h2_a09f3c656075_7f0f34a4126d";
-    const SAFARI26_3_IOS_JA4_RO: &str = "t13d2013h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0012,0000,0010,0005,000a,000b,000d,0017,001b,002b,002d,0033,ff01_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
+    const SAFARI26_3_IOS_JA4_RO: &str = "t13d2013h2_1302,1303,1301,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0017,ff01,000a,000b,0010,0005,000d,0012,0033,002d,002b,001b_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
 
     #[test]
     fn safari185_macos_offline() {
@@ -509,9 +509,9 @@ mod tests {
     const SAFARI26_4_IOS_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Mobile/15E148 Safari/604.1";
 
     const SAFARI26_4_MACOS_JA4: &str = "t13d2014h2_a09f3c656075_e42f34c56612";
-    const SAFARI26_4_MACOS_JA4_RO: &str = "t13d2014h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0012,0010,0005,000a,000b,000d,0015,0017,001b,002b,002d,0033,ff01_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
+    const SAFARI26_4_MACOS_JA4_RO: &str = "t13d2014h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0017,ff01,000a,000b,0010,0005,000d,0012,0033,002d,002b,001b,0015_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
     const SAFARI26_4_IOS_JA4: &str = "t13d2013h2_a09f3c656075_7f0f34a4126d";
-    const SAFARI26_4_IOS_JA4_RO: &str = "t13d2013h2_1301,1302,1303,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0012,0000,0010,0005,000a,000b,000d,0017,001b,002b,002d,0033,ff01_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
+    const SAFARI26_4_IOS_JA4_RO: &str = "t13d2013h2_1302,1303,1301,c02c,c02b,cca9,c030,c02f,cca8,c00a,c009,c014,c013,009d,009c,0035,002f,c008,c012,000a_0000,0017,ff01,000a,000b,0010,0005,000d,0012,0033,002d,002b,001b_0403,0804,0401,0503,0805,0805,0501,0806,0601,0201";
 
     #[test]
     fn safari26_4_macos_offline() {

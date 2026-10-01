@@ -71,7 +71,6 @@ pub(crate) fn build_impersonate_tls_config(
     static DEFAULT_ROOT_STORE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
 
     let provider = impersonation_crypto_provider();
-
     let signature_algorithms = provider.signature_verification_algorithms;
 
     let root_store = if custom_certs.is_empty() {
@@ -182,55 +181,38 @@ pub(crate) fn build_impersonate_tls_config(
     Ok(config)
 }
 
+/// Applies an optional builder method for each `Http2Data` field in one line.
+macro_rules! apply_opt {
+    ($builder:ident, $http2:ident, $v:ident, $($field:ident => $method:ident = $expr:expr),+ $(,)?) => {
+        $(
+            if let Some($v) = &$http2.$field {
+                $builder = $builder.$method($expr);
+            }
+        )+
+    };
+}
+
 fn apply_http2_settings(
     mut builder: crate::ClientBuilder,
     http2: &Http2Data,
 ) -> crate::ClientBuilder {
-    if let Some(size) = http2.initial_stream_window_size {
-        builder = builder.http2_initial_stream_window_size(size);
-    }
-    if let Some(size) = http2.initial_connection_window_size {
-        builder = builder.http2_initial_connection_window_size(size);
-    }
-    if let Some(max) = http2.max_concurrent_streams {
-        builder = builder.http2_max_concurrent_streams(max);
-    }
-    if let Some(size) = http2.max_frame_size {
-        builder = builder.http2_max_frame_size(size);
-    }
-    if let Some(size) = http2.max_header_list_size {
-        builder = builder.http2_max_header_list_size(size);
-    }
-    if let Some(size) = http2.header_table_size {
-        builder = builder.http2_header_table_size(size);
-    }
-    if let Some(enabled) = http2.enable_push {
-        builder = builder.http2_enable_push(enabled);
-    }
-    if let Some(order) = http2.settings_order.clone() {
-        builder = builder.http2_settings_order(order);
-    }
-    if let Some(order) = http2.headers_pseudo_order.clone() {
-        builder = builder.http2_headers_pseudo_order(order);
-    }
-    if let Some(data) = http2.headers_priority {
-        builder = builder.http2_headers_priority(Some(data));
-    }
-    if let Some(ref order) = http2.headers_order {
-        builder = builder.http2_headers_order(order.clone());
-    }
-    if let Some(enabled) = http2.no_rfc7540_priorities {
-        builder = builder.http2_no_rfc7540_priorities(enabled);
-    }
-    if let Some(val) = http2.enable_connect_protocol {
-        builder = builder.http2_enable_connect_protocol(u32::from(val));
-    }
-    if let Some(stream_id) = http2.initial_stream_id {
-        builder = builder.http2_initial_stream_id(stream_id);
-    }
-    if let Some(incr) = http2.initial_stream_window_size_increment {
-        builder = builder.http2_initial_stream_window_size_increment(incr);
-    }
+    apply_opt!(builder, http2, v,
+        initial_stream_window_size => http2_initial_stream_window_size = *v,
+        initial_connection_window_size => http2_initial_connection_window_size = *v,
+        max_concurrent_streams => http2_max_concurrent_streams = *v,
+        max_frame_size => http2_max_frame_size = *v,
+        max_header_list_size => http2_max_header_list_size = *v,
+        header_table_size => http2_header_table_size = *v,
+        enable_push => http2_enable_push = *v,
+        settings_order => http2_settings_order = v.clone(),
+        headers_pseudo_order => http2_headers_pseudo_order = v.clone(),
+        headers_priority => http2_headers_priority = Some(*v),
+        headers_order => http2_headers_order = v.clone(),
+        no_rfc7540_priorities => http2_no_rfc7540_priorities = *v,
+        enable_connect_protocol => http2_enable_connect_protocol = u32::from(*v),
+        initial_stream_id => http2_initial_stream_id = *v,
+        initial_stream_window_size_increment => http2_initial_stream_window_size_increment = *v,
+    );
     builder
 }
 
@@ -267,7 +249,7 @@ mod cert_compression_tests {
 
     use super::build_impersonate_tls_config;
     use super::ImpersonationTls;
-    use crate::imp::{get_browser_settings, Impersonate, ImpersonateOS};
+    use crate::imp::{get_browser_settings, Impersonate, ImpersonateOS, ALL_PROFILES};
     use rustls::CertificateCompressionAlgorithm as Alg;
 
     fn advertised_algorithms(imp: Impersonate) -> Vec<Alg> {
@@ -302,15 +284,18 @@ mod cert_compression_tests {
             Impersonate::ChromeV151,
             Impersonate::ChromeV152,
             Impersonate::ChromeV153,
+            Impersonate::ChromeV154,
             Impersonate::EdgeV149,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
             Impersonate::EdgeV152,
             Impersonate::EdgeV153,
+            Impersonate::EdgeV154,
             Impersonate::OperaV132,
             Impersonate::OperaV133,
             Impersonate::OperaV134,
             Impersonate::OperaV135,
+            Impersonate::OperaV136,
         ] {
             let algs = advertised_algorithms(imp);
             assert_eq!(
@@ -370,12 +355,15 @@ mod cert_compression_tests {
             Impersonate::ChromeV151,
             Impersonate::ChromeV152,
             Impersonate::ChromeV153,
+            Impersonate::ChromeV154,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
             Impersonate::EdgeV152,
             Impersonate::EdgeV153,
+            Impersonate::EdgeV154,
             Impersonate::OperaV134,
             Impersonate::OperaV135,
+            Impersonate::OperaV136,
         ] {
             let schemes = advertised_signature_schemes(imp);
             assert_eq!(
@@ -391,6 +379,14 @@ mod cert_compression_tests {
             Impersonate::EdgeV146,
             Impersonate::EdgeV149,
             Impersonate::OperaV133,
+            // The non-Chromium profiles below are also ML-DSA-free per their
+            // real captures. They are absent from `ALL_PROFILES`' coverage
+            // only in the sense that this loop is the pin: without them, a
+            // profile silently gaining ML-DSA would go unnoticed.
+            Impersonate::FirefoxV140,
+            Impersonate::FirefoxV150,
+            Impersonate::FirefoxV153,
+            Impersonate::SafariV18_5,
         ] {
             let schemes = advertised_signature_schemes(imp);
             assert!(
@@ -473,12 +469,15 @@ mod cert_compression_tests {
             Impersonate::ChromeV151,
             Impersonate::ChromeV152,
             Impersonate::ChromeV153,
+            Impersonate::ChromeV154,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
             Impersonate::EdgeV152,
             Impersonate::EdgeV153,
+            Impersonate::EdgeV154,
             Impersonate::OperaV134,
             Impersonate::OperaV135,
+            Impersonate::OperaV136,
         ] {
             let advertised = advertised_signature_schemes(imp);
             assert!(
@@ -555,50 +554,6 @@ mod cert_compression_tests {
              provider; got {schemes:?}"
         );
     }
-
-    const ALL_PROFILES: &[Impersonate] = &[
-        Impersonate::ChromeV144,
-        Impersonate::ChromeV145,
-        Impersonate::ChromeV146,
-        Impersonate::ChromeV147,
-        Impersonate::ChromeV148,
-        Impersonate::ChromeV149,
-        Impersonate::ChromeV150,
-        Impersonate::ChromeV151,
-        Impersonate::ChromeV152,
-        Impersonate::ChromeV153,
-        Impersonate::EdgeV144,
-        Impersonate::EdgeV145,
-        Impersonate::EdgeV146,
-        Impersonate::EdgeV147,
-        Impersonate::EdgeV148,
-        Impersonate::EdgeV149,
-        Impersonate::EdgeV150,
-        Impersonate::EdgeV151,
-        Impersonate::EdgeV152,
-        Impersonate::EdgeV153,
-        Impersonate::OperaV126,
-        Impersonate::OperaV127,
-        Impersonate::OperaV128,
-        Impersonate::OperaV129,
-        Impersonate::OperaV130,
-        Impersonate::OperaV131,
-        Impersonate::OperaV132,
-        Impersonate::OperaV133,
-        Impersonate::OperaV134,
-        Impersonate::OperaV135,
-        Impersonate::SafariV18_5,
-        Impersonate::SafariV26,
-        Impersonate::SafariV26_3,
-        Impersonate::SafariV26_4,
-        Impersonate::FirefoxV140,
-        Impersonate::FirefoxV146,
-        Impersonate::FirefoxV147,
-        Impersonate::FirefoxV148,
-        Impersonate::FirefoxV149,
-        Impersonate::FirefoxV150,
-        Impersonate::FirefoxV151,
-    ];
 
     fn tls_config_debug_for_versions(
         imp: Impersonate,
