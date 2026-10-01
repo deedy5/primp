@@ -1852,8 +1852,8 @@ impl<'a> Codec<'a> for CertificateExtensions<'a> {
                 //   18 signed_certificate_timestamp - every profile
                 //   34 delegated_credential (RFC 9345 4.1.1) - Firefox only
                 // status_request (5) is already parsed into `status` above.
-                // Everything else stays an error as upstream intends, notably
-                // status_request_v2 (0x0015), which 4.4.2.1 forbids here.
+                // Everything else is rejected, incl. padding (21) and
+                // status_request_v2 (17).
                 ExtensionType::SCT | ExtensionType::DelegatedCredentials => Ok(()),
                 _ => Err(InvalidMessage::UnknownCertificateExtension),
             })?;

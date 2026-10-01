@@ -193,6 +193,7 @@ pub enum Impersonate {
     ChromeV151,
     ChromeV152,
     ChromeV153,
+    ChromeV154,
     /// Random Chrome version
     Chrome,
     // Edge variants
@@ -206,6 +207,7 @@ pub enum Impersonate {
     EdgeV151,
     EdgeV152,
     EdgeV153,
+    EdgeV154,
     /// Random Edge version
     Edge,
     // Opera variants
@@ -219,6 +221,7 @@ pub enum Impersonate {
     OperaV133,
     OperaV134,
     OperaV135,
+    OperaV136,
     /// Random Opera version
     Opera,
     // Safari variants
@@ -236,6 +239,7 @@ pub enum Impersonate {
     FirefoxV149,
     FirefoxV150,
     FirefoxV151,
+    FirefoxV153,
     /// Random Firefox version
     Firefox,
     /// Random browser and version
@@ -274,6 +278,7 @@ pub fn random_impersonate() -> Impersonate {
         Impersonate::ChromeV151,
         Impersonate::ChromeV152,
         Impersonate::ChromeV153,
+        Impersonate::ChromeV154,
         Impersonate::EdgeV144,
         Impersonate::EdgeV145,
         Impersonate::EdgeV146,
@@ -284,6 +289,7 @@ pub fn random_impersonate() -> Impersonate {
         Impersonate::EdgeV151,
         Impersonate::EdgeV152,
         Impersonate::EdgeV153,
+        Impersonate::EdgeV154,
         Impersonate::OperaV126,
         Impersonate::OperaV127,
         Impersonate::OperaV128,
@@ -294,6 +300,7 @@ pub fn random_impersonate() -> Impersonate {
         Impersonate::OperaV133,
         Impersonate::OperaV134,
         Impersonate::OperaV135,
+        Impersonate::OperaV136,
         Impersonate::SafariV18_5,
         Impersonate::SafariV26,
         Impersonate::SafariV26_3,
@@ -305,6 +312,7 @@ pub fn random_impersonate() -> Impersonate {
         Impersonate::FirefoxV149,
         Impersonate::FirefoxV150,
         Impersonate::FirefoxV151,
+        Impersonate::FirefoxV153,
     ];
 
     *IMPERSONATE_VARIANTS.choose(&mut rand::rng()).unwrap()
@@ -325,6 +333,7 @@ pub fn resolve_impersonate(version: Impersonate) -> Impersonate {
                 Impersonate::ChromeV151,
                 Impersonate::ChromeV152,
                 Impersonate::ChromeV153,
+                Impersonate::ChromeV154,
             ];
             *CHROME.choose(&mut rand::rng()).unwrap()
         }
@@ -340,6 +349,7 @@ pub fn resolve_impersonate(version: Impersonate) -> Impersonate {
                 Impersonate::EdgeV151,
                 Impersonate::EdgeV152,
                 Impersonate::EdgeV153,
+                Impersonate::EdgeV154,
             ];
             *EDGE.choose(&mut rand::rng()).unwrap()
         }
@@ -355,6 +365,7 @@ pub fn resolve_impersonate(version: Impersonate) -> Impersonate {
                 Impersonate::OperaV133,
                 Impersonate::OperaV134,
                 Impersonate::OperaV135,
+                Impersonate::OperaV136,
             ];
             *OPERA.choose(&mut rand::rng()).unwrap()
         }
@@ -376,6 +387,7 @@ pub fn resolve_impersonate(version: Impersonate) -> Impersonate {
                 Impersonate::FirefoxV149,
                 Impersonate::FirefoxV150,
                 Impersonate::FirefoxV151,
+                Impersonate::FirefoxV153,
             ];
             *FIREFOX.choose(&mut rand::rng()).unwrap()
         }
@@ -436,9 +448,11 @@ pub(crate) fn header_order_sec_chua_first() -> &'static Vec<http::HeaderName> {
     })
 }
 
-/// Chrome 148-149 / Edge 146-148 header order with sec-ch-ua after sec-fetch-*.
-/// (Chrome 150 reverts to sec-ch-ua first with `sec-purpose`;
-/// Edge 149+ reverts to sec-ch-ua first.)
+/// Header order with sec-ch-ua after sec-fetch-* ("upgrade-first").
+/// Chrome sends it on 148-149 and 152-154; Edge on 146-148 and 152-154.
+/// Chrome 150 reverts to sec-ch-ua first with `sec-purpose`;
+/// Chrome 151 is sec-ch-ua first without `sec-purpose`;
+/// Edge 149-151 reverts to sec-ch-ua first.
 pub(crate) fn header_order_upgrade_first_sec_chua_last() -> &'static Vec<http::HeaderName> {
     static ORDER: OnceLock<Vec<http::HeaderName>> = OnceLock::new();
     ORDER.get_or_init(|| {
@@ -501,7 +515,8 @@ pub fn get_browser_settings(
         | Impersonate::ChromeV150
         | Impersonate::ChromeV151
         | Impersonate::ChromeV152
-        | Impersonate::ChromeV153 => chrome::build_chrome_settings(version, os_type),
+        | Impersonate::ChromeV153
+        | Impersonate::ChromeV154 => chrome::build_chrome_settings(version, os_type),
         Impersonate::EdgeV144
         | Impersonate::EdgeV145
         | Impersonate::EdgeV146
@@ -511,7 +526,8 @@ pub fn get_browser_settings(
         | Impersonate::EdgeV150
         | Impersonate::EdgeV151
         | Impersonate::EdgeV152
-        | Impersonate::EdgeV153 => edge::build_edge_settings(version, os_type),
+        | Impersonate::EdgeV153
+        | Impersonate::EdgeV154 => edge::build_edge_settings(version, os_type),
         Impersonate::OperaV126
         | Impersonate::OperaV127
         | Impersonate::OperaV128
@@ -521,7 +537,8 @@ pub fn get_browser_settings(
         | Impersonate::OperaV132
         | Impersonate::OperaV133
         | Impersonate::OperaV134
-        | Impersonate::OperaV135 => opera::build_opera_settings(version, os_type),
+        | Impersonate::OperaV135
+        | Impersonate::OperaV136 => opera::build_opera_settings(version, os_type),
         Impersonate::SafariV26
         | Impersonate::SafariV26_3
         | Impersonate::SafariV26_4
@@ -532,7 +549,8 @@ pub fn get_browser_settings(
         | Impersonate::FirefoxV148
         | Impersonate::FirefoxV149
         | Impersonate::FirefoxV150
-        | Impersonate::FirefoxV151 => firefox::build_firefox_settings(version, os_type),
+        | Impersonate::FirefoxV151
+        | Impersonate::FirefoxV153 => firefox::build_firefox_settings(version, os_type),
         _ => unreachable!(),
     }
 }

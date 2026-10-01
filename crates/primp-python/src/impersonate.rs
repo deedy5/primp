@@ -30,6 +30,7 @@ pub fn parse_impersonate(s: &str) -> Result<Impersonate> {
         "chrome_151" => Ok(Impersonate::ChromeV151),
         "chrome_152" => Ok(Impersonate::ChromeV152),
         "chrome_153" => Ok(Impersonate::ChromeV153),
+        "chrome_154" => Ok(Impersonate::ChromeV154),
         "chrome" => Ok(Impersonate::Chrome),
         // Edge variants
         "edge_144" => Ok(Impersonate::EdgeV144),
@@ -42,6 +43,7 @@ pub fn parse_impersonate(s: &str) -> Result<Impersonate> {
         "edge_151" => Ok(Impersonate::EdgeV151),
         "edge_152" => Ok(Impersonate::EdgeV152),
         "edge_153" => Ok(Impersonate::EdgeV153),
+        "edge_154" => Ok(Impersonate::EdgeV154),
         "edge" => Ok(Impersonate::Edge),
         // Opera variants
         "opera_126" => Ok(Impersonate::OperaV126),
@@ -54,6 +56,7 @@ pub fn parse_impersonate(s: &str) -> Result<Impersonate> {
         "opera_133" => Ok(Impersonate::OperaV133),
         "opera_134" => Ok(Impersonate::OperaV134),
         "opera_135" => Ok(Impersonate::OperaV135),
+        "opera_136" => Ok(Impersonate::OperaV136),
         "opera" => Ok(Impersonate::Opera),
         // Safari variants
         "safari_18.5" => Ok(Impersonate::SafariV18_5),
@@ -69,6 +72,7 @@ pub fn parse_impersonate(s: &str) -> Result<Impersonate> {
         "firefox_149" => Ok(Impersonate::FirefoxV149),
         "firefox_150" => Ok(Impersonate::FirefoxV150),
         "firefox_151" => Ok(Impersonate::FirefoxV151),
+        "firefox_153" => Ok(Impersonate::FirefoxV153),
         "firefox" => Ok(Impersonate::Firefox),
         // Random selection
         "random" => Ok(Impersonate::Random),

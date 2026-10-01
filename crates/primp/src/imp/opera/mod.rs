@@ -171,6 +171,15 @@ fn build_user_agent(opera: Impersonate, os: crate::imp::ImpersonateOS) -> &'stat
             crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) OPiOS/135.0.0.0 Mobile/15E148 Safari/605.1.15",
             _ => unreachable!(),
         },
+        // Opera 136 is based on Chrome 152
+        Impersonate::OperaV136 => match os {
+            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36 OPR/136.0.0.0",
+            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36 OPR/136.0.0.0",
+            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36 OPR/136.0.0.0",
+            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; SM-G970F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36 OPR/136.0.0.0",
+            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) OPiOS/136.0.0.0 Mobile/15E148 Safari/605.1.15",
+            _ => unreachable!(),
+        },
         _ => unreachable!(),
     }
 }
@@ -188,6 +197,7 @@ fn build_sec_ch_ua(opera: Impersonate, _os: crate::imp::ImpersonateOS) -> &'stat
         Impersonate::OperaV133 => r#""Opera";v="133", "Chromium";v="149", "Not)A;Brand";v="24""#,
         Impersonate::OperaV134 => r#""Not;A=Brand";v="8", "Chromium";v="150", "Opera";v="134""#,
         Impersonate::OperaV135 => r#""Not=A?Brand";v="99", "Opera";v="135", "Chromium";v="151""#,
+        Impersonate::OperaV136 => r#""Chromium";v="152", "Not?A_Brand";v="24", "Opera";v="136""#,
         _ => unreachable!(),
     }
 }
@@ -242,6 +252,11 @@ fn opera_emulator(opera: Impersonate) -> Arc<BrowserEmulator> {
         Impersonate::OperaV135 => {
             static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
             EMU.get_or_init(|| Arc::new(new_opera_emulator(135)))
+                .clone()
+        }
+        Impersonate::OperaV136 => {
+            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
+            EMU.get_or_init(|| Arc::new(new_opera_emulator(136)))
                 .clone()
         }
         _ => unreachable!(),
@@ -525,6 +540,44 @@ mod tests {
             super::super::compute_akamai_hash(&text),
             OPERA_AKAMAI_HASH,
             "Opera 135 akamai_hash mismatch"
+        );
+    }
+
+    // tls_real_profiles/opera_136.txt: Chrome-152-based, 17 exts (+trust_anchors).
+    const OPERA136_JA4: &str = "t13d1517h2_8daaf6152771_cb7bf5808d99";
+    const OPERA136_JA4_RO: &str = "t13d1517h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_0033,ff01,0005,ca34,0010,001b,0023,fe0d,0012,44cd,002d,000b,0017,000d,0000,002b,000a_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const OPERA136_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36 OPR/136.0.0.0";
+    const OPERA136_SEC_CH_UA: &str = r#""Chromium";v="152", "Not?A_Brand";v="24", "Opera";v="136""#;
+
+    #[test]
+    fn opera136_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::OperaV136);
+        assert_eq!(ja4, OPERA136_JA4, "Opera 136 JA4 mismatch");
+        assert_eq!(ja4_ro, OPERA136_JA4_RO, "Opera 136 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::OperaV136, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            OPERA136_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            OPERA136_SEC_CH_UA
+        );
+        assert!(
+            settings.headers.get("cache-control").is_none(),
+            "Opera 136 must not send cache-control"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, OPERA_AKAMAI_TEXT, "Opera 136 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            OPERA_AKAMAI_HASH,
+            "Opera 136 akamai_hash mismatch"
         );
     }
 }
