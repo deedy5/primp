@@ -20,7 +20,107 @@ use super::{PseudoId, PseudoOrder, SettingId, SettingsOrder};
 pub use crate::imp::Impersonate;
 use rustls::client::{BrowserEmulator, BrowserEmulatorOS, BrowserType, BrowserVersion};
 use rustls::crypto::emulation;
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, OnceLock};
+
+/// Per-version Safari data; only macOS and iOS are realistic targets.
+struct SafariRow {
+    version: &'static str,
+    ios_system: &'static str,
+    ios_emulator: fn() -> BrowserEmulator,
+    macos_emulator: fn() -> BrowserEmulator,
+}
+
+macro_rules! safari_row {
+    ($v:ident, $version:literal, $ios:literal, $ios_emu:ident, $macos_emu:ident) => {
+        (
+            Impersonate::$v,
+            SafariRow {
+                version: $version,
+                ios_system: $ios,
+                ios_emulator: $ios_emu,
+                macos_emulator: $macos_emu,
+            },
+        )
+    };
+}
+
+const PROFILES: &[(Impersonate, SafariRow)] = &[
+    safari_row!(
+        SafariV18_5,
+        "18.5",
+        "18_5",
+        new_safari_18_5_emulator,
+        new_safari_18_5_emulator
+    ),
+    safari_row!(
+        SafariV26,
+        "26.0",
+        "26_0",
+        new_safari_26_emulator,
+        new_safari_26_emulator
+    ),
+    safari_row!(
+        SafariV26_3,
+        "26.3",
+        "26_3",
+        new_safari_26_3_ios_emulator,
+        new_safari_26_3_macos_emulator
+    ),
+    safari_row!(
+        SafariV26_4,
+        "26.4",
+        "26_4",
+        new_safari_26_4_ios_emulator,
+        new_safari_26_4_macos_emulator
+    ),
+];
+
+fn profile(version: Impersonate) -> &'static SafariRow {
+    PROFILES
+        .iter()
+        .find(|(v, _)| *v == version)
+        .map(|(_, row)| row)
+        .expect("known Safari version")
+}
+
+fn emulator(version: Impersonate, browser_os: BrowserEmulatorOS) -> Arc<BrowserEmulator> {
+    static EMULATORS: LazyLock<HashMap<(Impersonate, bool), Arc<BrowserEmulator>>> =
+        LazyLock::new(|| {
+            PROFILES
+                .iter()
+                .flat_map(|(v, row)| {
+                    [(false, row.macos_emulator), (true, row.ios_emulator)].map(|(is_ios, ctor)| {
+                        let mut emu = ctor();
+                        if emu.os_type.is_none() {
+                            emu.os_type = Some(if is_ios {
+                                BrowserEmulatorOS::IOS
+                            } else {
+                                BrowserEmulatorOS::MacOS
+                            });
+                        }
+                        ((*v, is_ios), Arc::new(emu))
+                    })
+                })
+                .collect()
+        });
+    EMULATORS[&(version, browser_os == BrowserEmulatorOS::IOS)].clone()
+}
+
+/// Builds a User-Agent string for a Safari version and OS.
+/// Safari only supports MacOS and iOS; other OSes default to MacOS.
+fn user_agent(row: &SafariRow, os: crate::imp::ImpersonateOS) -> String {
+    match os {
+        crate::imp::ImpersonateOS::IOS => format!(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS {} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{} Mobile/15E148 Safari/604.1",
+            row.ios_system, row.version
+        ),
+        _ => format!(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{} Safari/605.1.15",
+            row.version
+        ),
+    }
+}
 
 /// Builds browser settings for a specific Safari version and OS.
 pub(crate) fn build_safari_settings(
@@ -32,8 +132,13 @@ pub(crate) fn build_safari_settings(
     } else {
         os
     };
-    let user_agent = build_user_agent(safari, os);
-    let headers = build_safari_base_headers(user_agent);
+    let row = profile(safari);
+    let user_agent = user_agent(row, os);
+    let mut headers = safari_base_headers().clone();
+    headers.insert(
+        http::header::USER_AGENT,
+        http::HeaderValue::from_str(&user_agent).expect("user-agent is a valid header value"),
+    );
 
     // Convert ImpersonateOS to BrowserEmulatorOS
     let browser_os = match os {
@@ -42,56 +147,15 @@ pub(crate) fn build_safari_settings(
         _ => BrowserEmulatorOS::MacOS,
     };
 
-    // Get cached browser emulator for Safari (Arc clone = cheap refcount increment)
-    let browser_emulator = safari_emulator(safari, browser_os);
-
-    let http2 = build_http2_settings();
-
     crate::imp::BrowserSettings {
-        browser_emulator,
-        http2,
+        browser_emulator: emulator(safari, browser_os),
+        http2: build_http2_settings(),
         headers,
         gzip: true,
         brotli: true,
         zstd: false,
         deflate: true,
     }
-}
-
-/// Builds a User-Agent string for a Safari version and OS.
-/// Safari only supports MacOS and iOS; other OSes default to MacOS.
-fn build_user_agent(safari: Impersonate, os: crate::imp::ImpersonateOS) -> &'static str {
-    // Random is resolved before this is called; the inner match's `_` arm
-    // already routes any non-iOS value (including Random) to the macOS UA.
-    match safari {
-        Impersonate::SafariV18_5 => match os {
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
-            _ => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15",
-        },
-        Impersonate::SafariV26 => match os {
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
-            _ => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-        },
-        Impersonate::SafariV26_3 => match os {
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 26_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.3 Mobile/15E148 Safari/604.1",
-            _ => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.3 Safari/605.1.15",
-        },
-        Impersonate::SafariV26_4 => match os {
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 26_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Mobile/15E148 Safari/604.1",
-            _ => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15",
-        },
-        _ => unreachable!(),
-    }
-}
-
-/// Builds default headers for Safari using cached base.
-fn build_safari_base_headers(user_agent: &'static str) -> http::HeaderMap {
-    let mut headers = safari_base_headers().clone();
-    headers.insert(
-        http::header::USER_AGENT,
-        http::HeaderValue::from_static(user_agent),
-    );
-    headers
 }
 
 /// Builds HTTP/2 settings for Safari.
@@ -130,82 +194,6 @@ fn safari_pseudo_order() -> &'static PseudoOrder {
             .push(PseudoId::Path)
             .build_without_extend()
     })
-}
-
-fn safari_emulator(safari: Impersonate, browser_os: BrowserEmulatorOS) -> Arc<BrowserEmulator> {
-    match safari {
-        Impersonate::SafariV18_5 => match browser_os {
-            BrowserEmulatorOS::IOS => {
-                static EMU_IOS: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-                EMU_IOS
-                    .get_or_init(|| {
-                        let mut emu = new_safari_18_5_emulator();
-                        emu.os_type = Some(BrowserEmulatorOS::IOS);
-                        Arc::new(emu)
-                    })
-                    .clone()
-            }
-            _ => {
-                static EMU_MACOS: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-                EMU_MACOS
-                    .get_or_init(|| {
-                        let mut emu = new_safari_18_5_emulator();
-                        emu.os_type = Some(BrowserEmulatorOS::MacOS);
-                        Arc::new(emu)
-                    })
-                    .clone()
-            }
-        },
-        Impersonate::SafariV26 => match browser_os {
-            BrowserEmulatorOS::IOS => {
-                static EMU_IOS: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-                EMU_IOS
-                    .get_or_init(|| {
-                        let mut emu = new_safari_26_emulator();
-                        emu.os_type = Some(BrowserEmulatorOS::IOS);
-                        Arc::new(emu)
-                    })
-                    .clone()
-            }
-            _ => {
-                static EMU_MACOS: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-                EMU_MACOS
-                    .get_or_init(|| {
-                        let mut emu = new_safari_26_emulator();
-                        emu.os_type = Some(BrowserEmulatorOS::MacOS);
-                        Arc::new(emu)
-                    })
-                    .clone()
-            }
-        },
-        Impersonate::SafariV26_3 => {
-            if browser_os == BrowserEmulatorOS::IOS {
-                static EMU_IOS: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-                EMU_IOS
-                    .get_or_init(|| Arc::new(new_safari_26_3_ios_emulator()))
-                    .clone()
-            } else {
-                static EMU_MACOS: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-                EMU_MACOS
-                    .get_or_init(|| Arc::new(new_safari_26_3_macos_emulator()))
-                    .clone()
-            }
-        }
-        Impersonate::SafariV26_4 => {
-            if browser_os == BrowserEmulatorOS::IOS {
-                static EMU_IOS: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-                EMU_IOS
-                    .get_or_init(|| Arc::new(new_safari_26_4_ios_emulator()))
-                    .clone()
-            } else {
-                static EMU_MACOS: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-                EMU_MACOS
-                    .get_or_init(|| Arc::new(new_safari_26_4_macos_emulator()))
-                    .clone()
-            }
-        }
-        _ => unreachable!(),
-    }
 }
 
 fn new_safari_18_5_emulator() -> BrowserEmulator {
