@@ -16,266 +16,128 @@
 //! }
 //! ```
 
-use super::{PseudoId, PseudoOrder, SettingId, SettingsOrder};
+use super::{ChromiumFamily, ChromiumRow, HeadersKind};
 pub use crate::imp::Impersonate;
-use http::header::*;
 use rustls::client::{BrowserEmulator, BrowserType, BrowserVersion};
 use rustls::crypto::emulation;
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
+/// One row per Chrome version: captured sec-ch-ua, header ordering, UA quirks.
+macro_rules! chrome_row {
+    ($v:ident, $m:literal, $sec:literal, $kind:ident) => {
+        (
+            Impersonate::$v,
+            ChromiumRow {
+                major: $m,
+                browser_full: concat!($m, ".0.0.0"),
+                chrome_full: concat!($m, ".0.0.0"),
+                sec_ch_ua: $sec,
+                kind: HeadersKind::$kind,
+                android_device: "K",
+                ios_system: "18_7",
+                macos_desc: "10_15_7",
+                emulator: new_chrome_emulator,
+            },
+        )
+    };
+}
+
+const PROFILES: &[(Impersonate, ChromiumRow)] = &[
+    chrome_row!(
+        ChromeV144,
+        144,
+        r#""Not(A:Brand";v="8", "Chromium";v="144", "Google Chrome";v="144""#,
+        SecChUaFirst
+    ),
+    chrome_row!(
+        ChromeV145,
+        145,
+        r#""Not:A-Brand";v="99", "Google Chrome";v="145", "Chromium";v="145""#,
+        SecChUaFirst
+    ),
+    // Two brands only, `Not-A.Brand` first — NOT the usual three-brand Chrome layout.
+    chrome_row!(
+        ChromeV146,
+        146,
+        r#""Not-A.Brand";v="24", "Chromium";v="146""#,
+        SecChUaFirst
+    ),
+    chrome_row!(
+        ChromeV147,
+        147,
+        r#""Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147""#,
+        SecChUaFirst
+    ),
+    chrome_row!(
+        ChromeV148,
+        148,
+        r#""Chromium";v="148", "Google Chrome";v="148", "Not/A)Brand";v="99""#,
+        UpgradeFirst
+    ),
+    chrome_row!(
+        ChromeV149,
+        149,
+        r#""Google Chrome";v="149", "Chromium";v="149", "Not)A;Brand";v="24""#,
+        UpgradeFirst
+    ),
+    chrome_row!(
+        ChromeV150,
+        150,
+        r#""Not;A=Brand";v="8", "Chromium";v="150", "Google Chrome";v="150""#,
+        Chrome150
+    ),
+    chrome_row!(
+        ChromeV151,
+        151,
+        r#""Not=A?Brand";v="99", "Google Chrome";v="151", "Chromium";v="151""#,
+        SecChUaFirst
+    ),
+    chrome_row!(
+        ChromeV152,
+        152,
+        r#""Chromium";v="152", "Not?A_Brand";v="24", "Google Chrome";v="152""#,
+        UpgradeFirst
+    ),
+    chrome_row!(
+        ChromeV153,
+        153,
+        r#""Google Chrome";v="153", "Not_A Brand";v="8", "Chromium";v="153""#,
+        UpgradeFirst
+    ),
+    chrome_row!(
+        ChromeV154,
+        154,
+        r#""Chromium";v="154", "Google Chrome";v="154", "Not A(Brand";v="99""#,
+        UpgradeFirst
+    ),
+];
+
+fn profile(version: Impersonate) -> &'static ChromiumRow {
+    PROFILES
+        .iter()
+        .find(|(v, _)| *v == version)
+        .map(|(_, row)| row)
+        .expect("known Chrome version")
+}
+
+fn emulator(major: u16) -> Arc<BrowserEmulator> {
+    static EMULATORS: LazyLock<HashMap<u16, Arc<BrowserEmulator>>> = LazyLock::new(|| {
+        PROFILES
+            .iter()
+            .map(|(_, row)| (row.major, Arc::new((row.emulator)(row.major))))
+            .collect()
+    });
+    EMULATORS[&major].clone()
+}
 
 /// Builds browser settings for a specific Chrome version and OS.
 pub(crate) fn build_chrome_settings(
     chrome: Impersonate,
     os: crate::imp::ImpersonateOS,
 ) -> crate::imp::BrowserSettings {
-    let os = if matches!(os, crate::imp::ImpersonateOS::Random) {
-        crate::imp::random_impersonate_os()
-    } else {
-        os
-    };
-    let user_agent = build_user_agent(chrome, os);
-    let sec_ch_ua = build_sec_ch_ua(chrome, os);
-
-    let mut headers = base_chrome_headers().clone();
-    headers.insert(USER_AGENT, http::HeaderValue::from_static(user_agent));
-    headers.insert("sec-ch-ua", http::HeaderValue::from_static(sec_ch_ua));
-    headers.insert(
-        "sec-ch-ua-mobile",
-        http::HeaderValue::from_static(
-            if matches!(
-                os,
-                crate::imp::ImpersonateOS::Android | crate::imp::ImpersonateOS::IOS
-            ) {
-                "?1"
-            } else {
-                "?0"
-            },
-        ),
-    );
-    headers.insert(
-        "sec-ch-ua-platform",
-        http::HeaderValue::from_static(crate::imp::os_platform(os)),
-    );
-
-    // Only Chrome 150 sends `sec-purpose` (per chrome_150.txt capture).
-    if matches!(chrome, Impersonate::ChromeV150) {
-        headers.insert(
-            "sec-purpose",
-            http::HeaderValue::from_static("prefetch;prerender"),
-        );
-    }
-
-    // Get cached browser emulator for Chrome (avoids Vec allocations on each call)
-    let browser_emulator = chrome_emulator(chrome);
-
-    let http2 = build_http2_settings(chrome);
-
-    crate::imp::BrowserSettings {
-        browser_emulator,
-        http2,
-        headers,
-        gzip: true,
-        brotli: true,
-        zstd: true,
-        deflate: true,
-    }
-}
-
-/// Builds a User-Agent string for a Chrome version and OS.
-fn build_user_agent(chrome: Impersonate, os: crate::imp::ImpersonateOS) -> &'static str {
-    match chrome {
-        Impersonate::ChromeV144 => match os {
-            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Mobile Safari/537.36",
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/144.0.0.0 Mobile/15E148 Safari/604.1",
-            _ => unreachable!(),
-        },
-        Impersonate::ChromeV145 => match os {
-            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Mobile Safari/537.36",
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/145.0.0.0 Mobile/15E148 Safari/604.1",
-            _ => unreachable!(),
-        },
-        Impersonate::ChromeV146 => match os {
-            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Mobile Safari/537.36",
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/146.0.0.0 Mobile/15E148 Safari/604.1",
-            _ => unreachable!(),
-        },
-        Impersonate::ChromeV147 => match os {
-            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Mobile Safari/537.36",
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/147.0.0.0 Mobile/15E148 Safari/604.1",
-            _ => unreachable!(),
-        },
-        Impersonate::ChromeV148 => match os {
-            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36",
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/148.0.0.0 Mobile/15E148 Safari/604.1",
-            _ => unreachable!(),
-        },
-        Impersonate::ChromeV149 => match os {
-            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36",
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/149.0.0.0 Mobile/15E148 Safari/604.1",
-            _ => unreachable!(),
-        },
-        Impersonate::ChromeV150 => match os {
-            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36",
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/150.0.0.0 Mobile/15E148 Safari/604.1",
-            _ => unreachable!(),
-        },
-        Impersonate::ChromeV151 => match os {
-            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Mobile Safari/537.36",
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/151.0.0.0 Mobile/15E148 Safari/604.1",
-            _ => unreachable!(),
-        },
-        Impersonate::ChromeV152 => match os {
-            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Mobile Safari/537.36",
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/152.0.0.0 Mobile/15E148 Safari/604.1",
-            _ => unreachable!(),
-        },
-        Impersonate::ChromeV153 => match os {
-            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Mobile Safari/537.36",
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/153.0.0.0 Mobile/15E148 Safari/604.1",
-            _ => unreachable!(),
-        },
-        Impersonate::ChromeV154 => match os {
-            crate::imp::ImpersonateOS::Windows => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::MacOS => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Linux => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36",
-            crate::imp::ImpersonateOS::Android => "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36",
-            crate::imp::ImpersonateOS::IOS => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/154.0.0.0 Mobile/15E148 Safari/604.1",
-            _ => unreachable!(),
-        },
-        _ => unreachable!(),
-    }
-}
-
-/// Builds a sec-ch-ua header value for a Chrome version and OS.
-fn build_sec_ch_ua(chrome: Impersonate, _os: crate::imp::ImpersonateOS) -> &'static str {
-    match chrome {
-        Impersonate::ChromeV144 => {
-            r#""Not(A:Brand";v="8", "Chromium";v="144", "Google Chrome";v="144""#
-        }
-        Impersonate::ChromeV145 => {
-            r#""Not:A-Brand";v="99", "Google Chrome";v="145", "Chromium";v="145""#
-        }
-        Impersonate::ChromeV146 => {
-            // Two brands only, `Not-A.Brand` first — NOT the usual three-brand Chrome layout.
-            r#""Not-A.Brand";v="24", "Chromium";v="146""#
-        }
-        Impersonate::ChromeV147 => {
-            r#""Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147""#
-        }
-        Impersonate::ChromeV148 => {
-            r#""Chromium";v="148", "Google Chrome";v="148", "Not/A)Brand";v="99""#
-        }
-        Impersonate::ChromeV149 => {
-            r#""Google Chrome";v="149", "Chromium";v="149", "Not)A;Brand";v="24""#
-        }
-        Impersonate::ChromeV150 => {
-            r#""Not;A=Brand";v="8", "Chromium";v="150", "Google Chrome";v="150""#
-        }
-        Impersonate::ChromeV151 => {
-            r#""Not=A?Brand";v="99", "Google Chrome";v="151", "Chromium";v="151""#
-        }
-        Impersonate::ChromeV152 => {
-            r#""Chromium";v="152", "Not?A_Brand";v="24", "Google Chrome";v="152""#
-        }
-        Impersonate::ChromeV153 => {
-            r#""Google Chrome";v="153", "Not_A Brand";v="8", "Chromium";v="153""#
-        }
-        Impersonate::ChromeV154 => {
-            r#""Chromium";v="154", "Google Chrome";v="154", "Not A(Brand";v="99""#
-        }
-        _ => unreachable!(),
-    }
-}
-
-fn chrome_emulator(chrome: Impersonate) -> Arc<BrowserEmulator> {
-    match chrome {
-        Impersonate::ChromeV144 => {
-            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-            EMU.get_or_init(|| Arc::new(new_chrome_emulator(144)))
-                .clone()
-        }
-        Impersonate::ChromeV145 => {
-            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-            EMU.get_or_init(|| Arc::new(new_chrome_emulator(145)))
-                .clone()
-        }
-        Impersonate::ChromeV146 => {
-            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-            EMU.get_or_init(|| Arc::new(new_chrome_emulator(146)))
-                .clone()
-        }
-        Impersonate::ChromeV147 => {
-            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-            EMU.get_or_init(|| Arc::new(new_chrome_emulator(147)))
-                .clone()
-        }
-        Impersonate::ChromeV148 => {
-            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-            EMU.get_or_init(|| Arc::new(new_chrome_emulator(148)))
-                .clone()
-        }
-        Impersonate::ChromeV149 => {
-            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-            EMU.get_or_init(|| Arc::new(new_chrome_emulator(149)))
-                .clone()
-        }
-        Impersonate::ChromeV150 => {
-            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-            EMU.get_or_init(|| Arc::new(new_chrome_emulator(150)))
-                .clone()
-        }
-        Impersonate::ChromeV151 => {
-            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-            EMU.get_or_init(|| Arc::new(new_chrome_emulator(151)))
-                .clone()
-        }
-        Impersonate::ChromeV152 => {
-            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-            EMU.get_or_init(|| Arc::new(new_chrome_emulator(152)))
-                .clone()
-        }
-        Impersonate::ChromeV153 => {
-            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-            EMU.get_or_init(|| Arc::new(new_chrome_emulator(153)))
-                .clone()
-        }
-        Impersonate::ChromeV154 => {
-            static EMU: OnceLock<Arc<BrowserEmulator>> = OnceLock::new();
-            EMU.get_or_init(|| Arc::new(new_chrome_emulator(154)))
-                .clone()
-        }
-        _ => unreachable!(),
-    }
+    let row = profile(chrome);
+    super::chromium_settings(ChromiumFamily::Chrome, os, emulator(row.major), row)
 }
 
 fn new_chrome_emulator(major: u16) -> BrowserEmulator {
@@ -290,102 +152,6 @@ fn new_chrome_emulator(major: u16) -> BrowserEmulator {
     emulator.named_groups = Some(emulation::named_groups::CHROME.to_vec());
     emulator.extension_order_seed = Some(emulation::extension_order::CHROME);
     emulator
-}
-
-fn base_chrome_headers() -> &'static http::HeaderMap {
-    static BASE: OnceLock<http::HeaderMap> = OnceLock::new();
-    BASE.get_or_init(|| {
-        let mut headers = http::HeaderMap::with_capacity(13);
-        headers.insert(ACCEPT, http::HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"));
-        headers.insert("accept-encoding", http::HeaderValue::from_static("gzip, deflate, br, zstd"));
-        headers.insert("accept-language", http::HeaderValue::from_static("en-US,en;q=0.9"));
-        headers.insert("upgrade-insecure-requests", http::HeaderValue::from_static("1"));
-        headers.insert("sec-fetch-site", http::HeaderValue::from_static("none"));
-        headers.insert("sec-fetch-mode", http::HeaderValue::from_static("navigate"));
-        headers.insert("sec-fetch-dest", http::HeaderValue::from_static("document"));
-        headers.insert("sec-fetch-user", http::HeaderValue::from_static("?1"));
-        headers.insert("priority", http::HeaderValue::from_static("u=0, i"));
-        headers
-    })
-}
-
-/// Builds HTTP/2 settings for a Chrome version.
-fn build_http2_settings(chrome: Impersonate) -> crate::imp::Http2Data {
-    // 148-149, 152-154: upgrade-first. 150: sec-ch-ua-first + sec-purpose.
-    // Others (incl. 151): sec-ch-ua-first.
-    let headers_order = if matches!(
-        chrome,
-        Impersonate::ChromeV148
-            | Impersonate::ChromeV149
-            | Impersonate::ChromeV152
-            | Impersonate::ChromeV153
-            | Impersonate::ChromeV154
-    ) {
-        Some(crate::imp::header_order_upgrade_first_sec_chua_last().clone())
-    } else if matches!(chrome, Impersonate::ChromeV150) {
-        Some(header_order_chrome150().clone())
-    } else {
-        Some(crate::imp::header_order_sec_chua_first().clone())
-    };
-
-    crate::imp::Http2Data {
-        settings_order: Some(chrome_settings_order().clone()),
-        headers_pseudo_order: Some(chrome_pseudo_order().clone()),
-        headers_order,
-        headers_priority: Some((255, 0, true)),
-        initial_stream_window_size: Some(crate::imp::CHROME_INITIAL_STREAM_WINDOW),
-        initial_connection_window_size: Some(crate::imp::CHROME_INITIAL_CONNECTION_WINDOW),
-        max_header_list_size: Some(crate::imp::CHROME_MAX_HEADER_LIST_SIZE),
-        header_table_size: Some(crate::imp::CHROME_HEADER_TABLE_SIZE),
-        ..Default::default()
-    }
-}
-
-fn chrome_settings_order() -> &'static SettingsOrder {
-    static ORDER: OnceLock<SettingsOrder> = OnceLock::new();
-    ORDER.get_or_init(|| {
-        SettingsOrder::builder()
-            .push(SettingId::HeaderTableSize)
-            .push(SettingId::EnablePush)
-            .push(SettingId::InitialWindowSize)
-            .push(SettingId::MaxHeaderListSize)
-            .build_without_extend()
-    })
-}
-
-fn chrome_pseudo_order() -> &'static PseudoOrder {
-    static ORDER: OnceLock<PseudoOrder> = OnceLock::new();
-    ORDER.get_or_init(|| {
-        PseudoOrder::builder()
-            .push(PseudoId::Method)
-            .push(PseudoId::Authority)
-            .push(PseudoId::Scheme)
-            .push(PseudoId::Path)
-            .build_without_extend()
-    })
-}
-
-/// Chrome 150 order + `sec-purpose` after `user-agent`.
-fn header_order_chrome150() -> &'static Vec<http::HeaderName> {
-    static ORDER: OnceLock<Vec<http::HeaderName>> = OnceLock::new();
-    ORDER.get_or_init(|| {
-        vec![
-            http::HeaderName::from_static("sec-ch-ua"),
-            http::HeaderName::from_static("sec-ch-ua-mobile"),
-            http::HeaderName::from_static("sec-ch-ua-platform"),
-            http::HeaderName::from_static("upgrade-insecure-requests"),
-            http::HeaderName::from_static("user-agent"),
-            http::HeaderName::from_static("sec-purpose"),
-            http::HeaderName::from_static("accept"),
-            http::HeaderName::from_static("sec-fetch-site"),
-            http::HeaderName::from_static("sec-fetch-mode"),
-            http::HeaderName::from_static("sec-fetch-user"),
-            http::HeaderName::from_static("sec-fetch-dest"),
-            http::HeaderName::from_static("accept-encoding"),
-            http::HeaderName::from_static("accept-language"),
-            http::HeaderName::from_static("priority"),
-        ]
-    })
 }
 
 #[cfg(test)]
@@ -657,7 +423,7 @@ mod tests {
         );
         assert_eq!(
             settings.http2.headers_order.unwrap(),
-            super::header_order_chrome150().clone(),
+            super::super::header_order_chrome150().clone(),
             "Chrome 150 header order mismatch vs capture"
         );
     }
@@ -672,7 +438,7 @@ mod tests {
         );
         assert_eq!(
             settings.http2.headers_order.unwrap(),
-            super::super::header_order_sec_chua_first().clone(),
+            super::super::header_order_sec_ch_ua_first().clone(),
             "Chrome 151 header order mismatch vs capture"
         );
     }
