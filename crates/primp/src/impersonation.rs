@@ -55,9 +55,12 @@ pub(crate) fn apply_impersonation(
 /// for the user-visible consequence.
 fn impersonation_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    PROVIDER
-        .get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .clone()
+    PROVIDER.get_or_init(build_pinned_provider).clone()
+}
+
+/// Uncached pinned provider; lets tests bypass the `OnceLock`.
+fn build_pinned_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 pub(crate) fn build_impersonate_tls_config(
@@ -71,6 +74,15 @@ pub(crate) fn build_impersonate_tls_config(
     static DEFAULT_ROOT_STORE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
 
     let provider = impersonation_crypto_provider();
+    // Per build, not in the `OnceLock`: a FIPS default can be installed after
+    // the first impersonated client, so the check must still see it.
+    if rustls::crypto::CryptoProvider::get_default().is_some_and(|p| p.fips()) {
+        log::warn!(
+            "impersonation is not FIPS-compatible: using non-FIPS aws-lc-rs \
+             despite an installed FIPS default"
+        );
+    }
+
     let signature_algorithms = provider.signature_verification_algorithms;
 
     let root_store = if custom_certs.is_empty() {
@@ -533,6 +545,9 @@ mod cert_compression_tests {
     /// ML-DSA got impersonated clients that could not verify the ML-DSA
     /// `CertificateVerify` a conforming server may send — Chrome/Edge 150+ and
     /// Opera 134+ all advertise it.
+    ///
+    /// Asserts the uncached constructor first, so the result cannot depend on
+    /// whether another test already populated the `OnceLock`.
     #[test]
     fn impersonation_provider_ignores_an_installed_default() {
         use rustls::SignatureScheme::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
@@ -545,13 +560,20 @@ mod cert_compression_tests {
         rustls::crypto::CryptoProvider::install_default(provider_without_mldsa())
             .expect("no other test installs a default provider in the lib test binary");
 
-        let schemes = super::impersonation_crypto_provider()
+        let schemes = super::build_pinned_provider()
             .signature_verification_algorithms
             .supported_schemes();
         assert!(
             mldsa.iter().all(|s| schemes.contains(s)),
             "impersonation must verify ML-DSA regardless of the installed default \
              provider; got {schemes:?}"
+        );
+        let cached = super::impersonation_crypto_provider()
+            .signature_verification_algorithms
+            .supported_schemes();
+        assert!(
+            mldsa.iter().all(|s| cached.contains(s)),
+            "cached impersonation provider must also verify ML-DSA; got {cached:?}"
         );
     }
 
