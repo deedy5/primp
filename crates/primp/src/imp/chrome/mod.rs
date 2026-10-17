@@ -111,6 +111,12 @@ const PROFILES: &[(Impersonate, ChromiumRow)] = &[
         r#""Chromium";v="154", "Google Chrome";v="154", "Not A(Brand";v="99""#,
         UpgradeFirst
     ),
+    chrome_row!(
+        ChromeV155,
+        155,
+        r#""Google Chrome";v="155", "Chromium";v="155", "Not(A:Brand";v="24""#,
+        UpgradeFirst
+    ),
 ];
 
 fn profile(version: Impersonate) -> &'static ChromiumRow {
@@ -404,6 +410,39 @@ mod tests {
             super::super::compute_akamai_hash(&text),
             CHROME_AKAMAI_HASH,
             "Chrome 154 akamai_hash mismatch"
+        );
+    }
+
+    const CHROME155_JA4: &str = "t13d1517h2_8daaf6152771_cb7bf5808d99";
+    const CHROME155_JA4_RO: &str = "t13d1517h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_002b,000a,001b,0000,0017,ff01,44cd,002d,0012,0033,0023,0010,000d,0005,000b,ca34,fe0d_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const CHROME155_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
+
+    #[test]
+    fn chrome155_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::ChromeV155);
+        assert_eq!(ja4, CHROME155_JA4, "Chrome 155 JA4 mismatch");
+        assert_eq!(ja4_ro, CHROME155_JA4_RO, "Chrome 155 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::ChromeV155, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            CHROME155_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            r#""Google Chrome";v="155", "Chromium";v="155", "Not(A:Brand";v="24""#,
+            "Chrome 155 sec-ch-ua mismatch vs capture"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, CHROME_AKAMAI_TEXT, "Chrome 155 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            CHROME_AKAMAI_HASH,
+            "Chrome 155 akamai_hash mismatch"
         );
     }
 

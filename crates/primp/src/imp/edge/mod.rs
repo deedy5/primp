@@ -118,6 +118,12 @@ const PROFILES: &[(Impersonate, ChromiumRow)] = &[
         r#""Chromium";v="154", "Microsoft Edge";v="154", "Not A(Brand";v="99""#,
         UpgradeFirst
     ),
+    edge_row!(
+        EdgeV155,
+        155,
+        r#""Microsoft Edge";v="155", "Chromium";v="155", "Not(A:Brand";v="24""#,
+        UpgradeFirst
+    ),
 ];
 
 fn profile(version: Impersonate) -> &'static ChromiumRow {
@@ -405,6 +411,39 @@ mod tests {
             super::super::compute_akamai_hash(&text),
             EDGE_AKAMAI_HASH,
             "Edge 154 akamai_hash mismatch"
+        );
+    }
+
+    const EDGE155_JA4: &str = "t13d1516h2_8daaf6152771_806a8c22fdea";
+    const EDGE155_JA4_RO: &str = "t13d1516h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_0010,fe0d,001b,0000,0033,0017,000a,44cd,0012,000d,ff01,000b,0023,002b,0005,002d_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const EDGE155_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36 Edg/155.0.0.0";
+
+    #[test]
+    fn edge155_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::EdgeV155);
+        assert_eq!(ja4, EDGE155_JA4, "Edge 155 JA4 mismatch");
+        assert_eq!(ja4_ro, EDGE155_JA4_RO, "Edge 155 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::EdgeV155, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            EDGE155_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            r#""Microsoft Edge";v="155", "Chromium";v="155", "Not(A:Brand";v="24""#,
+            "Edge 155 sec-ch-ua mismatch vs capture"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, EDGE_AKAMAI_TEXT, "Edge 155 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            EDGE_AKAMAI_HASH,
+            "Edge 155 akamai_hash mismatch"
         );
     }
 }

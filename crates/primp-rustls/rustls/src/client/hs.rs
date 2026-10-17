@@ -68,7 +68,7 @@ const GREASE_EXT_LAST_PLACEHOLDER: u16 = 0x0a0a;
 /// Exact ordered ClientHello extension list for a browser-emulation profile,
 /// taken verbatim from real captures.
 ///
-/// Branched by `version.major`: Chrome and Edge 148-154 and Opera 131-136
+/// Branched by `version.major`: Chrome and Edge 148-155 and Opera 131-137
 /// each have their own list (Chrome/Edge 147 fall back to 146; Opera 130
 /// to 129). Firefox and Safari return `None` for rustls' seed-randomized
 /// default ordering.
@@ -84,7 +84,29 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
 
     match be.browser_type {
         BrowserType::Chrome => {
-            if be.version.major >= 154 {
+            if be.version.major >= 155 {
+                Some(vec![
+                    grease_first,
+                    SupportedVersions,
+                    EllipticCurves,
+                    CompressCertificate,
+                    ServerName,
+                    ExtendedMasterSecret,
+                    RenegotiationInfo,
+                    Unknown(0x44cd),
+                    PSKKeyExchangeModes,
+                    SCT,
+                    KeyShare,
+                    SessionTicket,
+                    ALProtocolNegotiation,
+                    SignatureAlgorithms,
+                    StatusRequest,
+                    ECPointFormats,
+                    Unknown(0xCA34),
+                    EncryptedClientHello,
+                    grease_last,
+                ])
+            } else if be.version.major >= 154 {
                 // Chrome 154 order (tls_real_profiles/chrome_154.txt).
                 Some(vec![
                     grease_first,
@@ -282,7 +304,28 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
             }
         }
         BrowserType::Edge => {
-            if be.version.major >= 154 {
+            if be.version.major >= 155 {
+                Some(vec![
+                    grease_first,
+                    ALProtocolNegotiation,
+                    EncryptedClientHello,
+                    CompressCertificate,
+                    ServerName,
+                    KeyShare,
+                    ExtendedMasterSecret,
+                    EllipticCurves,
+                    Unknown(0x44cd),
+                    SCT,
+                    SignatureAlgorithms,
+                    RenegotiationInfo,
+                    ECPointFormats,
+                    SessionTicket,
+                    SupportedVersions,
+                    StatusRequest,
+                    PSKKeyExchangeModes,
+                    grease_last,
+                ])
+            } else if be.version.major >= 154 {
                 // Edge 154 order, still no trust_anchors (tls_real_profiles/edge_154.txt).
                 Some(vec![
                     grease_first,
@@ -471,7 +514,29 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
             }
         }
         BrowserType::Opera => {
-            if be.version.major >= 136 {
+            if be.version.major >= 137 {
+                Some(vec![
+                    grease_first,
+                    EllipticCurves,
+                    Unknown(0xCA34),
+                    CompressCertificate,
+                    RenegotiationInfo,
+                    SCT,
+                    PSKKeyExchangeModes,
+                    SessionTicket,
+                    ExtendedMasterSecret,
+                    SupportedVersions,
+                    SignatureAlgorithms,
+                    KeyShare,
+                    StatusRequest,
+                    ServerName,
+                    EncryptedClientHello,
+                    Unknown(0x44cd),
+                    ALProtocolNegotiation,
+                    ECPointFormats,
+                    grease_last,
+                ])
+            } else if be.version.major >= 136 {
                 // Opera 136 order, Chrome-152-based (tls_real_profiles/opera_136.txt).
                 Some(vec![
                     grease_first,
