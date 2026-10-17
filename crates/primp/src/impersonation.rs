@@ -297,17 +297,20 @@ mod cert_compression_tests {
             Impersonate::ChromeV152,
             Impersonate::ChromeV153,
             Impersonate::ChromeV154,
+            Impersonate::ChromeV155,
             Impersonate::EdgeV149,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
             Impersonate::EdgeV152,
             Impersonate::EdgeV153,
             Impersonate::EdgeV154,
+            Impersonate::EdgeV155,
             Impersonate::OperaV132,
             Impersonate::OperaV133,
             Impersonate::OperaV134,
             Impersonate::OperaV135,
             Impersonate::OperaV136,
+            Impersonate::OperaV137,
         ] {
             let algs = advertised_algorithms(imp);
             assert_eq!(
@@ -368,14 +371,17 @@ mod cert_compression_tests {
             Impersonate::ChromeV152,
             Impersonate::ChromeV153,
             Impersonate::ChromeV154,
+            Impersonate::ChromeV155,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
             Impersonate::EdgeV152,
             Impersonate::EdgeV153,
             Impersonate::EdgeV154,
+            Impersonate::EdgeV155,
             Impersonate::OperaV134,
             Impersonate::OperaV135,
             Impersonate::OperaV136,
+            Impersonate::OperaV137,
         ] {
             let schemes = advertised_signature_schemes(imp);
             assert_eq!(
@@ -482,14 +488,17 @@ mod cert_compression_tests {
             Impersonate::ChromeV152,
             Impersonate::ChromeV153,
             Impersonate::ChromeV154,
+            Impersonate::ChromeV155,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
             Impersonate::EdgeV152,
             Impersonate::EdgeV153,
             Impersonate::EdgeV154,
+            Impersonate::EdgeV155,
             Impersonate::OperaV134,
             Impersonate::OperaV135,
             Impersonate::OperaV136,
+            Impersonate::OperaV137,
         ] {
             let advertised = advertised_signature_schemes(imp);
             assert!(
