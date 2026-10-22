@@ -36,6 +36,7 @@ macro_rules! edge_row {
                 android_device: "Pixel 3 XL",
                 ios_system: "18_7_4",
                 macos_desc: "10_15_7",
+                accept: None,
                 emulator: new_edge_emulator,
             },
         )
@@ -73,6 +74,7 @@ const PROFILES: &[(Impersonate, ChromiumRow)] = &[
             android_device: "SM-G973F",
             ios_system: "18_7_4",
             macos_desc: "10_15_7",
+            accept: None,
             emulator: new_edge_emulator,
         },
     ),

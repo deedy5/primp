@@ -26,6 +26,9 @@ use std::sync::{Arc, LazyLock};
 /// One row per Chrome version: captured sec-ch-ua, header ordering, UA quirks.
 macro_rules! chrome_row {
     ($v:ident, $m:literal, $sec:literal, $kind:ident) => {
+        chrome_row!($v, $m, $sec, $kind, None)
+    };
+    ($v:ident, $m:literal, $sec:literal, $kind:ident, $accept:expr) => {
         (
             Impersonate::$v,
             ChromiumRow {
@@ -37,11 +40,15 @@ macro_rules! chrome_row {
                 android_device: "K",
                 ios_system: "18_7",
                 macos_desc: "10_15_7",
+                accept: $accept,
                 emulator: new_chrome_emulator,
             },
         )
     };
 }
+
+/// Chrome 155 added `image/jxl` to the `Accept` header.
+const CHROME_ACCEPT_JXL: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
 
 const PROFILES: &[(Impersonate, ChromiumRow)] = &[
     chrome_row!(
@@ -115,13 +122,15 @@ const PROFILES: &[(Impersonate, ChromiumRow)] = &[
         ChromeV155,
         155,
         r#""Google Chrome";v="155", "Chromium";v="155", "Not(A:Brand";v="24""#,
-        UpgradeFirst
+        UpgradeFirst,
+        Some(CHROME_ACCEPT_JXL)
     ),
     chrome_row!(
         ChromeV156,
         156,
         r#""Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156""#,
-        SecChUaFirst
+        SecChUaFirst,
+        Some(CHROME_ACCEPT_JXL)
     ),
 ];
 

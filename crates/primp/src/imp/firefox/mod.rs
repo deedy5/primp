@@ -11,16 +11,22 @@ struct FirefoxRow {
     major: u16,
     ios_system: &'static str,
     ios_safari: &'static str,
+    /// `accept-language` header value from the capture.
+    accept_language: &'static str,
 }
 
 macro_rules! firefox_row {
     ($v:ident, $m:literal, $ios:literal, $safari:literal) => {
+        firefox_row!($v, $m, $ios, $safari, "en-US,en;q=0.5")
+    };
+    ($v:ident, $m:literal, $ios:literal, $safari:literal, $lang:literal) => {
         (
             Impersonate::$v,
             FirefoxRow {
                 major: $m,
                 ios_system: $ios,
                 ios_safari: $safari,
+                accept_language: $lang,
             },
         )
     };
@@ -34,7 +40,7 @@ const PROFILES: &[(Impersonate, FirefoxRow)] = &[
     firefox_row!(FirefoxV149, 149, "18_2", "605.1.15"),
     firefox_row!(FirefoxV150, 150, "18_2", "605.1.15"),
     firefox_row!(FirefoxV151, 151, "18_2", "605.1.15"),
-    firefox_row!(FirefoxV153, 153, "18_2", "605.1.15"),
+    firefox_row!(FirefoxV153, 153, "18_2", "605.1.15", "en-US,en;q=0.9"),
 ];
 
 fn profile(version: Impersonate) -> &'static FirefoxRow {
@@ -87,6 +93,10 @@ pub(crate) fn build_firefox_settings(
     headers.insert(
         http::header::USER_AGENT,
         http::HeaderValue::from_str(&user_agent).expect("user-agent is a valid header value"),
+    );
+    headers.insert(
+        "accept-language",
+        http::HeaderValue::from_static(row.accept_language),
     );
 
     crate::imp::BrowserSettings {

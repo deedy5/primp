@@ -37,6 +37,7 @@ macro_rules! opera_row {
                 android_device: "SM-G970F",
                 ios_system: "17_0",
                 macos_desc: "15_7_3",
+                accept: None,
                 emulator: new_opera_emulator,
             },
         )
