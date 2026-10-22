@@ -888,9 +888,10 @@ impl Builder {
     /// 0. If `max` is set to 0, then the remote will not be permitted to
     /// initiate streams.
     ///
-    /// Note that streams in the reserved state, i.e., push promises that have
-    /// been reserved but the stream has not started, do not count against this
-    /// setting.
+    /// Although the HTTP/2 specification excludes streams in the reserved state
+    /// from this limit, `h2` counts reserved push streams against this setting
+    /// to protect resources. This includes push promises whose response streams
+    /// have not yet started.
     ///
     /// Also note that if the remote *does* exceed the value set here, it is not
     /// a protocol level error. Instead, the `h2` library will immediately reset
@@ -1280,9 +1281,9 @@ impl Builder {
 
     /// Sets the connection-level budget for DATA framing overhead.
     ///
-    /// By default, the budget is half the initial connection window, with a
-    /// minimum of 25,600 bytes. Increasing the connection window therefore
-    /// also increases the permitted framing overhead.
+    /// By default, the budget is half the target connection window, with a
+    /// minimum of 25,600 bytes. Changing the target window at runtime also
+    /// updates the permitted framing overhead.
     pub fn data_frame_budget(&mut self, budget: usize) -> &mut Self {
         self.data_frame_budget = proto::DataFrameBudget::Configured(budget);
         self
@@ -1477,9 +1478,7 @@ where
                 remote_reset_stream_max: builder.pending_accept_reset_stream_max,
                 local_error_reset_streams_max: builder.local_max_error_reset_streams,
                 settings: builder.settings,
-                data_frame_budget: builder
-                    .data_frame_budget
-                    .resolve(builder.initial_target_connection_window_size),
+                data_frame_budget: builder.data_frame_budget,
                 headers_pseudo_order: builder.headers_pseudo_order.clone(),
                 headers_priority: builder.headers_priority,
                 headers_order: builder.headers_order.clone(),
@@ -1521,7 +1520,8 @@ where
     /// [`FlowControl`] instances, no `WINDOW_UPDATE` frames will be sent
     /// out until the number of "in flight" bytes drops below `size`.
     ///
-    /// The default value is 65,535.
+    /// The default value is 65,535. The automatic small-DATA-frame budget is
+    /// updated to match this target.
     ///
     /// See [`FlowControl`] documentation for more details.
     ///
