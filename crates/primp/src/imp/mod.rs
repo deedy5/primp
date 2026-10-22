@@ -24,7 +24,7 @@
 use http::HeaderMap;
 use rand::prelude::*;
 use rustls::client::BrowserEmulator;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 pub mod chrome;
 pub mod edge;
@@ -270,9 +270,8 @@ pub enum ImpersonateOS {
     Random,
 }
 
-/// Every concrete impersonatable browser version (excludes the random pickers).
-/// Used by `random_impersonate` and the profile-coverage test.
-pub(crate) const ALL_PROFILES: &[Impersonate] = &[
+/// Concrete Chrome versions available for impersonation.
+const CHROME_PROFILES: &[Impersonate] = &[
     Impersonate::ChromeV144,
     Impersonate::ChromeV145,
     Impersonate::ChromeV146,
@@ -286,6 +285,10 @@ pub(crate) const ALL_PROFILES: &[Impersonate] = &[
     Impersonate::ChromeV154,
     Impersonate::ChromeV155,
     Impersonate::ChromeV156,
+];
+
+/// Concrete Edge versions available for impersonation.
+const EDGE_PROFILES: &[Impersonate] = &[
     Impersonate::EdgeV144,
     Impersonate::EdgeV145,
     Impersonate::EdgeV146,
@@ -298,6 +301,10 @@ pub(crate) const ALL_PROFILES: &[Impersonate] = &[
     Impersonate::EdgeV153,
     Impersonate::EdgeV154,
     Impersonate::EdgeV155,
+];
+
+/// Concrete Opera versions available for impersonation.
+const OPERA_PROFILES: &[Impersonate] = &[
     Impersonate::OperaV126,
     Impersonate::OperaV127,
     Impersonate::OperaV128,
@@ -311,10 +318,18 @@ pub(crate) const ALL_PROFILES: &[Impersonate] = &[
     Impersonate::OperaV136,
     Impersonate::OperaV137,
     Impersonate::OperaV138,
+];
+
+/// Concrete Safari versions available for impersonation.
+const SAFARI_PROFILES: &[Impersonate] = &[
     Impersonate::SafariV18_5,
     Impersonate::SafariV26,
     Impersonate::SafariV26_3,
     Impersonate::SafariV26_4,
+];
+
+/// Concrete Firefox versions available for impersonation.
+const FIREFOX_PROFILES: &[Impersonate] = &[
     Impersonate::FirefoxV140,
     Impersonate::FirefoxV146,
     Impersonate::FirefoxV147,
@@ -325,6 +340,22 @@ pub(crate) const ALL_PROFILES: &[Impersonate] = &[
     Impersonate::FirefoxV153,
 ];
 
+/// Every concrete impersonatable browser version (excludes the random pickers).
+/// Used by `random_impersonate` and the profile-coverage test.
+///
+/// Built by concatenating the per-family lists so it cannot drift from the
+/// profiles that actually exist.
+pub(crate) static ALL_PROFILES: LazyLock<Vec<Impersonate>> = LazyLock::new(|| {
+    [
+        CHROME_PROFILES,
+        EDGE_PROFILES,
+        OPERA_PROFILES,
+        SAFARI_PROFILES,
+        FIREFOX_PROFILES,
+    ]
+    .concat()
+});
+
 /// Picks a random `Impersonate` variant across all available browser versions.
 pub fn random_impersonate() -> Impersonate {
     *ALL_PROFILES.choose(&mut rand::rng()).unwrap()
@@ -333,81 +364,11 @@ pub fn random_impersonate() -> Impersonate {
 /// Resolves an unnumbered `Impersonate` variant to a random specific version.
 pub fn resolve_impersonate(version: Impersonate) -> Impersonate {
     match version {
-        Impersonate::Chrome => {
-            const CHROME: &[Impersonate] = &[
-                Impersonate::ChromeV144,
-                Impersonate::ChromeV145,
-                Impersonate::ChromeV146,
-                Impersonate::ChromeV147,
-                Impersonate::ChromeV148,
-                Impersonate::ChromeV149,
-                Impersonate::ChromeV150,
-                Impersonate::ChromeV151,
-                Impersonate::ChromeV152,
-                Impersonate::ChromeV153,
-                Impersonate::ChromeV154,
-                Impersonate::ChromeV155,
-                Impersonate::ChromeV156,
-            ];
-            *CHROME.choose(&mut rand::rng()).unwrap()
-        }
-        Impersonate::Edge => {
-            const EDGE: &[Impersonate] = &[
-                Impersonate::EdgeV144,
-                Impersonate::EdgeV145,
-                Impersonate::EdgeV146,
-                Impersonate::EdgeV147,
-                Impersonate::EdgeV148,
-                Impersonate::EdgeV149,
-                Impersonate::EdgeV150,
-                Impersonate::EdgeV151,
-                Impersonate::EdgeV152,
-                Impersonate::EdgeV153,
-                Impersonate::EdgeV154,
-                Impersonate::EdgeV155,
-            ];
-            *EDGE.choose(&mut rand::rng()).unwrap()
-        }
-        Impersonate::Opera => {
-            const OPERA: &[Impersonate] = &[
-                Impersonate::OperaV126,
-                Impersonate::OperaV127,
-                Impersonate::OperaV128,
-                Impersonate::OperaV129,
-                Impersonate::OperaV130,
-                Impersonate::OperaV131,
-                Impersonate::OperaV132,
-                Impersonate::OperaV133,
-                Impersonate::OperaV134,
-                Impersonate::OperaV135,
-                Impersonate::OperaV136,
-                Impersonate::OperaV137,
-                Impersonate::OperaV138,
-            ];
-            *OPERA.choose(&mut rand::rng()).unwrap()
-        }
-        Impersonate::Safari => {
-            const SAFARI: &[Impersonate] = &[
-                Impersonate::SafariV18_5,
-                Impersonate::SafariV26,
-                Impersonate::SafariV26_3,
-                Impersonate::SafariV26_4,
-            ];
-            *SAFARI.choose(&mut rand::rng()).unwrap()
-        }
-        Impersonate::Firefox => {
-            const FIREFOX: &[Impersonate] = &[
-                Impersonate::FirefoxV140,
-                Impersonate::FirefoxV146,
-                Impersonate::FirefoxV147,
-                Impersonate::FirefoxV148,
-                Impersonate::FirefoxV149,
-                Impersonate::FirefoxV150,
-                Impersonate::FirefoxV151,
-                Impersonate::FirefoxV153,
-            ];
-            *FIREFOX.choose(&mut rand::rng()).unwrap()
-        }
+        Impersonate::Chrome => *CHROME_PROFILES.choose(&mut rand::rng()).unwrap(),
+        Impersonate::Edge => *EDGE_PROFILES.choose(&mut rand::rng()).unwrap(),
+        Impersonate::Opera => *OPERA_PROFILES.choose(&mut rand::rng()).unwrap(),
+        Impersonate::Safari => *SAFARI_PROFILES.choose(&mut rand::rng()).unwrap(),
+        Impersonate::Firefox => *FIREFOX_PROFILES.choose(&mut rand::rng()).unwrap(),
         Impersonate::Random => random_impersonate(),
         other => other,
     }
@@ -961,11 +922,11 @@ mod profile_tests {
     /// for Safari's iOS arm (which selects a different emulator constructor).
     #[test]
     fn every_profile_builds_settings() {
-        for &variant in ALL_PROFILES {
+        for &variant in ALL_PROFILES.iter() {
             let _ = get_browser_settings(variant, Some(ImpersonateOS::Linux));
             let _ = get_browser_settings(variant, Some(ImpersonateOS::MacOS));
         }
-        for &variant in ALL_PROFILES {
+        for &variant in ALL_PROFILES.iter() {
             if matches!(
                 variant,
                 Impersonate::SafariV18_5
