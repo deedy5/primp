@@ -91,7 +91,7 @@ tower-http = { version = "0.7.0", default-features = false, features = ["follow-
 pin-project-lite = "0.2.11"
 rustls-pki-types = { version = "1.9.0", features = ["std"] }
 mime = { version = "0.3.16", optional = true }
-rustls = { version = "0.23.45", path = "../primp-rustls/rustls", package = "primp-rustls", default-features = false, features = ["std", "tls12", "impersonate", "aws-lc-rs", "prefer-post-quantum", "zlib"] }
+rustls = { version = "0.23.46", path = "../primp-rustls/rustls", package = "primp-rustls", default-features = false, features = ["std", "tls12", "impersonate", "aws-lc-rs", "prefer-post-quantum", "zlib"] }
 webpki-roots = { version = "1" }
 rustls-native-certs = { version = "0.8" }
 cookie_crate = { version = "0.18.0", package = "cookie", optional = true }

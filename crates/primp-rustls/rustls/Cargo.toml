@@ -1,6 +1,6 @@
 [package]
 name = "primp-rustls"
-version = "0.23.45"
+version = "0.23.46"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0 OR ISC OR MIT"
@@ -40,7 +40,7 @@ zstd = ["dep:zstd"]
 rustversion = { version = "1.0.6", optional = true }
 
 [dependencies]
-aws-lc-rs = { version = "1.8", optional = true, features = ["aws-lc-sys", "prebuilt-nasm"] }
+aws-lc-rs = { version = "1.18", default-features = false, optional = true, features = ["aws-lc-sys", "prebuilt-nasm"] }
 brotli = { version = "8", optional = true, default-features = false, features = ["std"] }
 brotli-decompressor = { version = "5.0.0", optional = true }
 hashbrown = { version = "0.17", optional = true }
