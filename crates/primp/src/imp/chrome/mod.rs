@@ -117,6 +117,12 @@ const PROFILES: &[(Impersonate, ChromiumRow)] = &[
         r#""Google Chrome";v="155", "Chromium";v="155", "Not(A:Brand";v="24""#,
         UpgradeFirst
     ),
+    chrome_row!(
+        ChromeV156,
+        156,
+        r#""Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156""#,
+        SecChUaFirst
+    ),
 ];
 
 fn profile(version: Impersonate) -> &'static ChromiumRow {
@@ -443,6 +449,45 @@ mod tests {
             super::super::compute_akamai_hash(&text),
             CHROME_AKAMAI_HASH,
             "Chrome 155 akamai_hash mismatch"
+        );
+    }
+
+    // tls_real_profiles/chrome_156.txt: sec-ch-ua first, own raw extension order.
+    const CHROME156_JA4: &str = "t13d1517h2_8daaf6152771_cb7bf5808d99";
+    const CHROME156_JA4_RO: &str = "t13d1517h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_000a,002d,ca34,0012,0010,ff01,0000,0005,000b,fe0d,0023,0033,44cd,0017,001b,002b,000d_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const CHROME156_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36";
+
+    #[test]
+    fn chrome156_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::ChromeV156);
+        assert_eq!(ja4, CHROME156_JA4, "Chrome 156 JA4 mismatch");
+        assert_eq!(ja4_ro, CHROME156_JA4_RO, "Chrome 156 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::ChromeV156, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            CHROME156_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            r#""Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156""#,
+            "Chrome 156 sec-ch-ua mismatch vs capture"
+        );
+        assert_eq!(
+            settings.http2.headers_order.clone().unwrap(),
+            super::super::header_order_sec_ch_ua_first().clone(),
+            "Chrome 156 header order mismatch vs capture"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, CHROME_AKAMAI_TEXT, "Chrome 156 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            CHROME_AKAMAI_HASH,
+            "Chrome 156 akamai_hash mismatch"
         );
     }
 

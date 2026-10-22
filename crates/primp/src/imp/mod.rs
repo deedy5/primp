@@ -195,6 +195,7 @@ pub enum Impersonate {
     ChromeV153,
     ChromeV154,
     ChromeV155,
+    ChromeV156,
     /// Random Chrome version
     Chrome,
     // Edge variants
@@ -225,6 +226,7 @@ pub enum Impersonate {
     OperaV135,
     OperaV136,
     OperaV137,
+    OperaV138,
     /// Random Opera version
     Opera,
     // Safari variants
@@ -283,6 +285,7 @@ pub(crate) const ALL_PROFILES: &[Impersonate] = &[
     Impersonate::ChromeV153,
     Impersonate::ChromeV154,
     Impersonate::ChromeV155,
+    Impersonate::ChromeV156,
     Impersonate::EdgeV144,
     Impersonate::EdgeV145,
     Impersonate::EdgeV146,
@@ -307,6 +310,7 @@ pub(crate) const ALL_PROFILES: &[Impersonate] = &[
     Impersonate::OperaV135,
     Impersonate::OperaV136,
     Impersonate::OperaV137,
+    Impersonate::OperaV138,
     Impersonate::SafariV18_5,
     Impersonate::SafariV26,
     Impersonate::SafariV26_3,
@@ -343,6 +347,7 @@ pub fn resolve_impersonate(version: Impersonate) -> Impersonate {
                 Impersonate::ChromeV153,
                 Impersonate::ChromeV154,
                 Impersonate::ChromeV155,
+                Impersonate::ChromeV156,
             ];
             *CHROME.choose(&mut rand::rng()).unwrap()
         }
@@ -377,6 +382,7 @@ pub fn resolve_impersonate(version: Impersonate) -> Impersonate {
                 Impersonate::OperaV135,
                 Impersonate::OperaV136,
                 Impersonate::OperaV137,
+                Impersonate::OperaV138,
             ];
             *OPERA.choose(&mut rand::rng()).unwrap()
         }
@@ -769,7 +775,8 @@ pub fn get_browser_settings(
         | Impersonate::ChromeV152
         | Impersonate::ChromeV153
         | Impersonate::ChromeV154
-        | Impersonate::ChromeV155 => chrome::build_chrome_settings(version, os_type),
+        | Impersonate::ChromeV155
+        | Impersonate::ChromeV156 => chrome::build_chrome_settings(version, os_type),
         Impersonate::EdgeV144
         | Impersonate::EdgeV145
         | Impersonate::EdgeV146
@@ -793,7 +800,8 @@ pub fn get_browser_settings(
         | Impersonate::OperaV134
         | Impersonate::OperaV135
         | Impersonate::OperaV136
-        | Impersonate::OperaV137 => opera::build_opera_settings(version, os_type),
+        | Impersonate::OperaV137
+        | Impersonate::OperaV138 => opera::build_opera_settings(version, os_type),
         Impersonate::SafariV26
         | Impersonate::SafariV26_3
         | Impersonate::SafariV26_4

@@ -130,6 +130,13 @@ const PROFILES: &[(Impersonate, ChromiumRow)] = &[
         r#""Opera";v="137", "Not_A Brand";v="8", "Chromium";v="153""#,
         SecChUaFirst
     ),
+    opera_row!(
+        OperaV138,
+        138,
+        154,
+        r#""Chromium";v="154", "Opera";v="138", "Not A(Brand";v="99""#,
+        SecChUaFirst
+    ),
 ];
 
 fn profile(version: Impersonate) -> &'static ChromiumRow {
@@ -448,6 +455,43 @@ mod tests {
             super::super::compute_akamai_hash(&text),
             OPERA_AKAMAI_HASH,
             "Opera 137 akamai_hash mismatch"
+        );
+    }
+
+    const OPERA138_JA4: &str = "t13d1517h2_8daaf6152771_cb7bf5808d99";
+    const OPERA138_JA4_RO: &str = "t13d1517h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_0017,ca34,ff01,fe0d,000a,000d,001b,0033,0005,002d,0000,44cd,0012,0010,002b,0023,000b_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const OPERA138_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36 OPR/138.0.0.0";
+    const OPERA138_SEC_CH_UA: &str = r#""Chromium";v="154", "Opera";v="138", "Not A(Brand";v="99""#;
+
+    #[test]
+    fn opera138_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::OperaV138);
+        assert_eq!(ja4, OPERA138_JA4, "Opera 138 JA4 mismatch");
+        assert_eq!(ja4_ro, OPERA138_JA4_RO, "Opera 138 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::OperaV138, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            OPERA138_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            OPERA138_SEC_CH_UA
+        );
+        assert!(
+            settings.headers.get("cache-control").is_none(),
+            "Opera 138 must not send cache-control"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, OPERA_AKAMAI_TEXT, "Opera 138 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            OPERA_AKAMAI_HASH,
+            "Opera 138 akamai_hash mismatch"
         );
     }
 }
