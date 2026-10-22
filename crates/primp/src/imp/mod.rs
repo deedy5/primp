@@ -549,6 +549,9 @@ pub(crate) struct ChromiumRow {
     pub ios_system: &'static str,
     /// macOS token in the UA (`10_15_7` / Opera's `15_7_3`).
     pub macos_desc: &'static str,
+    /// `Accept` header override, when this version's capture differs from
+    /// the shared Chromium base value.
+    pub accept: Option<&'static str>,
     /// Constructor for this family's TLS emulator.
     pub emulator: fn(u16) -> BrowserEmulator,
 }
@@ -633,6 +636,9 @@ pub(crate) fn chromium_headers(
         http::header::USER_AGENT,
         http::HeaderValue::from_str(user_agent).expect("user-agent is a valid header value"),
     );
+    if let Some(accept) = row.accept {
+        headers.insert(http::header::ACCEPT, http::HeaderValue::from_static(accept));
+    }
     headers.insert("sec-ch-ua", http::HeaderValue::from_static(row.sec_ch_ua));
     headers.insert(
         "sec-ch-ua-mobile",
