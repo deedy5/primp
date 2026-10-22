@@ -459,7 +459,7 @@ mod cert_compression_tests {
         // fail the handshake, so the set must stay exactly the known
         // fingerprint-only schemes.
         let mut unverifiable: Vec<rustls::SignatureScheme> = vec![];
-        for imp in ALL_PROFILES {
+        for imp in ALL_PROFILES.iter() {
             for scheme in advertised_signature_schemes(*imp) {
                 if !verifiable.contains(&scheme) && !unverifiable.contains(&scheme) {
                     unverifiable.push(scheme);
