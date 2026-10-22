@@ -32,6 +32,7 @@ pub fn parse_impersonate(s: &str) -> Result<Impersonate> {
         "chrome_153" => Ok(Impersonate::ChromeV153),
         "chrome_154" => Ok(Impersonate::ChromeV154),
         "chrome_155" => Ok(Impersonate::ChromeV155),
+        "chrome_156" => Ok(Impersonate::ChromeV156),
         "chrome" => Ok(Impersonate::Chrome),
         // Edge variants
         "edge_144" => Ok(Impersonate::EdgeV144),
@@ -60,6 +61,7 @@ pub fn parse_impersonate(s: &str) -> Result<Impersonate> {
         "opera_135" => Ok(Impersonate::OperaV135),
         "opera_136" => Ok(Impersonate::OperaV136),
         "opera_137" => Ok(Impersonate::OperaV137),
+        "opera_138" => Ok(Impersonate::OperaV138),
         "opera" => Ok(Impersonate::Opera),
         // Safari variants
         "safari_18.5" => Ok(Impersonate::SafariV18_5),

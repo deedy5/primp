@@ -68,7 +68,7 @@ const GREASE_EXT_LAST_PLACEHOLDER: u16 = 0x0a0a;
 /// Exact ordered ClientHello extension list for a browser-emulation profile,
 /// taken verbatim from real captures.
 ///
-/// Branched by `version.major`: Chrome and Edge 148-155 and Opera 131-137
+/// Branched by `version.major`: Chrome 148-156, Edge 148-155 and Opera 131-138
 /// each have their own list (Chrome/Edge 147 fall back to 146; Opera 130
 /// to 129). Firefox and Safari return `None` for rustls' seed-randomized
 /// default ordering.
@@ -84,7 +84,30 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
 
     match be.browser_type {
         BrowserType::Chrome => {
-            if be.version.major >= 155 {
+            if be.version.major >= 156 {
+                // Chrome 156 order (tls_real_profiles/chrome_156.txt).
+                Some(vec![
+                    grease_first,
+                    EllipticCurves,
+                    PSKKeyExchangeModes,
+                    Unknown(0xCA34),
+                    SCT,
+                    ALProtocolNegotiation,
+                    RenegotiationInfo,
+                    ServerName,
+                    StatusRequest,
+                    ECPointFormats,
+                    EncryptedClientHello,
+                    SessionTicket,
+                    KeyShare,
+                    Unknown(0x44cd),
+                    ExtendedMasterSecret,
+                    CompressCertificate,
+                    SupportedVersions,
+                    SignatureAlgorithms,
+                    grease_last,
+                ])
+            } else if be.version.major >= 155 {
                 Some(vec![
                     grease_first,
                     SupportedVersions,
@@ -514,7 +537,30 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
             }
         }
         BrowserType::Opera => {
-            if be.version.major >= 137 {
+            if be.version.major >= 138 {
+                // Opera 138 order, Chrome-154-based (tls_real_profiles/opera_138.txt).
+                Some(vec![
+                    grease_first,
+                    ExtendedMasterSecret,
+                    Unknown(0xCA34),
+                    RenegotiationInfo,
+                    EncryptedClientHello,
+                    EllipticCurves,
+                    SignatureAlgorithms,
+                    CompressCertificate,
+                    KeyShare,
+                    StatusRequest,
+                    PSKKeyExchangeModes,
+                    ServerName,
+                    Unknown(0x44cd),
+                    SCT,
+                    ALProtocolNegotiation,
+                    SupportedVersions,
+                    SessionTicket,
+                    ECPointFormats,
+                    grease_last,
+                ])
+            } else if be.version.major >= 137 {
                 Some(vec![
                     grease_first,
                     EllipticCurves,
