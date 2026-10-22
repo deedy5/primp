@@ -427,9 +427,9 @@ pub(crate) fn header_order_sec_ch_ua_first() -> &'static Vec<http::HeaderName> {
 }
 
 /// Header order with sec-ch-ua after sec-fetch-* ("upgrade-first").
-/// Chrome sends it on 148-149 and 152-154; Edge on 146-148 and 152-154.
+/// Chrome sends it on 148-149 and 152-155; Edge on 146-148 and 152-155.
 /// Chrome 150 reverts to sec-ch-ua first with `sec-purpose`;
-/// Chrome 151 is sec-ch-ua first without `sec-purpose`;
+/// Chrome 151 and 156 are sec-ch-ua first without `sec-purpose`;
 /// Edge 149-151 reverts to sec-ch-ua first.
 pub(crate) fn header_order_upgrade_first_sec_chua_last() -> &'static Vec<http::HeaderName> {
     static ORDER: OnceLock<Vec<http::HeaderName>> = OnceLock::new();
@@ -452,7 +452,7 @@ pub(crate) fn header_order_upgrade_first_sec_chua_last() -> &'static Vec<http::H
     })
 }
 
-/// Opera 131+ header order with cache-control first.
+/// Opera 131-132 header order with cache-control first.
 pub(crate) fn header_order_cache_control_first() -> &'static Vec<http::HeaderName> {
     static ORDER: OnceLock<Vec<http::HeaderName>> = OnceLock::new();
     ORDER.get_or_init(|| {
