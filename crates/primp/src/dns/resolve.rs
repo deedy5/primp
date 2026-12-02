@@ -215,11 +215,7 @@ impl Resolve for ChainedResolver {
             // this chain is consumed without the `DnsCacheResolver`/
             // `DynResolver` wrappers that would otherwise add the tag.
             let err = last_err.unwrap_or_else(|| "dns resolution returned no addresses".into());
-            if err.is::<crate::error::DnsError>() {
-                Err(err)
-            } else {
-                Err(crate::error::dns(err))
-            }
+            Err(crate::error::dns(err))
         })
     }
 }

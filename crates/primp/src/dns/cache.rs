@@ -43,17 +43,7 @@ impl Iterator for ArcAddrs {
     }
 }
 
-/// Tags a returned error with `DnsError` so `is_dns()` stays accurate for
-/// direct/fixture `DnsCacheResolver` consumers and the negative-cache path.
-/// Leaves already-tagged errors untouched to avoid nesting tags.
-fn ensure_dns_tagged(e: BoxError) -> BoxError {
-    if e.is::<crate::error::DnsError>() {
-        return e;
-    }
-    crate::error::dns(e)
-}
-
-struct ArcErr(Arc<BoxError>);
+pub(crate) struct ArcErr(Arc<BoxError>);
 
 impl fmt::Display for ArcErr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -389,7 +379,7 @@ async fn resolve_with_timeout(
                 Ok(collected)
             }
         }
-        Ok(Err(e)) => Err(Arc::new(ensure_dns_tagged(e))),
+        Ok(Err(e)) => Err(Arc::new(crate::error::dns(e))),
         Err(_) => Err(Arc::new(crate::error::dns(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             format!("DNS resolution timed out after {timeout:?}"),

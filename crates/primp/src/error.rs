@@ -446,7 +446,11 @@ impl StdError for WithPrevious {
 }
 
 pub(crate) fn dns<E: Into<BoxError>>(e: E) -> BoxError {
-    Box::new(DnsError { inner: e.into() })
+    let inner = e.into();
+    if inner.is::<DnsError>() || inner.is::<crate::dns::cache::ArcErr>() {
+        return inner;
+    }
+    Box::new(DnsError { inner })
 }
 
 /// Strip any userinfo (`user:password@`) from a URL before storing it on an
@@ -688,6 +692,13 @@ mod tests {
         let io = io::Error::from(io::ErrorKind::TimedOut);
         let nested = super::request(io);
         assert!(nested.is_timeout());
+    }
+
+    #[test]
+    fn dns_is_idempotent() {
+        let err = super::dns(super::dns("boom"));
+        assert!(err.is::<DnsError>());
+        assert!(!err.source().unwrap().is::<DnsError>());
     }
 
     #[test]
