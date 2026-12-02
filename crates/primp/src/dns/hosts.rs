@@ -79,7 +79,10 @@ fn parse_hosts(bytes: &[u8]) -> HostsMap {
         };
         for host in parts {
             let key: Box<str> = super::resolve::normalize_host_key(host).into_boxed_str();
-            tmp.entry(key).or_default().push(ip);
+            let ips = tmp.entry(key).or_default();
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
         }
     }
 
@@ -147,6 +150,18 @@ mod tests {
         assert_eq!(
             hosts["example.test"].as_ref(),
             &[IpAddr::from([192, 0, 2, 2]), IpAddr::from([192, 0, 2, 1])]
+        );
+    }
+
+    #[test]
+    fn hosts_parser_deduplicates_in_order() {
+        let hosts = parse_hosts(
+            b"192.0.2.2 EXAMPLE.test.\n192.0.2.1 example.test\n192.0.2.2 example.test\n",
+        );
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(
+            hosts["example.test"].as_ref(),
+            &[IpAddr::from([192, 0, 2, 2]), IpAddr::from([192, 0, 2, 1])],
         );
     }
 
