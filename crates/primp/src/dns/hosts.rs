@@ -47,16 +47,16 @@ fn load_hosts_file() -> HostsMap {
         "/etc/hosts"
     };
 
-    let content = std::fs::read_to_string(path).unwrap_or_default();
-    if content.is_empty() {
-        return HashMap::new();
-    }
+    let bytes = std::fs::read(path).unwrap_or_default();
+    parse_hosts(&bytes)
+}
 
+fn parse_hosts(bytes: &[u8]) -> HostsMap {
     // Estimate capacity from file size instead of a full counting pass.
     // The counting pass alone costs ~1.2 s on the 13 MB hBlock file and
     // doubles parsing work. Using `len / 28` (~470 k for 13 MB) is close
     // to the true host count and avoids the extra scan.
-    let estimated_hosts = (content.len() / 28).max(1024);
+    let estimated_hosts = (bytes.len() / 28).max(1024);
     let capacity = (estimated_hosts as f64 * 1.1) as usize;
     // Temporary map to merge duplicate hosts.
     // (e.g. `127.0.0.1 localhost` + `::1 localhost` → two IPs for one host).
@@ -65,11 +65,11 @@ fn load_hosts_file() -> HostsMap {
     // `Arc` cloning during insert.
     let mut tmp: HashMap<Box<str>, Vec<IpAddr>> = HashMap::with_capacity(capacity);
 
-    for line in content.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+    for line in bytes.split(|&byte| byte == b'\n') {
+        let line = line.split(|&byte| byte == b'#').next().unwrap_or_default();
+        let Ok(line) = std::str::from_utf8(line) else {
             continue;
-        }
+        };
         let mut parts = line.split_whitespace();
         let Some(ip_str) = parts.next() else {
             continue;
@@ -137,6 +137,18 @@ impl Resolve for HostsFileResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosts_parser_keeps_valid_rows() {
+        let hosts = parse_hosts(
+            b"192.0.2.2 EXAMPLE.test.\n192.0.2.3 bad\xff.test\n192.0.2.1 example.test # \xff\n",
+        );
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(
+            hosts["example.test"].as_ref(),
+            &[IpAddr::from([192, 0, 2, 2]), IpAddr::from([192, 0, 2, 1])]
+        );
+    }
 
     #[test]
     fn global_hosts_is_empty_or_contains_localhost() {
