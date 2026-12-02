@@ -132,6 +132,20 @@ const PROFILES: &[(Impersonate, ChromiumRow)] = &[
         SecChUaFirst,
         Some(CHROME_ACCEPT_JXL)
     ),
+    chrome_row!(
+        ChromeV157,
+        157,
+        r#""Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157""#,
+        UpgradeFirst,
+        Some(CHROME_ACCEPT_JXL)
+    ),
+    chrome_row!(
+        ChromeV158,
+        158,
+        r#""Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158""#,
+        UpgradeFirst,
+        Some(CHROME_ACCEPT_JXL)
+    ),
 ];
 
 fn profile(version: Impersonate) -> &'static ChromiumRow {
@@ -497,6 +511,84 @@ mod tests {
             super::super::compute_akamai_hash(&text),
             CHROME_AKAMAI_HASH,
             "Chrome 156 akamai_hash mismatch"
+        );
+    }
+
+    // tls_real_profiles/chrome_157.txt: upgrade-first order, own raw extension order.
+    const CHROME157_JA4: &str = "t13d1517h2_8daaf6152771_cb7bf5808d99";
+    const CHROME157_JA4_RO: &str = "t13d1517h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_0012,0023,001b,000b,44cd,002d,0033,0005,002b,0017,ca34,0010,000d,ff01,0000,000a,fe0d_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const CHROME157_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36";
+
+    #[test]
+    fn chrome157_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::ChromeV157);
+        assert_eq!(ja4, CHROME157_JA4, "Chrome 157 JA4 mismatch");
+        assert_eq!(ja4_ro, CHROME157_JA4_RO, "Chrome 157 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::ChromeV157, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            CHROME157_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            r#""Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157""#,
+            "Chrome 157 sec-ch-ua mismatch vs capture"
+        );
+        assert_eq!(
+            settings.http2.headers_order.clone().unwrap(),
+            super::super::header_order_upgrade_first_sec_chua_last().clone(),
+            "Chrome 157 header order mismatch vs capture"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, CHROME_AKAMAI_TEXT, "Chrome 157 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            CHROME_AKAMAI_HASH,
+            "Chrome 157 akamai_hash mismatch"
+        );
+    }
+
+    // tls_real_profiles/chrome_158.txt: upgrade-first order, own raw extension order.
+    const CHROME158_JA4: &str = "t13d1517h2_8daaf6152771_cb7bf5808d99";
+    const CHROME158_JA4_RO: &str = "t13d1517h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_fe0d,0017,0000,ff01,0023,000a,ca34,0010,002b,44cd,0033,000b,0012,002d,0005,000d,001b_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const CHROME158_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+
+    #[test]
+    fn chrome158_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::ChromeV158);
+        assert_eq!(ja4, CHROME158_JA4, "Chrome 158 JA4 mismatch");
+        assert_eq!(ja4_ro, CHROME158_JA4_RO, "Chrome 158 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::ChromeV158, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            CHROME158_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            r#""Chromium";v="158", "Not.A/Brand";v="24", "Google Chrome";v="158""#,
+            "Chrome 158 sec-ch-ua mismatch vs capture"
+        );
+        assert_eq!(
+            settings.http2.headers_order.clone().unwrap(),
+            super::super::header_order_upgrade_first_sec_chua_last().clone(),
+            "Chrome 158 header order mismatch vs capture"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, CHROME_AKAMAI_TEXT, "Chrome 158 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            CHROME_AKAMAI_HASH,
+            "Chrome 158 akamai_hash mismatch"
         );
     }
 

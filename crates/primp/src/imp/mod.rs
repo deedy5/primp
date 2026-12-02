@@ -196,6 +196,8 @@ pub enum Impersonate {
     ChromeV154,
     ChromeV155,
     ChromeV156,
+    ChromeV157,
+    ChromeV158,
     /// Random Chrome version
     Chrome,
     // Edge variants
@@ -211,6 +213,9 @@ pub enum Impersonate {
     EdgeV153,
     EdgeV154,
     EdgeV155,
+    EdgeV156,
+    EdgeV157,
+    EdgeV158,
     /// Random Edge version
     Edge,
     // Opera variants
@@ -227,6 +232,9 @@ pub enum Impersonate {
     OperaV136,
     OperaV137,
     OperaV138,
+    OperaV139,
+    OperaV140,
+    OperaV141,
     /// Random Opera version
     Opera,
     // Safari variants
@@ -285,6 +293,8 @@ const CHROME_PROFILES: &[Impersonate] = &[
     Impersonate::ChromeV154,
     Impersonate::ChromeV155,
     Impersonate::ChromeV156,
+    Impersonate::ChromeV157,
+    Impersonate::ChromeV158,
 ];
 
 /// Concrete Edge versions available for impersonation.
@@ -301,6 +311,9 @@ const EDGE_PROFILES: &[Impersonate] = &[
     Impersonate::EdgeV153,
     Impersonate::EdgeV154,
     Impersonate::EdgeV155,
+    Impersonate::EdgeV156,
+    Impersonate::EdgeV157,
+    Impersonate::EdgeV158,
 ];
 
 /// Concrete Opera versions available for impersonation.
@@ -318,6 +331,9 @@ const OPERA_PROFILES: &[Impersonate] = &[
     Impersonate::OperaV136,
     Impersonate::OperaV137,
     Impersonate::OperaV138,
+    Impersonate::OperaV139,
+    Impersonate::OperaV140,
+    Impersonate::OperaV141,
 ];
 
 /// Concrete Safari versions available for impersonation.
@@ -427,7 +443,7 @@ pub(crate) fn header_order_sec_ch_ua_first() -> &'static Vec<http::HeaderName> {
 }
 
 /// Header order with sec-ch-ua after sec-fetch-* ("upgrade-first").
-/// Chrome sends it on 148-149 and 152-155; Edge on 146-148 and 152-155.
+/// Chrome sends it on 148-149, 152-155 and 157-158; Edge on 146-148 and 152-158.
 /// Chrome 150 reverts to sec-ch-ua first with `sec-purpose`;
 /// Chrome 151 and 156 are sec-ch-ua first without `sec-purpose`;
 /// Edge 149-151 reverts to sec-ch-ua first.
@@ -743,7 +759,9 @@ pub fn get_browser_settings(
         | Impersonate::ChromeV153
         | Impersonate::ChromeV154
         | Impersonate::ChromeV155
-        | Impersonate::ChromeV156 => chrome::build_chrome_settings(version, os_type),
+        | Impersonate::ChromeV156
+        | Impersonate::ChromeV157
+        | Impersonate::ChromeV158 => chrome::build_chrome_settings(version, os_type),
         Impersonate::EdgeV144
         | Impersonate::EdgeV145
         | Impersonate::EdgeV146
@@ -755,7 +773,10 @@ pub fn get_browser_settings(
         | Impersonate::EdgeV152
         | Impersonate::EdgeV153
         | Impersonate::EdgeV154
-        | Impersonate::EdgeV155 => edge::build_edge_settings(version, os_type),
+        | Impersonate::EdgeV155
+        | Impersonate::EdgeV156
+        | Impersonate::EdgeV157
+        | Impersonate::EdgeV158 => edge::build_edge_settings(version, os_type),
         Impersonate::OperaV126
         | Impersonate::OperaV127
         | Impersonate::OperaV128
@@ -768,7 +789,10 @@ pub fn get_browser_settings(
         | Impersonate::OperaV135
         | Impersonate::OperaV136
         | Impersonate::OperaV137
-        | Impersonate::OperaV138 => opera::build_opera_settings(version, os_type),
+        | Impersonate::OperaV138
+        | Impersonate::OperaV139
+        | Impersonate::OperaV140
+        | Impersonate::OperaV141 => opera::build_opera_settings(version, os_type),
         Impersonate::SafariV26
         | Impersonate::SafariV26_3
         | Impersonate::SafariV26_4

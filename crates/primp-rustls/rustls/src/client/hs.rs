@@ -84,7 +84,53 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
 
     match be.browser_type {
         BrowserType::Chrome => {
-            if be.version.major >= 156 {
+            if be.version.major >= 158 {
+                // Chrome 158 order (tls_real_profiles/chrome_158.txt).
+                Some(vec![
+                    grease_first,
+                    EncryptedClientHello,
+                    ExtendedMasterSecret,
+                    ServerName,
+                    RenegotiationInfo,
+                    SessionTicket,
+                    EllipticCurves,
+                    Unknown(0xCA34),
+                    ALProtocolNegotiation,
+                    SupportedVersions,
+                    Unknown(0x44cd),
+                    KeyShare,
+                    ECPointFormats,
+                    SCT,
+                    PSKKeyExchangeModes,
+                    StatusRequest,
+                    SignatureAlgorithms,
+                    CompressCertificate,
+                    grease_last,
+                ])
+            } else if be.version.major >= 157 {
+                // Chrome 157 order (tls_real_profiles/chrome_157.txt).
+                Some(vec![
+                    grease_first,
+                    SCT,
+                    SessionTicket,
+                    CompressCertificate,
+                    ECPointFormats,
+                    Unknown(0x44cd),
+                    PSKKeyExchangeModes,
+                    KeyShare,
+                    StatusRequest,
+                    SupportedVersions,
+                    ExtendedMasterSecret,
+                    Unknown(0xCA34),
+                    ALProtocolNegotiation,
+                    SignatureAlgorithms,
+                    RenegotiationInfo,
+                    ServerName,
+                    EllipticCurves,
+                    EncryptedClientHello,
+                    grease_last,
+                ])
+            } else if be.version.major >= 156 {
                 // Chrome 156 order (tls_real_profiles/chrome_156.txt).
                 Some(vec![
                     grease_first,
@@ -327,7 +373,73 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
             }
         }
         BrowserType::Edge => {
-            if be.version.major >= 155 {
+            if be.version.major >= 158 {
+                // Edge 158 order (tls_real_profiles/edge_158.txt).
+                Some(vec![
+                    grease_first,
+                    KeyShare,
+                    ServerName,
+                    SessionTicket,
+                    ECPointFormats,
+                    CompressCertificate,
+                    RenegotiationInfo,
+                    SignatureAlgorithms,
+                    EllipticCurves,
+                    Unknown(0x44cd),
+                    ExtendedMasterSecret,
+                    PSKKeyExchangeModes,
+                    SupportedVersions,
+                    EncryptedClientHello,
+                    SCT,
+                    ALProtocolNegotiation,
+                    StatusRequest,
+                    grease_last,
+                ])
+            } else if be.version.major >= 157 {
+                // Edge 157 order (tls_real_profiles/edge_157.txt).
+                Some(vec![
+                    grease_first,
+                    Unknown(0x44cd),
+                    EllipticCurves,
+                    SignatureAlgorithms,
+                    PSKKeyExchangeModes,
+                    EncryptedClientHello,
+                    RenegotiationInfo,
+                    CompressCertificate,
+                    ExtendedMasterSecret,
+                    ServerName,
+                    StatusRequest,
+                    SCT,
+                    KeyShare,
+                    ALProtocolNegotiation,
+                    ECPointFormats,
+                    SupportedVersions,
+                    SessionTicket,
+                    grease_last,
+                ])
+            } else if be.version.major >= 156 {
+                // Edge 156 order (tls_real_profiles/edge_156.txt).
+                Some(vec![
+                    grease_first,
+                    RenegotiationInfo,
+                    ECPointFormats,
+                    CompressCertificate,
+                    StatusRequest,
+                    SupportedVersions,
+                    ALProtocolNegotiation,
+                    Unknown(0x44cd),
+                    SessionTicket,
+                    SCT,
+                    SignatureAlgorithms,
+                    KeyShare,
+                    EncryptedClientHello,
+                    ExtendedMasterSecret,
+                    PSKKeyExchangeModes,
+                    ServerName,
+                    EllipticCurves,
+                    grease_last,
+                ])
+            } else if be.version.major >= 155 {
                 Some(vec![
                     grease_first,
                     ALProtocolNegotiation,
@@ -537,7 +649,76 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
             }
         }
         BrowserType::Opera => {
-            if be.version.major >= 138 {
+            if be.version.major >= 141 {
+                // Opera 141 order, Chrome-158-based (tls_real_profiles/opera_141.txt).
+                Some(vec![
+                    grease_first,
+                    ALProtocolNegotiation,
+                    Unknown(0xCA34),
+                    ECPointFormats,
+                    SessionTicket,
+                    PSKKeyExchangeModes,
+                    SignatureAlgorithms,
+                    KeyShare,
+                    ServerName,
+                    StatusRequest,
+                    Unknown(0x44cd),
+                    CompressCertificate,
+                    RenegotiationInfo,
+                    SupportedVersions,
+                    SCT,
+                    ExtendedMasterSecret,
+                    EncryptedClientHello,
+                    EllipticCurves,
+                    grease_last,
+                ])
+            } else if be.version.major >= 140 {
+                // Opera 140 order, Chrome-157-based (tls_real_profiles/opera_140.txt).
+                Some(vec![
+                    grease_first,
+                    ECPointFormats,
+                    EllipticCurves,
+                    Unknown(0x44cd),
+                    ServerName,
+                    SCT,
+                    SessionTicket,
+                    EncryptedClientHello,
+                    ExtendedMasterSecret,
+                    SignatureAlgorithms,
+                    PSKKeyExchangeModes,
+                    SupportedVersions,
+                    StatusRequest,
+                    CompressCertificate,
+                    ALProtocolNegotiation,
+                    RenegotiationInfo,
+                    KeyShare,
+                    Unknown(0xCA34),
+                    grease_last,
+                ])
+            } else if be.version.major >= 139 {
+                // Opera 139 order, Chrome-155-based (tls_real_profiles/opera_139.txt).
+                Some(vec![
+                    grease_first,
+                    RenegotiationInfo,
+                    SessionTicket,
+                    SignatureAlgorithms,
+                    ECPointFormats,
+                    Unknown(0x44cd),
+                    ServerName,
+                    CompressCertificate,
+                    SCT,
+                    StatusRequest,
+                    EllipticCurves,
+                    KeyShare,
+                    Unknown(0xCA34),
+                    EncryptedClientHello,
+                    SupportedVersions,
+                    ALProtocolNegotiation,
+                    PSKKeyExchangeModes,
+                    ExtendedMasterSecret,
+                    grease_last,
+                ])
+            } else if be.version.major >= 138 {
                 // Opera 138 order, Chrome-154-based (tls_real_profiles/opera_138.txt).
                 Some(vec![
                     grease_first,

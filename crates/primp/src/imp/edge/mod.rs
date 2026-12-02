@@ -126,6 +126,24 @@ const PROFILES: &[(Impersonate, ChromiumRow)] = &[
         r#""Microsoft Edge";v="155", "Chromium";v="155", "Not(A:Brand";v="24""#,
         UpgradeFirst
     ),
+    edge_row!(
+        EdgeV156,
+        156,
+        r#""Not:A-Brand";v="8", "Chromium";v="156", "Microsoft Edge";v="156""#,
+        UpgradeFirst
+    ),
+    edge_row!(
+        EdgeV157,
+        157,
+        r#""Not-A.Brand";v="99", "Microsoft Edge";v="157", "Chromium";v="157""#,
+        UpgradeFirst
+    ),
+    edge_row!(
+        EdgeV158,
+        158,
+        r#""Chromium";v="158", "Not.A/Brand";v="24", "Microsoft Edge";v="158""#,
+        UpgradeFirst
+    ),
 ];
 
 fn profile(version: Impersonate) -> &'static ChromiumRow {
@@ -446,6 +464,123 @@ mod tests {
             super::super::compute_akamai_hash(&text),
             EDGE_AKAMAI_HASH,
             "Edge 155 akamai_hash mismatch"
+        );
+    }
+
+    // tls_real_profiles/edge_156.txt: upgrade-first order, own raw extension order.
+    const EDGE156_JA4: &str = "t13d1516h2_8daaf6152771_806a8c22fdea";
+    const EDGE156_JA4_RO: &str = "t13d1516h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_ff01,000b,001b,0005,002b,0010,44cd,0023,0012,000d,0033,fe0d,0017,002d,0000,000a_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const EDGE156_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0";
+
+    #[test]
+    fn edge156_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::EdgeV156);
+        assert_eq!(ja4, EDGE156_JA4, "Edge 156 JA4 mismatch");
+        assert_eq!(ja4_ro, EDGE156_JA4_RO, "Edge 156 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::EdgeV156, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            EDGE156_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            r#""Not:A-Brand";v="8", "Chromium";v="156", "Microsoft Edge";v="156""#,
+            "Edge 156 sec-ch-ua mismatch vs capture"
+        );
+        assert_eq!(
+            settings.http2.headers_order.clone().unwrap(),
+            super::super::header_order_upgrade_first_sec_chua_last().clone(),
+            "Edge 156 header order mismatch vs capture"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, EDGE_AKAMAI_TEXT, "Edge 156 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            EDGE_AKAMAI_HASH,
+            "Edge 156 akamai_hash mismatch"
+        );
+    }
+
+    // tls_real_profiles/edge_157.txt: upgrade-first order, own raw extension order.
+    const EDGE157_JA4: &str = "t13d1516h2_8daaf6152771_806a8c22fdea";
+    const EDGE157_JA4_RO: &str = "t13d1516h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_44cd,000a,000d,002d,fe0d,ff01,001b,0017,0000,0005,0012,0033,0010,000b,002b,0023_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const EDGE157_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0";
+
+    #[test]
+    fn edge157_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::EdgeV157);
+        assert_eq!(ja4, EDGE157_JA4, "Edge 157 JA4 mismatch");
+        assert_eq!(ja4_ro, EDGE157_JA4_RO, "Edge 157 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::EdgeV157, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            EDGE157_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            r#""Not-A.Brand";v="99", "Microsoft Edge";v="157", "Chromium";v="157""#,
+            "Edge 157 sec-ch-ua mismatch vs capture"
+        );
+        assert_eq!(
+            settings.http2.headers_order.clone().unwrap(),
+            super::super::header_order_upgrade_first_sec_chua_last().clone(),
+            "Edge 157 header order mismatch vs capture"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, EDGE_AKAMAI_TEXT, "Edge 157 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            EDGE_AKAMAI_HASH,
+            "Edge 157 akamai_hash mismatch"
+        );
+    }
+
+    // tls_real_profiles/edge_158.txt: upgrade-first order, own raw extension order.
+    const EDGE158_JA4: &str = "t13d1516h2_8daaf6152771_806a8c22fdea";
+    const EDGE158_JA4_RO: &str = "t13d1516h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_0033,0000,0023,000b,001b,ff01,000d,000a,44cd,0017,002d,002b,fe0d,0012,0010,0005_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const EDGE158_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0";
+
+    #[test]
+    fn edge158_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::EdgeV158);
+        assert_eq!(ja4, EDGE158_JA4, "Edge 158 JA4 mismatch");
+        assert_eq!(ja4_ro, EDGE158_JA4_RO, "Edge 158 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::EdgeV158, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            EDGE158_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            r#""Chromium";v="158", "Not.A/Brand";v="24", "Microsoft Edge";v="158""#,
+            "Edge 158 sec-ch-ua mismatch vs capture"
+        );
+        assert_eq!(
+            settings.http2.headers_order.clone().unwrap(),
+            super::super::header_order_upgrade_first_sec_chua_last().clone(),
+            "Edge 158 header order mismatch vs capture"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, EDGE_AKAMAI_TEXT, "Edge 158 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            EDGE_AKAMAI_HASH,
+            "Edge 158 akamai_hash mismatch"
         );
     }
 }
