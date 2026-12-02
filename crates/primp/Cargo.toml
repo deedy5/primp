@@ -81,7 +81,7 @@ http-body = "1"
 http-body-util = "0.1.2"
 hyper = { version = "1.8", features = ["http1", "http2", "client"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "client", "client-legacy", "client-proxy", "tokio"] }
-h2 = { version = "0.4.20", path = "../primp-h2", package = "primp-h2", features = ["unstable"] }
+h2 = { version = "0.4.21", path = "../primp-h2", package = "primp-h2", features = ["unstable"] }
 log = "0.4.17"
 percent-encoding = "2.3"
 tokio = { version = "1.0", default-features = false, features = ["net", "time", "io-util", "macros", "sync"] }

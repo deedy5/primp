@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "primp-h2"
-version = "0.4.20"
+version = "0.4.21"
 dependencies = [
  "atomic-waker",
  "bytes",
