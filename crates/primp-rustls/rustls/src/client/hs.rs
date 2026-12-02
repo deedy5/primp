@@ -1351,10 +1351,7 @@ fn emit_client_hello_for_retry(
                         // Unknown group not in provider. GREASE is already
                         // handled above, so in FIPS mode drop unknowns
                         // (fail-closed); otherwise keep for compatibility.
-                        if config.provider.fips() {
-                            return false;
-                        }
-                        true
+                        !config.provider.fips()
                     }
                 })
                 .copied()
