@@ -379,7 +379,16 @@ async fn resolve_with_timeout(
     timeout: Duration,
 ) -> SharedResult {
     match tokio::time::timeout(timeout, inner.resolve(name)).await {
-        Ok(Ok(it)) => Ok(it.collect()),
+        Ok(Ok(it)) => {
+            let collected: Vec<_> = it.collect();
+            if collected.is_empty() {
+                Err(Arc::new(crate::error::dns(
+                    "dns resolution returned no addresses",
+                )))
+            } else {
+                Ok(collected)
+            }
+        }
         Ok(Err(e)) => Err(Arc::new(ensure_dns_tagged(e))),
         Err(_) => Err(Arc::new(crate::error::dns(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -1229,6 +1238,60 @@ mod tests {
                 err.is_dns(),
                 "untagged inner resolver error must be re-classified as is_dns() by the cache"
             );
+        });
+    }
+
+    #[test]
+    fn empty_resolution_is_negative_cached_until_expiry() {
+        struct RecoveringResolver {
+            calls: StdArc<AtomicUsize>,
+        }
+        impl Resolve for RecoveringResolver {
+            fn resolve(&self, _name: Name) -> Resolving {
+                let addrs: Addrs = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Box::new(std::iter::empty())
+                } else {
+                    Box::new(std::iter::once(SocketAddr::from(([192, 0, 2, 1], 0))))
+                };
+                Box::pin(std::future::ready(Ok(addrs)))
+            }
+        }
+        let calls = StdArc::new(AtomicUsize::new(0));
+        let ttl = Duration::from_millis(250);
+        let resolver = DnsCacheResolver::with_ttl(
+            Arc::new(RecoveringResolver {
+                calls: StdArc::clone(&calls),
+            }),
+            ttl,
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let n = Name::from_str("empty-host.invalid").unwrap();
+            let first = resolver.resolve(n.clone()).await;
+            let err = crate::error::request(first.err().expect("empty must error"));
+            assert!(err.is_dns(), "empty resolution must classify as DNS");
+            {
+                let cache = resolver.cache.lock().unwrap_or_else(|p| p.into_inner());
+                let entry = cache.peek("empty-host.invalid").expect("must be cached");
+                assert!(
+                    matches!(entry, CacheEntry::Failed { .. }),
+                    "empty resolution must take the negative-cache path"
+                );
+            }
+            let second = resolver.resolve(n.clone()).await;
+            assert!(second.is_err(), "negative-cache hit must error");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "negative-cached empty must not re-resolve"
+            );
+            tokio::time::sleep(ttl).await;
+            let recovered: Vec<_> = resolver.resolve(n).await.unwrap().collect();
+            assert_eq!(recovered, [SocketAddr::from(([192, 0, 2, 1], 0))]);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
         });
     }
 
