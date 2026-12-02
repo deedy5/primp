@@ -4636,13 +4636,7 @@ fn move_encrypted_extensions_into_server_hello(
         )
     };
 
-    let mut records = Vec::new();
-    let mut rest = flight;
-    while !rest.is_empty() {
-        let len = u16::from_be_bytes([rest[3], rest[4]]) as usize;
-        records.push(rest[..5 + len].to_vec());
-        rest = &rest[5 + len..];
-    }
+    let mut records = split_records(flight);
 
     let (key, iv) = traffic_key();
     let mut decrypter = suite.aead_alg.decrypter(key, iv);
@@ -5535,10 +5529,169 @@ fn server_detects_excess_streamed_early_data() {
     );
 }
 
+#[test]
+fn server_rejects_finished_in_end_of_early_data_record() {
+    let SupportedCipherSuite::Tls13(suite) = cipher_suite::TLS13_AES_256_GCM_SHA384 else {
+        unreachable!();
+    };
+    let provider = CryptoProvider {
+        cipher_suites: vec![cipher_suite::TLS13_AES_256_GCM_SHA384],
+        ..provider::default_provider()
+    };
+    let kt = KeyType::Rsa2048;
+
+    let key_log = Arc::new(KeyLogToVec::new("client"));
+    let mut client_config = make_client_config(kt, &provider);
+    client_config.enable_early_data = true;
+    client_config.resumption = Resumption::store(Arc::new(ClientStorage::new()));
+    client_config.key_log = key_log.clone();
+    let mut server_config = make_server_config(kt, &provider);
+    server_config.max_early_data_size = 1234;
+    let (client_config, server_config) = (Arc::new(client_config), Arc::new(server_config));
+
+    let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
+    do_handshake(&mut client, &mut server);
+    key_log.take();
+
+    let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
+    assert_eq!(
+        client
+            .early_data()
+            .unwrap()
+            .write(b"hello")
+            .unwrap(),
+        5
+    );
+
+    let mut client_flight = Vec::new();
+    while client.wants_write() {
+        client
+            .write_tls(&mut client_flight)
+            .unwrap();
+    }
+    let early_records = split_records(&client_flight)
+        .iter()
+        .filter(|record| ContentType::from(record[0]) == ContentType::ApplicationData)
+        .count();
+    server
+        .read_tls(&mut client_flight.as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+    transfer(&mut server, &mut client);
+    client.process_new_packets().unwrap();
+    assert!(client.is_early_data_accepted());
+
+    let mut client_flight = Vec::new();
+    while client.wants_write() {
+        client
+            .write_tls(&mut client_flight)
+            .unwrap();
+    }
+
+    let secrets = key_log.take();
+    let secret = |label: &str| {
+        secrets
+            .iter()
+            .find(|item| item.label == label)
+            .unwrap()
+            .secret
+            .clone()
+    };
+    let traffic_key = |secret: &[u8]| -> (AeadKey, Iv) {
+        let expander = suite
+            .hkdf_provider
+            .expander_for_okm(&OkmBlock::new(secret));
+        (
+            hkdf_expand_label::<AeadKey, 32>(&*expander, b"key"),
+            hkdf_expand_label::<Iv, 12>(&*expander, b"iv"),
+        )
+    };
+    let early_secret = secret("CLIENT_EARLY_TRAFFIC_SECRET");
+    let handshake_secret = secret("CLIENT_HANDSHAKE_TRAFFIC_SECRET");
+
+    let mut records = split_records(&client_flight);
+    let mut encrypted = records
+        .iter_mut()
+        .filter(|record| ContentType::from(record[0]) == ContentType::ApplicationData);
+
+    let (key, iv) = traffic_key(&early_secret);
+    let end_of_early_data = suite
+        .aead_alg
+        .decrypter(key, iv)
+        .decrypt(
+            InboundOpaqueMessage::new(
+                ContentType::ApplicationData,
+                ProtocolVersion::TLSv1_2,
+                &mut encrypted.next().unwrap()[5..],
+            ),
+            early_records as u64,
+        )
+        .unwrap();
+    assert_eq!(end_of_early_data.typ, ContentType::Handshake);
+    assert_eq!(
+        HandshakeType::from(end_of_early_data.payload[0]),
+        HandshakeType::EndOfEarlyData
+    );
+    let mut handshake = end_of_early_data.payload.to_vec();
+
+    let (key, iv) = traffic_key(&handshake_secret);
+    let finished = suite
+        .aead_alg
+        .decrypter(key, iv)
+        .decrypt(
+            InboundOpaqueMessage::new(
+                ContentType::ApplicationData,
+                ProtocolVersion::TLSv1_2,
+                &mut encrypted.next().unwrap()[5..],
+            ),
+            0,
+        )
+        .unwrap();
+    assert_eq!(finished.typ, ContentType::Handshake);
+    assert_eq!(
+        HandshakeType::from(finished.payload[0]),
+        HandshakeType::Finished
+    );
+    handshake.extend_from_slice(finished.payload);
+
+    let (key, iv) = traffic_key(&early_secret);
+    let combined = PlainMessage {
+        typ: ContentType::Handshake,
+        version: ProtocolVersion::TLSv1_2,
+        payload: Payload::new(handshake),
+    };
+    let flight = suite
+        .aead_alg
+        .encrypter(key, iv)
+        .encrypt(combined.borrow_outbound(), early_records as u64)
+        .unwrap()
+        .encode();
+
+    server
+        .read_tls(&mut flight.as_slice())
+        .unwrap();
+    assert_eq!(
+        server
+            .process_new_packets()
+            .unwrap_err(),
+        PeerMisbehaved::KeyEpochWithPendingFragment.into()
+    );
+}
+
+fn split_records(mut flight: &[u8]) -> Vec<Vec<u8>> {
+    let mut records = Vec::new();
+    while !flight.is_empty() {
+        let len = u16::from_be_bytes([flight[3], flight[4]]) as usize;
+        records.push(flight[..5 + len].to_vec());
+        flight = &flight[5 + len..];
+    }
+    records
+}
+
 mod test_quic {
     use rustls::{
         CipherSuiteCommon, Tls13CipherSuite,
-        quic::{self, ConnectionCommon},
+        quic::{self, ConnectionCommon, Space},
     };
 
     use super::*;
@@ -5559,9 +5712,22 @@ mod test_quic {
             }
         };
 
-        recv.read_hs(&buf)?;
+        recv.read_hs_in_space(&buf, space(&buf))?;
         assert_eq!(recv.alert(), None);
         Ok(change)
+    }
+
+    /// The packet number space in which the handshake message(s) in `message` are sent
+    fn space(message: &[u8]) -> Space {
+        match message
+            .first()
+            .copied()
+            .map(HandshakeType::from)
+        {
+            Some(HandshakeType::ClientHello | HandshakeType::ServerHello) => Space::Initial,
+            Some(HandshakeType::NewSessionTicket) => Space::ApplicationData,
+            _ => Space::Handshake,
+        }
     }
 
     #[test]
@@ -5915,6 +6081,117 @@ mod test_quic {
     }
 
     #[test]
+    fn test_quic_server_config_check() {
+        let kt = KeyType::Ed25519;
+        let provider = provider::default_provider();
+        assert_eq!(
+            make_server_config_with_versions(kt, &[&rustls::version::TLS13], &provider)
+                .check_quic(),
+            Ok(())
+        );
+
+        #[cfg(feature = "tls12")]
+        assert_eq!(
+            make_server_config_with_versions(kt, &[&rustls::version::TLS12], &provider)
+                .check_quic(),
+            Err(Error::General(
+                "TLS 1.3 support is required for QUIC".into()
+            ))
+        );
+
+        let no_quic_provider = CryptoProvider {
+            cipher_suites: vec![TLS13_AES_128_GCM_SHA256_WITHOUT_QUIC],
+            ..provider::default_provider()
+        };
+        assert_eq!(
+            make_server_config(kt, &no_quic_provider).check_quic(),
+            Err(Error::General(
+                "at least one ciphersuite must support QUIC".into()
+            ))
+        );
+
+        let aes_256_provider = CryptoProvider {
+            cipher_suites: vec![provider::cipher_suite::TLS13_AES_256_GCM_SHA384],
+            ..provider::default_provider()
+        };
+        assert_eq!(
+            make_server_config(kt, &aes_256_provider).check_quic(),
+            Err(Error::General(
+                "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into()
+            ))
+        );
+
+        let mut server_config = make_server_config(kt, &provider);
+        server_config.max_early_data_size = 5;
+        assert_eq!(
+            server_config.check_quic(),
+            Err(Error::General(
+                "QUIC sessions must set a max early data of 0 or 2^32-1".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_quic_client_rejects_ticket_with_invalid_max_early_data_size() {
+        let provider = provider::default_provider();
+        let client_config = Arc::new(make_client_config_with_versions(
+            KeyType::Ed25519,
+            &[&rustls::version::TLS13],
+            &provider,
+        ));
+        let server_config = Arc::new(make_server_config_with_versions(
+            KeyType::Ed25519,
+            &[&rustls::version::TLS13],
+            &provider,
+        ));
+
+        for (max_early_data_size, expected) in [
+            (0xffff_ffff_u32, Ok(())),
+            (0, Err(PeerMisbehaved::InvalidMaxEarlyDataSize.into())),
+            (16_384, Err(PeerMisbehaved::InvalidMaxEarlyDataSize.into())),
+        ] {
+            let mut client = quic::ClientConnection::new(
+                client_config.clone(),
+                quic::Version::V1,
+                server_name("localhost"),
+                b"client params".to_vec(),
+            )
+            .unwrap();
+            let mut server = quic::ServerConnection::new(
+                server_config.clone(),
+                quic::Version::V1,
+                b"server params".to_vec(),
+            )
+            .unwrap();
+            step(&mut client, &mut server).unwrap();
+            step(&mut server, &mut client).unwrap();
+            step(&mut client, &mut server).unwrap();
+            step(&mut server, &mut client).unwrap();
+            step(&mut client, &mut server).unwrap();
+            assert!(!client.is_handshaking());
+            assert!(!server.is_handshaking());
+
+            let mut body = vec![];
+            body.extend_from_slice(&3600u32.to_be_bytes()); // ticket_lifetime
+            body.extend_from_slice(&[0; 4]); // ticket_age_add
+            body.extend(encoding::len_u8(vec![0])); // ticket_nonce
+            body.extend(encoding::len_u16(vec![0x12; 32])); // ticket
+            let mut exts = vec![];
+            exts.extend_from_slice(&ExtensionType::EarlyData.to_array());
+            exts.extend_from_slice(&4u16.to_be_bytes());
+            exts.extend_from_slice(&max_early_data_size.to_be_bytes());
+            body.extend(encoding::len_u16(exts));
+            let ticket = encoding::handshake_framing(HandshakeType::NewSessionTicket, body);
+
+            assert_eq!(
+                client.read_hs_in_space(&ticket, Space::ApplicationData),
+                expected,
+                "max_early_data_size {max_early_data_size:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn test_quic_server_rejects_tls12_hello() {
         let mut server = quic::ServerConnection::new(
             Arc::new(make_server_config(
@@ -5927,13 +6204,16 @@ mod test_quic {
         .unwrap();
         assert_eq!(
             server
-                .read_hs(&encoding::client_hello(
-                    ProtocolVersion::TLSv1_2,
-                    &[0x12; 32],
-                    &[0x00],
-                    vec![CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
-                    vec![encoding::Extension::new_sig_algs()],
-                ))
+                .read_hs_in_space(
+                    &encoding::client_hello(
+                        ProtocolVersion::TLSv1_2,
+                        &[0x12; 32],
+                        &[0x00],
+                        vec![CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
+                        vec![encoding::Extension::new_sig_algs()],
+                    ),
+                    Space::Initial
+                )
                 .err(),
             Some(PeerIncompatible::Tls13RequiredForQuic.into())
         );
@@ -5953,13 +6233,16 @@ mod test_quic {
         .unwrap();
         assert_eq!(
             client
-                .read_hs(&encoding::server_hello(
-                    ProtocolVersion::TLSv1_2,
-                    &[0x12; 32],
-                    &[0],
-                    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                    vec![]
-                ))
+                .read_hs_in_space(
+                    &encoding::server_hello(
+                        ProtocolVersion::TLSv1_2,
+                        &[0x12; 32],
+                        &[0],
+                        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                        vec![]
+                    ),
+                    Space::Initial
+                )
                 .err(),
             Some(PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig.into()),
         );
@@ -5984,7 +6267,9 @@ mod test_quic {
 
         let buf = encoding::basic_client_hello(vec![]);
         assert_eq!(
-            server.read_hs(buf.as_slice()).err(),
+            server
+                .read_hs_in_space(buf.as_slice(), Space::Initial)
+                .err(),
             Some(Error::PeerMisbehaved(
                 PeerMisbehaved::MissingQuicTransportParameters
             ))
@@ -6015,7 +6300,9 @@ mod test_quic {
             encoding::Extension::new_kx_groups(),
         ]);
         assert_eq!(
-            server.read_hs(buf.as_slice()).err(),
+            server
+                .read_hs_in_space(buf.as_slice(), Space::Initial)
+                .err(),
             Some(Error::PeerIncompatible(
                 PeerIncompatible::Tls13RequiredForQuic
             )),
@@ -6044,16 +6331,19 @@ mod test_quic {
         .unwrap();
         assert_eq!(
             client
-                .read_hs(&encoding::server_hello(
-                    ProtocolVersion::TLSv1_2,
-                    &[0x12; 32],
-                    &[0],
-                    CipherSuite::TLS13_AES_128_GCM_SHA256,
-                    vec![
-                        encoding::Extension::new_versions_server_tls13(),
-                        encoding::Extension::new_dummy_key_share_server()
-                    ]
-                ))
+                .read_hs_in_space(
+                    &encoding::server_hello(
+                        ProtocolVersion::TLSv1_2,
+                        &[0x12; 32],
+                        &[0],
+                        CipherSuite::TLS13_AES_128_GCM_SHA256,
+                        vec![
+                            encoding::Extension::new_versions_server_tls13(),
+                            encoding::Extension::new_dummy_key_share_server()
+                        ]
+                    ),
+                    Space::Initial
+                )
                 .err(),
             Some(PeerMisbehaved::SelectedUnofferedCipherSuite.into()),
         );
@@ -6323,7 +6613,9 @@ mod test_quic {
 
         // Read the message - this will put us into a joining handshake message state, buffering
         // 4096 bytes into the deframer buffer.
-        client.read_hs(&out).unwrap();
+        client
+            .read_hs_in_space(&out, Space::Initial)
+            .unwrap();
 
         // Read the message again - once more it isn't a complete message, so we'll try to
         // append another 4096 bytes into the deframer buffer.
@@ -6331,7 +6623,47 @@ mod test_quic {
         // If the deframer mishandles writing into the used buffer space this will panic with
         // an index out of range error:
         //   range end index 8192 out of range for slice of length 4096
-        client.read_hs(&out).unwrap();
+        client
+            .read_hs_in_space(&out, Space::Initial)
+            .unwrap();
+    }
+
+    #[test]
+    fn server_rejects_client_hello_spanning_spaces() {
+        let mut server = quic::ServerConnection::new(
+            Arc::new(make_server_config(
+                KeyType::EcdsaP256,
+                &provider::default_provider(),
+            )),
+            quic::Version::V2,
+            b"server params".to_vec(),
+        )
+        .unwrap();
+
+        let hello =
+            encoding::basic_client_hello(vec![encoding::Extension::new_quic_transport_params(
+                b"client params",
+            )]);
+        server
+            .read_hs_in_space(&hello[..10], Space::Initial)
+            .unwrap();
+
+        // the remainder of the ClientHello arrives in a different space
+        assert_eq!(
+            server
+                .read_hs_in_space(&hello[10..], Space::Handshake)
+                .unwrap_err(),
+            PeerMisbehaved::KeyEpochWithPendingFragment.into()
+        );
+        assert_eq!(server.alert(), Some(AlertDescription::UnexpectedMessage));
+
+        // the error is terminal
+        assert_eq!(
+            server
+                .read_hs_in_space(&hello[10..], Space::Initial)
+                .unwrap_err(),
+            PeerMisbehaved::KeyEpochWithPendingFragment.into()
+        );
     }
 } // mod test_quic
 
@@ -9005,18 +9337,39 @@ fn tls12_connection_fails_after_key_reaches_confidentiality_limit() {
 
     for i in 0..CONFIDENTIALITY_LIMIT {
         let message = format!("{i:08}");
-        client
+        let result = client
             .writer()
-            .write_all(message.as_bytes())
-            .unwrap();
+            .write_all(message.as_bytes());
         let (received, peer_closed) = receive(&mut client, &mut server);
 
         match i {
             1023 => {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(err.to_string(), Error::EncryptError.to_string());
+
+                // The send path stays closed: later writes fail too.
+                let err = client
+                    .writer()
+                    .write(b"more")
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(err.to_string(), Error::EncryptError.to_string());
+
+                // Vectored writes fail the same way (this is what
+                // tokio-rustls calls).
+                let err = client
+                    .writer()
+                    .write_vectored(&[IoSlice::new(b"more")])
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(err.to_string(), Error::EncryptError.to_string());
+
                 assert!(peer_closed);
                 assert_eq!(received.len(), 0);
             }
             _ => {
+                result.unwrap();
                 assert!(!peer_closed);
                 assert_eq!(&received, message.as_bytes());
             }
@@ -9061,10 +9414,12 @@ fn tls12_connection_fails_after_alert_at_confidentiality_limit() {
     });
 
     // No application data may be encrypted with the exhausted key.
-    client
+    let err = client
         .writer()
         .write_all(b"later")
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), Error::EncryptError.to_string());
     raw_server.receive_and_decrypt(&mut client, |m| {
         assert_eq!(
             format!("{m:?}"),
@@ -9101,10 +9456,12 @@ fn tls12_write_is_not_split_across_confidentiality_limit() {
     assert_eq!(received, two_records);
 
     // With one record left, none of a two-record write is sent.
-    client
+    let err = client
         .writer()
         .write_all(&two_records)
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), Error::EncryptError.to_string());
     let (received, peer_closed) = receive(&mut client, &mut server);
     assert!(peer_closed);
     assert_eq!(received.len(), 0);
