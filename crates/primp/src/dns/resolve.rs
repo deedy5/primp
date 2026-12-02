@@ -201,7 +201,12 @@ impl Resolve for ChainedResolver {
             let mut last_err: Option<BoxError> = None;
             for resolver in &resolvers {
                 match resolver.resolve(name.clone()).await {
-                    Ok(addrs) => return Ok(addrs),
+                    Ok(addrs) => {
+                        let mut addrs = addrs.peekable();
+                        if addrs.peek().is_some() {
+                            return Ok(Box::new(addrs) as Addrs);
+                        }
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -209,9 +214,7 @@ impl Resolve for ChainedResolver {
             // accurate even when the inner resolvers return untagged errors and
             // this chain is consumed without the `DnsCacheResolver`/
             // `DynResolver` wrappers that would otherwise add the tag.
-            // Avoid double-tagging an already-tagged `DnsError` (same pattern
-            // as `dns::cache::ensure_dns_tagged`).
-            let err = last_err.unwrap_or_else(|| "all DNS resolvers failed".into());
+            let err = last_err.unwrap_or_else(|| "dns resolution returned no addresses".into());
             if err.is::<crate::error::DnsError>() {
                 Err(err)
             } else {
@@ -223,9 +226,6 @@ impl Resolve for ChainedResolver {
 
 impl<R: Resolve + 'static> IntoResolve for Vec<R> {
     fn into_resolve(self) -> Arc<dyn Resolve> {
-        if self.len() == 1 {
-            return Arc::new(self.into_iter().next().expect("self.len() == 1 confirmed"));
-        }
         Arc::new(ChainedResolver {
             resolvers: self
                 .into_iter()
@@ -237,9 +237,6 @@ impl<R: Resolve + 'static> IntoResolve for Vec<R> {
 
 impl IntoResolve for Vec<Arc<dyn Resolve>> {
     fn into_resolve(self) -> Arc<dyn Resolve> {
-        if self.len() == 1 {
-            return self.into_iter().next().expect("self.len() == 1 confirmed");
-        }
         Arc::new(ChainedResolver { resolvers: self })
     }
 }
@@ -362,6 +359,101 @@ mod tests {
         let uri: http::Uri = "https://example.com/".parse().unwrap();
         let mut iter = resolver.http_resolve(&uri).await.unwrap();
         assert_eq!(iter.next().unwrap().port(), 443);
+    }
+
+    struct EmptyResolver;
+
+    impl Resolve for EmptyResolver {
+        fn resolve(&self, _name: Name) -> Resolving {
+            let addrs: Addrs = Box::new(std::iter::empty());
+            Box::pin(std::future::ready(Ok(addrs)))
+        }
+    }
+
+    #[tokio::test]
+    async fn chained_resolver_skips_empty_results() {
+        use std::str::FromStr;
+        let second_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let chained = ChainedResolver {
+            resolvers: vec![
+                Arc::new(EmptyResolver) as Arc<dyn Resolve>,
+                Arc::new(FixedPortResolver(9)) as Arc<dyn Resolve>,
+            ],
+        };
+        let addrs: Vec<_> = chained
+            .resolve(Name::from_str("example.com").unwrap())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(addrs, vec![second_addr]);
+    }
+
+    #[tokio::test]
+    async fn chained_resolver_all_empty_is_dns_error() {
+        use std::str::FromStr;
+        for chained in [
+            vec![EmptyResolver].into_resolve(),
+            vec![Arc::new(EmptyResolver) as Arc<dyn Resolve>].into_resolve(),
+        ] {
+            let err = match chained
+                .resolve(Name::from_str("example.com").unwrap())
+                .await
+            {
+                Ok(_) => panic!("all-empty chain must fail"),
+                Err(err) => crate::error::request(err),
+            };
+            assert!(err.is_dns(), "all-empty chain must classify as DNS");
+        }
+    }
+
+    #[tokio::test]
+    async fn chained_resolver_preserves_failure_before_empty() {
+        use std::str::FromStr;
+
+        struct FailingResolver;
+
+        impl Resolve for FailingResolver {
+            fn resolve(&self, _: Name) -> Resolving {
+                Box::pin(std::future::ready(Err(Box::new(std::io::Error::from(
+                    std::io::ErrorKind::TimedOut,
+                )) as BoxError)))
+            }
+        }
+
+        let chained = vec![
+            Arc::new(FailingResolver) as Arc<dyn Resolve>,
+            Arc::new(EmptyResolver),
+        ]
+        .into_resolve();
+        let err = match chained
+            .resolve(Name::from_str("example.com").unwrap())
+            .await
+        {
+            Ok(_) => panic!("chain must fail"),
+            Err(err) => crate::error::request(err),
+        };
+        assert!(err.is_dns());
+        assert!(err.is_timeout());
+    }
+
+    #[tokio::test]
+    async fn empty_override_does_not_use_inner_resolver() {
+        use foldhash::HashMapExt;
+        use std::str::FromStr;
+        let names = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fallback = Arc::new(RecordingResolver {
+            names: names.clone(),
+        });
+        let mut overrides = HashMap::new();
+        overrides.insert("example.com".to_string(), Vec::new());
+        let resolver = DnsResolverWithOverrides::new(fallback, overrides);
+        let addrs: Vec<_> = resolver
+            .resolve(Name::from_str("example.com").unwrap())
+            .await
+            .unwrap()
+            .collect();
+        assert!(addrs.is_empty());
+        assert!(names.lock().unwrap().is_empty());
     }
 
     #[test]
