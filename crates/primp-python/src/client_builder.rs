@@ -37,34 +37,27 @@ pub(crate) fn builder_error_with_source(e: impl std::error::Error) -> PrimpError
     PrimpErrorEnum::Builder(msg)
 }
 
+fn dns_builder_error(msg: impl Into<String>) -> PrimpErrorEnum {
+    PrimpErrorEnum::Builder(format!("dns_resolver: {}", msg.into()))
+}
+
 /// Parse a resolver string into an `Arc<dyn Resolve>`.
 ///
 /// `doh://host/path` → DoH, `dot://host` → DoT, `dns://host` or bare host
 /// → plain DNS on port 53, `system` → system resolver.
 fn parse_single_resolver(s: &str) -> PrimpResult<Arc<dyn Resolve>> {
-    if let Some(url) = s.strip_prefix("doh://") {
-        let doh_url = format!("https://{url}");
-        let resolver = primp::dns::doh::DohResolver::new(&doh_url)
-            .map_err(|e| PrimpErrorEnum::Builder(format!("invalid DoH URL: {e}")))?;
-        Ok(Arc::new(resolver))
-    } else if let Some(host) = s.strip_prefix("dot://") {
-        if host.is_empty() {
-            return Err(PrimpErrorEnum::Builder(
-                "dot:// URL must have a host".into(),
-            ));
+    let (scheme, host) = s.split_once("://").unwrap_or(("dns", s));
+    match scheme.to_ascii_lowercase().as_str() {
+        "doh" => {
+            let resolver = primp::dns::doh::DohResolver::new(&format!("https://{host}"))
+                .map_err(|_| dns_builder_error("invalid DoH URL"))?;
+            Ok(Arc::new(resolver))
         }
-        Ok(Arc::new(primp::dns::dot::DotResolver::new(host)))
-    } else {
-        let host = s.strip_prefix("dns://").unwrap_or(s);
-        if host.is_empty() {
-            return Err(PrimpErrorEnum::Builder(
-                "dns:// URL must have a host".into(),
-            ));
-        }
-        if host == "system" {
-            return Ok(Arc::new(primp::dns::gai::GaiResolver::new()));
-        }
-        Ok(Arc::new(primp::dns::plain::PlainDnsResolver::new(host)))
+        "dot" if !host.is_empty() => Ok(Arc::new(primp::dns::dot::DotResolver::new(host))),
+        "dns" if host.eq_ignore_ascii_case("system") => Ok(Arc::new(primp::dns::gai::GaiResolver::new())),
+        "dns" if !host.is_empty() => Ok(Arc::new(primp::dns::plain::PlainDnsResolver::new(host))),
+        "dns" | "dot" => Err(dns_builder_error("missing host")),
+        _ => Err(dns_builder_error("unsupported scheme (expected dns, dot, or doh)")),
     }
 }
 

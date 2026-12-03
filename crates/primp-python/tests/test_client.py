@@ -981,3 +981,9 @@ class TestAsyncBridgeCoroutines:
         assert "panicked" not in proc.stderr, proc.stderr
         assert "SIGABRT" not in proc.stderr, proc.stderr
         assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+@pytest.mark.parametrize("resolver", ["plain", "DNS://SYSTEM", "System", None, [], ()])
+def test_dns_resolver_retains_legacy_inputs(client_type, resolver) -> None:
+    assert isinstance(client_type(dns_resolver=resolver), client_type)
