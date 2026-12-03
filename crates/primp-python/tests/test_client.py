@@ -1020,3 +1020,9 @@ def test_proxy_setter_accepts_padded_url_like_constructor(client_type):
 def test_builder_ignores_blank_proxy(client_type, monkeypatch):
     monkeypatch.setenv("PRIMP_PROXY", " \t")
     assert client_type().proxy is None
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+def test_ca_file_conflicts_with_disabled_verification(client_type, tmp_path):
+    with pytest.raises(primp.BuilderError, match="ca_cert_file cannot be used with verify=False"):
+        client_type(verify=False, ca_cert_file=str(tmp_path / "unused.pem"))

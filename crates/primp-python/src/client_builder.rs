@@ -289,7 +289,8 @@ pub fn configure_client_builder(
         builder = builder.redirect(Policy::none());
     }
 
-    // Verify and ca_cert_file (error if file cannot be read/parsed when verify=True)
+    // Verify and ca_cert_file (fail loud on a bad path when verify=True;
+    // a CA supplied with verify=False is rejected rather than ignored)
     if verify.unwrap_or(true) {
         if let Some(ca_certs) = load_ca_certs(&ca_cert_file)? {
             for cert in ca_certs {
@@ -297,6 +298,11 @@ pub fn configure_client_builder(
             }
         }
     } else {
+        if ca_cert_file.is_some() {
+            return Err(PrimpErrorEnum::Builder(
+                "ca_cert_file cannot be used with verify=False".to_string(),
+            ));
+        }
         builder = builder.danger_accept_invalid_certs(true);
     }
 
