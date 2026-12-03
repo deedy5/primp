@@ -67,6 +67,9 @@ impl DohResolver {
             .trim_end_matches(']')
             .to_string();
         let port = parsed.port().unwrap_or(443);
+        if port == 0 {
+            return Err("DoH port must be in 1..=65535".into());
+        }
         let mut path = parsed.path().to_string();
         // Preserve custom query strings (e.g. `?dataset=...`); skip empty
         // queries (`https://host/path?`) to avoid a trailing `?`.
