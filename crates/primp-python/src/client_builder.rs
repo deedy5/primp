@@ -121,6 +121,14 @@ fn parse_single_resolver(s: &str) -> PrimpResult<Arc<dyn Resolve>> {
     let (scheme, host) = s.split_once("://").unwrap_or(("dns", s));
     match scheme.to_ascii_lowercase().as_str() {
         "doh" => {
+            let authority = host.split(['/', '?', '#']).next().unwrap_or_default();
+            if authority.is_empty()
+                || authority.ends_with(':')
+                || authority.contains(['@', '\\'])
+                || authority.chars().any(char::is_whitespace)
+            {
+                return Err(dns_builder_error("invalid DoH authority"));
+            }
             let resolver = primp::dns::doh::DohResolver::new(&format!("https://{host}"))
                 .map_err(|_| dns_builder_error("invalid DoH URL"))?;
             Ok(Arc::new(resolver))
@@ -544,6 +552,31 @@ mod tests {
         }
         assert!(split_dns_host_port(&"é".repeat(57)).is_ok());
         assert!(split_dns_host_port(&"é".repeat(58)).is_err());
+    }
+
+    #[test]
+    fn doh_accepts_urls_in_query_values() {
+        assert!(
+            parse_single_resolver("doh://dns.example/dns-query?source=https://example.test")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn doh_rejects_malformed_authorities_without_echoing_input() {
+        for input in [
+            "doh:///dns.example/query",
+            "doh://dns.example:/query",
+            "doh://@dns.example/query",
+            "doh://user:private-value@dns.example/query",
+            "doh://dns.example:/query?token=private-value",
+            "doh://dns.\texample/query?token=private-value",
+        ] {
+            let Err(err) = parse_single_resolver(input) else {
+                panic!("accepted malformed DoH endpoint");
+            };
+            assert!(!err.to_string().contains("private-value"));
+        }
     }
 
     #[test]

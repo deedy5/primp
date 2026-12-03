@@ -987,3 +987,19 @@ class TestAsyncBridgeCoroutines:
 @pytest.mark.parametrize("resolver", ["plain", "DNS://SYSTEM", "System", None, [], ()])
 def test_dns_resolver_retains_legacy_inputs(client_type, resolver) -> None:
     assert isinstance(client_type(dns_resolver=resolver), client_type)
+
+
+@pytest.mark.parametrize("resolver", [
+    "dot://user:private-value@example.test",
+    "https://example.test/dns-query?token=private-value",
+    "dns://example.test:private-value",
+])
+def test_invalid_dns_resolver_does_not_echo_input(resolver):
+    with pytest.raises(primp.BuilderError, match="dns_resolver") as exc:
+        primp.Client(dns_resolver=resolver)
+    assert "private-value" not in str(exc.value)
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+def test_doh_path_and_query_accept_spaces(client_type):
+    client_type(dns_resolver="doh://example.test:8443/dns query?source=two words")
