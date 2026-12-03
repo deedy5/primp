@@ -1,21 +1,22 @@
 //! Client configuration shared by the sync and async `Client` types.
 
+use std::borrow::Cow;
 use std::sync::{Arc, RwLock};
 
 use foldhash::fast::RandomState;
 use indexmap::IndexMap;
 use primp::{
+    Client as PrimpClient, ClientBuilder, Proxy, Url,
     dns::Resolve,
     header::{HeaderMap, HeaderValue},
     redirect::Policy,
-    Client as PrimpClient, ClientBuilder, Proxy, Url,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
 use crate::error::{PrimpErrorEnum, PrimpResult};
 use crate::impersonate::{
-    get_random_element, parse_impersonate, parse_impersonate_os, IMPERSONATEOS_LIST,
+    IMPERSONATEOS_LIST, get_random_element, parse_impersonate, parse_impersonate_os,
 };
 use crate::traits::{HeaderMapExt, HeadersTraits};
 use crate::utils::load_ca_certs;
@@ -41,6 +42,77 @@ fn dns_builder_error(msg: impl Into<String>) -> PrimpErrorEnum {
     PrimpErrorEnum::Builder(format!("dns_resolver: {}", msg.into()))
 }
 
+fn normalize_dns_hostname(host: &str) -> PrimpResult<Cow<'_, str>> {
+    if host.is_empty() {
+        return Err(dns_builder_error("missing host"));
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']'))
+    {
+        return Err(dns_builder_error("invalid host"));
+    }
+    let host = if host.is_ascii() {
+        Cow::Borrowed(host)
+    } else {
+        Cow::Owned(idna::domain_to_ascii(host).map_err(|_| dns_builder_error("invalid host"))?)
+    };
+    let name = host.strip_suffix('.').unwrap_or(&host);
+    if name.is_empty() || name.len() > 253 {
+        return Err(dns_builder_error("invalid host"));
+    }
+    for label in name.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(dns_builder_error("invalid host"));
+        }
+    }
+    Ok(host)
+}
+
+fn split_dns_host_port(input: &str) -> PrimpResult<(Cow<'_, str>, Option<u16>)> {
+    let (host, port) = if let Some(input) = input.strip_prefix('[') {
+        let (host, suffix) = input
+            .split_once(']')
+            .ok_or_else(|| dns_builder_error("invalid IPv6 host"))?;
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| dns_builder_error("invalid IPv6 host"))?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(
+                suffix
+                    .strip_prefix(':')
+                    .ok_or_else(|| dns_builder_error("invalid IPv6 host"))?,
+            )
+        };
+        (Cow::Borrowed(host), port)
+    } else if input.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok((Cow::Borrowed(input), None));
+    } else {
+        let (host, port) = input
+            .split_once(':')
+            .map_or((input, None), |(host, port)| (host, Some(port)));
+        (normalize_dns_hostname(host)?, port)
+    };
+    let port = port
+        .map(|port| {
+            port.parse::<std::num::NonZeroU16>()
+                .ok()
+                .filter(|_| port.bytes().all(|b| b.is_ascii_digit()))
+                .map(std::num::NonZeroU16::get)
+                .ok_or_else(|| dns_builder_error("port must be in 1..=65535"))
+        })
+        .transpose()?;
+    Ok((host, port))
+}
+
 /// Parse a resolver string into an `Arc<dyn Resolve>`.
 ///
 /// `doh://host/path` → DoH, `dot://host` → DoT, `dns://host` or bare host
@@ -53,11 +125,25 @@ fn parse_single_resolver(s: &str) -> PrimpResult<Arc<dyn Resolve>> {
                 .map_err(|_| dns_builder_error("invalid DoH URL"))?;
             Ok(Arc::new(resolver))
         }
-        "dot" if !host.is_empty() => Ok(Arc::new(primp::dns::dot::DotResolver::new(host))),
-        "dns" if host.eq_ignore_ascii_case("system") => Ok(Arc::new(primp::dns::gai::GaiResolver::new())),
-        "dns" if !host.is_empty() => Ok(Arc::new(primp::dns::plain::PlainDnsResolver::new(host))),
-        "dns" | "dot" => Err(dns_builder_error("missing host")),
-        _ => Err(dns_builder_error("unsupported scheme (expected dns, dot, or doh)")),
+        "dot" => {
+            let (host, port) = split_dns_host_port(host)?;
+            Ok(Arc::new(primp::dns::dot::DotResolver::new_with_port(
+                &host,
+                port.unwrap_or(853),
+            )))
+        }
+        "dns" if host.eq_ignore_ascii_case("system") => {
+            Ok(Arc::new(primp::dns::gai::GaiResolver::new()))
+        }
+        "dns" => {
+            let (host, port) = split_dns_host_port(host)?;
+            Ok(Arc::new(
+                primp::dns::plain::PlainDnsResolver::new_with_port(&host, port.unwrap_or(53)),
+            ))
+        }
+        _ => Err(dns_builder_error(
+            "unsupported scheme (expected dns, dot, or doh)",
+        )),
     }
 }
 
@@ -422,7 +508,43 @@ pub fn client_set_cookies(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_single_resolver;
+    use std::borrow::Cow;
+
+    use super::{parse_single_resolver, split_dns_host_port};
+
+    #[test]
+    fn ipv6_dns_resolver_host_is_normalized() {
+        assert_eq!(
+            split_dns_host_port("[::1]").unwrap(),
+            (Cow::Borrowed("::1"), None)
+        );
+        assert_eq!(
+            split_dns_host_port("[::1]:5353").unwrap(),
+            (Cow::Borrowed("::1"), Some(5353))
+        );
+        for input in ["::1", "dns://::1", "dot://::1"] {
+            assert!(parse_single_resolver(input).is_ok(), "{input}");
+        }
+    }
+
+    #[test]
+    fn internationalized_dns_resolver_hosts_are_normalized() {
+        let (host, port) = split_dns_host_port("例え.テスト.:5353").unwrap();
+        assert_eq!(host, "xn--r8jz45g.xn--zckzah.");
+        assert_eq!(port, Some(5353));
+        for input in [
+            "例え.テスト",
+            "dns://例え.テスト:5353",
+            "dot://例え.テスト:853",
+        ] {
+            assert!(parse_single_resolver(input).is_ok(), "{input}");
+        }
+        for input in ["例え..テスト", "例え／テスト", "例え.テスト:0"] {
+            assert!(split_dns_host_port(input).is_err(), "{input}");
+        }
+        assert!(split_dns_host_port(&"é".repeat(57)).is_ok());
+        assert!(split_dns_host_port(&"é".repeat(58)).is_err());
+    }
 
     #[test]
     fn empty_dot_host_is_rejected_like_dns() {
