@@ -78,6 +78,8 @@ client.patch(url, ...)
 | `follow_redirects` | bool | Per-request redirect policy override (`None` = client default) |
 | `stream` | bool | Return a streaming response (iterate `iter_bytes()`/`iter_text()`) |
 
+`ca_cert_file` requires certificate verification (`verify=True`).
+
 ### Cookie Management
 
 ```python
