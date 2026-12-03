@@ -2434,6 +2434,7 @@ dependencies = [
  "foldhash",
  "html2text",
  "http",
+ "idna",
  "indexmap",
  "jiter",
  "log",
