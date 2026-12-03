@@ -1003,3 +1003,20 @@ def test_invalid_dns_resolver_does_not_echo_input(resolver):
 @pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
 def test_doh_path_and_query_accept_spaces(client_type):
     client_type(dns_resolver="doh://example.test:8443/dns query?source=two words")
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+def test_proxy_setter_accepts_padded_url_like_constructor(client_type):
+    proxy = " \tlocalhost:9999 \t"
+    client = client_type()
+    client.proxy = proxy
+    assert client.proxy == client_type(proxy=proxy).proxy
+    with pytest.raises(primp.BuilderError):
+        client.proxy = " \t"
+    assert client.proxy == proxy
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+def test_builder_ignores_blank_proxy(client_type, monkeypatch):
+    monkeypatch.setenv("PRIMP_PROXY", " \t")
+    assert client_type().proxy is None

@@ -250,10 +250,14 @@ pub fn configure_client_builder(
     // Referer
     builder = builder.referer(referer.unwrap_or(true));
 
-    // Proxy - check environment variable as fallback
-    let proxy = proxy.or_else(|| std::env::var("PRIMP_PROXY").ok());
-    if let Some(ref proxy_url) = proxy {
-        builder = builder.proxy(Proxy::all(proxy_url)?);
+    // Proxy - check environment variable as fallback; empty/whitespace env is unset
+    let proxy = proxy.or_else(|| {
+        std::env::var("PRIMP_PROXY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
+    if let Some(proxy_url) = proxy.as_deref() {
+        builder = builder.proxy(Proxy::all(proxy_url.trim())?);
     }
 
     // Timeout
@@ -472,7 +476,7 @@ pub fn client_set_proxy(
     let mut c = client.write().unwrap_or_else(|e| e.into_inner());
     match proxy {
         Some(url) => {
-            let rproxy = Proxy::all(url.clone())?;
+            let rproxy = Proxy::all(url.trim())?;
             c.set_proxies(vec![rproxy]);
             Ok(Some(url))
         }
