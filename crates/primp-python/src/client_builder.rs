@@ -429,7 +429,7 @@ pub fn parse_url_or_domain(input: &str) -> Result<Url, url::ParseError> {
 
 /// Removes the COOKIE header from a HeaderMap and returns the remaining headers as IndexMap.
 pub fn headers_without_cookie(headers: &HeaderMap) -> IndexMapSSR {
-    let mut headers_map = headers.to_indexmap();
+    let mut headers_map = crate::traits::request_headers_to_indexmap(headers);
     headers_map.shift_remove("cookie");
     headers_map
 }
