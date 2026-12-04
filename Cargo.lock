@@ -2444,7 +2444,6 @@ dependencies = [
  "pyo3-async-runtimes",
  "pyo3-log",
  "pythonize",
- "rand 0.10.4",
  "serde_json",
  "tempfile",
  "tokio",

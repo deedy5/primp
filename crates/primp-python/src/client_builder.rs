@@ -15,9 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyList;
 
 use crate::error::{PrimpErrorEnum, PrimpResult};
-use crate::impersonate::{
-    IMPERSONATEOS_LIST, get_random_element, parse_impersonate, parse_impersonate_os,
-};
+use crate::impersonate::{parse_impersonate, parse_impersonate_os};
 use crate::traits::{HeaderMapExt, HeadersTraits};
 use crate::utils::load_ca_certs;
 
@@ -221,20 +219,15 @@ pub fn configure_client_builder(
     http2_only: Option<bool>,
     dns_resolvers: Vec<Arc<dyn Resolve>>,
 ) -> PrimpResult<(ClientBuilder, Option<String>)> {
-    // Impersonate
     if let Some(imp) = impersonate {
-        let imp_val = parse_impersonate(imp).map_err(|e| PrimpErrorEnum::Builder(e.to_string()))?;
-        let imp_os = if let Some(os) = impersonate_os {
-            parse_impersonate_os(os).map_err(|e| PrimpErrorEnum::Builder(e.to_string()))?
-        } else {
-            *get_random_element(IMPERSONATEOS_LIST)
-        };
-        builder = builder.impersonate_os(imp_os);
-        builder = builder.impersonate(imp_val);
-    } else if let Some(os) = impersonate_os {
-        let imp_os =
-            parse_impersonate_os(os).map_err(|e| PrimpErrorEnum::Builder(e.to_string()))?;
-        builder = builder.impersonate_os(imp_os);
+        builder = builder.impersonate(
+            parse_impersonate(imp).map_err(|e| PrimpErrorEnum::Builder(e.to_string()))?,
+        );
+    }
+    if let Some(os) = impersonate_os {
+        builder = builder.impersonate_os(
+            parse_impersonate_os(os).map_err(|e| PrimpErrorEnum::Builder(e.to_string()))?,
+        );
     }
 
     // Headers
@@ -528,7 +521,10 @@ pub fn client_set_cookies(
 mod tests {
     use std::borrow::Cow;
 
-    use super::{parse_single_resolver, split_dns_host_port};
+    use super::{
+        parse_impersonate, parse_impersonate_os, parse_single_resolver, split_dns_host_port,
+    };
+    use primp::imp::{Impersonate, ImpersonateOS};
 
     #[test]
     fn ipv6_dns_resolver_host_is_normalized() {
@@ -587,6 +583,19 @@ mod tests {
             };
             assert!(!err.to_string().contains("private-value"));
         }
+    }
+
+    #[test]
+    fn random_passes_through_to_core() {
+        assert_eq!(parse_impersonate("random").unwrap(), Impersonate::Random);
+        assert_eq!(
+            parse_impersonate_os("random").unwrap(),
+            ImpersonateOS::Random
+        );
+        assert_eq!(
+            parse_impersonate_os(" RANDOM ").unwrap(),
+            ImpersonateOS::Random
+        );
     }
 
     #[test]
