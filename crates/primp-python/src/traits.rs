@@ -2,8 +2,24 @@ use foldhash::fast::RandomState;
 
 use ::primp::header::{HeaderMap, HeaderName, HeaderValue};
 
-use crate::client_builder::IndexMapSSR;
+use crate::client_builder::{builder_error_with_source, IndexMapSSR};
 use crate::error::PrimpErrorEnum;
+
+pub(crate) fn insert_single_header(
+    headers: &mut HeaderMap,
+    name: HeaderName,
+    value: HeaderValue,
+) -> Result<(), PrimpErrorEnum> {
+    // HeaderMap::try_insert reserves for a new name before checking for a match.
+    if let Some(existing) = headers.get_mut(&name) {
+        *existing = value;
+    } else {
+        headers
+            .try_insert(name, value)
+            .map_err(builder_error_with_source)?;
+    }
+    Ok(())
+}
 
 /// Try to convert a key-value pair to header name and value.
 /// Returns an error if either conversion fails.
@@ -42,10 +58,10 @@ impl HeadersTraits for IndexMapSSR {
     }
 
     fn to_headermap(&self) -> Result<HeaderMap, PrimpErrorEnum> {
-        let mut header_map = HeaderMap::with_capacity(self.len());
+        let mut header_map = HeaderMap::new();
         for (k, v) in self.iter() {
             let (name, value) = try_make_header(k, v)?;
-            header_map.insert(name, value);
+            insert_single_header(&mut header_map, name, value)?;
         }
         Ok(header_map)
     }
@@ -86,19 +102,6 @@ impl HeadersTraits for HeaderMap {
 }
 
 /// Extension trait for inserting headers into a HeaderMap.
-pub trait HeaderMapExt {
-    /// Insert a key-value pair into the header map, returning error on invalid header.
-    fn insert_key_value(&mut self, key: String, value: String) -> Result<(), PrimpErrorEnum>;
-}
-
-impl HeaderMapExt for HeaderMap {
-    fn insert_key_value(&mut self, key: String, value: String) -> Result<(), PrimpErrorEnum> {
-        let (name, value) = try_make_header(&key, &value)?;
-        self.insert(name, value);
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::HeadersTraits;

@@ -1034,3 +1034,58 @@ def test_builder_ignores_blank_proxy(client_type, monkeypatch):
 def test_ca_file_conflicts_with_disabled_verification(client_type, tmp_path):
     with pytest.raises(primp.BuilderError, match="ca_cert_file cannot be used with verify=False"):
         client_type(verify=False, ca_cert_file=str(tmp_path / "unused.pem"))
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+def test_invalid_header_update_preserves_previous_headers(client_type):
+    client = client_type(headers={"x-keep": "original"})
+    previous = client.headers
+    invalid = {"x-keep": "changed", "x-invalid": "bad\nvalue"}
+
+    with pytest.raises(primp.BuilderError):
+        client.headers = invalid
+    assert client.headers == previous
+
+    with pytest.raises(primp.BuilderError):
+        client.headers_update(invalid)
+    assert client.headers == previous
+
+
+def test_header_setter_folds_case_before_checking_capacity():
+    client = primp.Client()
+    name = "abcdefghijklmnop"
+    variants = {
+        "".join(
+            char.upper() if mask & (1 << bit) else char for bit, char in enumerate(name)
+        ): str(mask)
+        for mask in range(33_000)
+    }
+    client.headers = variants
+    assert client.headers == {name: "32999"}
+
+
+def test_header_update_over_capacity_preserves_previous_headers():
+    client = primp.Client()
+    client.headers = {f"x-first-{i}": "original" for i in range(20_000)}
+    previous = client.headers
+    update = {f"x-second-{i}": "new" for i in range(20_000)}
+    with pytest.raises(primp.BuilderError):
+        client.headers_update(update)
+    assert client.headers == previous
+
+
+def test_header_setter_over_capacity_preserves_previous_headers():
+    client = primp.Client(headers={"x-keep": "original"})
+    previous = client.headers
+    with pytest.raises(primp.BuilderError):
+        client.headers = {f"x-header-{i}": "value" for i in range(33_000)}
+    assert client.headers == previous
+
+
+def test_header_update_can_replace_headers_at_capacity():
+    client = primp.Client()
+    # http::HeaderMap allows 24,576 distinct names at its maximum capacity.
+    client.headers = {f"x-header-{i}": "original" for i in range(24_576)}
+    client.headers_update({"X-Header-0": "replaced"})
+    assert len(client.headers) == 24_576
+    assert client.headers["x-header-0"] == "replaced"
