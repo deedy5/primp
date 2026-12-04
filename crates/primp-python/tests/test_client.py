@@ -1089,3 +1089,11 @@ def test_header_update_can_replace_headers_at_capacity():
     client.headers_update({"X-Header-0": "replaced"})
     assert len(client.headers) == 24_576
     assert client.headers["x-header-0"] == "replaced"
+
+
+@pytest.mark.parametrize("value", ["café", "你好"])
+def test_request_header_strings_use_utf8(test_server, value):
+    client = primp.Client(headers={"x-test": value})
+    assert client.headers["x-test"] == value
+    response = client.get(f"{test_server}/headers")
+    assert response.json()["headers"]["x-test"].encode("latin-1") == value.encode("utf-8")

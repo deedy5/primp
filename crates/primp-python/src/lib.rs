@@ -84,11 +84,14 @@ pub struct Client {
 pub fn extract_cookies_to_indexmap(headers: &http::HeaderMap) -> IndexMapSSR {
     let mut cookie_map = IndexMapSSR::default();
     for cookie_header in headers.get_all(http::header::SET_COOKIE).iter() {
-        if let Ok(cookie_str) = cookie_header.to_str() {
-            if let Some((name, rest)) = cookie_str.split_once('=') {
-                let value = rest.split(';').next().unwrap_or("").trim();
-                cookie_map.insert(name.trim().to_string(), value.to_string());
-            }
+        let cookie_str = traits::header_value_to_string(cookie_header);
+        let pair = cookie_str.split(';').next().unwrap_or_default();
+        if let Some((name, value)) = pair.split_once('=') {
+            let value = value.trim_matches([' ', '\t']);
+            cookie_map.insert(
+                name.trim_matches([' ', '\t']).to_string(),
+                value.to_string(),
+            );
         }
     }
     cookie_map
