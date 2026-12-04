@@ -16,7 +16,7 @@ use pyo3::types::PyList;
 
 use crate::error::{PrimpErrorEnum, PrimpResult};
 use crate::impersonate::{parse_impersonate, parse_impersonate_os};
-use crate::traits::{HeaderMapExt, HeadersTraits};
+use crate::traits::{insert_single_header, HeadersTraits};
 use crate::utils::load_ca_certs;
 
 /// Type alias for IndexMap with String keys and values.
@@ -443,14 +443,11 @@ pub fn client_set_headers(
     client: &Arc<RwLock<PrimpClient>>,
     new_headers: Option<IndexMapSSR>,
 ) -> PrimpResult<()> {
+    let new_map = new_headers
+        .map(|headers| headers.to_headermap())
+        .transpose()?;
     let mut c = client.write().unwrap_or_else(|e| e.into_inner());
-    let headers = c.headers_mut();
-    headers.clear();
-    if let Some(new_headers) = new_headers {
-        for (k, v) in new_headers {
-            headers.insert_key_value(k, v)?;
-        }
-    }
+    *c.headers_mut() = new_map.unwrap_or_default();
     Ok(())
 }
 
@@ -458,13 +455,19 @@ pub fn client_headers_update(
     client: &Arc<RwLock<PrimpClient>>,
     new_headers: Option<IndexMapSSR>,
 ) -> PrimpResult<()> {
-    let mut c = client.write().unwrap_or_else(|e| e.into_inner());
-    let headers = c.headers_mut();
-    if let Some(new_headers) = new_headers {
-        for (k, v) in new_headers {
-            headers.insert_key_value(k, v)?;
-        }
+    let Some(new_headers) = new_headers else {
+        return Ok(());
+    };
+    let new_map = new_headers.to_headermap()?;
+    if new_map.is_empty() {
+        return Ok(());
     }
+    let mut c = client.write().unwrap_or_else(|e| e.into_inner());
+    let mut merged = c.headers().clone();
+    for (name, value) in &new_map {
+        insert_single_header(&mut merged, name.clone(), value.clone())?;
+    }
+    *c.headers_mut() = merged;
     Ok(())
 }
 
