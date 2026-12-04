@@ -36,7 +36,6 @@ serde_json = "1.0.149"
 jiter = { version = "0.19", features = ["python"] }
 http = "1.4"
 mime = "0.3.17"
-rand = "0.10"
 url = "2.5"
 idna = "1.1"
 
