@@ -366,18 +366,16 @@ pub fn validate_cookie_pair(key: &str, value: &str) -> PrimpResult<()> {
 }
 
 /// Converts an IndexMap of cookies to HeaderValue for setting cookies.
-pub fn cookies_to_header_values(cookies: &IndexMapSSR) -> Vec<HeaderValue> {
+pub fn cookies_to_header_values(cookies: &IndexMapSSR) -> PrimpResult<Vec<HeaderValue>> {
     let mut result = Vec::with_capacity(cookies.len());
     for (key, value) in cookies {
-        let mut s = String::with_capacity(key.len() + 1 + value.len());
-        s.push_str(key);
-        s.push('=');
-        s.push_str(value);
-        if let Ok(header) = HeaderValue::from_str(&s) {
-            result.push(header);
-        }
+        validate_cookie_pair(key, value)?;
+        let pair = format!("{key}={value}");
+        let header =
+            HeaderValue::from_bytes(pair.as_bytes()).map_err(PrimpErrorEnum::HttpHeaderInvalid)?;
+        result.push(header);
     }
-    result
+    Ok(result)
 }
 
 /// Build the one-shot `Cookie` header for a request (Python `cookies=`
@@ -386,39 +384,22 @@ pub fn cookies_to_header_values(cookies: &IndexMapSSR) -> Vec<HeaderValue> {
 /// Client-level cookies are first persisted to the store so they last across
 /// requests; the JAR itself is merged by the core cookie service on every
 /// request hop (fresh per redirect), with these one-shots taking precedence
-/// over same-named jar cookies. An invalid `k=v` pair is skipped rather than
-/// dropping the whole header.
+/// over same-named jar cookies. Validate request input before updating the jar.
 pub fn build_request_cookie_header(
     client: &PrimpClient,
     url: &Url,
     client_cookies: Option<&IndexMapSSR>,
     request_cookies: Option<&IndexMapSSR>,
-) -> PrimpResult<Option<String>> {
-    if let Some(cookies) = request_cookies {
-        for (key, value) in cookies {
-            validate_cookie_pair(key, value)?;
-        }
-    }
-    // 1. Push client-level cookies to the persistent store so they persist
-    //    across requests (matching old behavior and `requests`/`httpx`).
+) -> PrimpResult<Option<HeaderValue>> {
+    let stored = client_cookies.map(cookies_to_header_values).transpose()?;
+    let mut merged = IndexMap::with_hasher(RandomState::default());
     if let Some(cookies) = client_cookies {
-        if !cookies.is_empty() {
-            let header_values = cookies_to_header_values(cookies);
-            client.set_cookies(url, header_values);
-        }
-    }
-
-    // 2. Merge: client cookies are the base, request cookies override them
-    //    (both one-shot — never stored into the jar).
-    let mut merged = IndexMapSSR::default();
-    if let Some(cookies) = client_cookies {
-        for (k, v) in cookies {
-            merged.insert(k.clone(), v.clone());
-        }
+        merged.extend(cookies);
     }
     if let Some(cookies) = request_cookies {
         for (k, v) in cookies {
-            merged.insert(k.clone(), v.clone());
+            validate_cookie_pair(k, v)?;
+            merged.insert(k, v);
         }
     }
 
@@ -427,23 +408,20 @@ pub fn build_request_cookie_header(
     }
 
     let mut header = String::new();
-    for (k, v) in &merged {
-        let mut pair = String::with_capacity(k.len() + 1 + v.len());
-        pair.push_str(k);
-        pair.push('=');
-        pair.push_str(v);
-        // Skip only the invalid pair instead of dropping the whole header
-        // (a control character in one cookie value must not kill the rest).
-        if HeaderValue::from_str(&pair).is_err() {
-            continue;
-        }
+    for (k, v) in merged {
         if !header.is_empty() {
             header.push_str("; ");
         }
-        header.push_str(&pair);
+        header.push_str(k);
+        header.push('=');
+        header.push_str(v);
     }
-
-    Ok((!header.is_empty()).then_some(header))
+    let header =
+        HeaderValue::from_bytes(header.as_bytes()).map_err(PrimpErrorEnum::HttpHeaderInvalid)?;
+    if let Some(stored) = stored.filter(|values| !values.is_empty()) {
+        client.set_cookies(url, stored);
+    }
+    Ok(Some(header))
 }
 
 /// Parse a string as a URL, or treat a bare domain as `https://{domain}/`.
@@ -572,7 +550,7 @@ pub fn client_get_cookies(
     let Some(cookie) = c.get_cookies(&parsed) else {
         return Ok(IndexMapSSR::default());
     };
-    let cookie_str = cookie.to_str()?;
+    let cookie_str = std::str::from_utf8(cookie.as_bytes()).map_err(|error| builder_error_with_source(error))?;
     Ok(parse_cookies_from_header(cookie_str))
 }
 
@@ -585,10 +563,7 @@ pub fn client_set_cookies(
         return Ok(());
     };
     let parsed = parse_url_or_domain(url).map_err(|e| PrimpErrorEnum::InvalidURL(e.to_string()))?;
-    for (key, value) in &cookies {
-        validate_cookie_pair(key, value)?;
-    }
-    let header_values = cookies_to_header_values(&cookies);
+    let header_values = cookies_to_header_values(&cookies)?;
     let c = client.read().unwrap_or_else(|e| e.into_inner());
     c.set_cookies(&parsed, header_values);
     Ok(())

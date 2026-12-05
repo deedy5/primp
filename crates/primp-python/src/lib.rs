@@ -289,7 +289,7 @@ impl Client {
         // into a one-shot `Cookie` header so they don't leak into the store
         // (matches `requests`/`httpx`). The jar itself is merged per hop by
         // the core cookie service, so redirect chains get fresh Set-Cookies.
-        let request_cookie_header: Option<String> = {
+        let request_cookie_header = {
             let url_parsed = Url::parse(&resolved_url).map_err(Into::<PrimpErrorEnum>::into)?;
             let client_guard = client.read().unwrap_or_else(|e| e.into_inner());
             build_request_cookie_header(
@@ -335,16 +335,8 @@ impl Client {
 
             // Set the one-shot Cookie header (jar is merged per hop by the
             // core cookie service; see `OneShotCookies` request config).
-            if let Some(cookie_str) = request_cookie_header {
-                match http::HeaderValue::from_str(&cookie_str) {
-                    Ok(hv) => {
-                        request_builder = request_builder.header(http::header::COOKIE, hv.clone());
-                        request_builder = request_builder.one_shot_cookies(hv);
-                    }
-                    Err(e) => {
-                        tracing::warn!("primp: invalid characters in cookie header, skipping: {e}");
-                    }
-                }
+            if let Some(hv) = request_cookie_header {
+                request_builder = request_builder.one_shot_cookies(hv);
             }
 
             // Headers
