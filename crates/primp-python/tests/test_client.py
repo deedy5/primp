@@ -454,6 +454,70 @@ class TestClientCookies:
         
         assert response.status_code == 200
 
+    @pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+    @pytest.mark.parametrize("authority", [
+        "example.test:8443", "localhost:8443", "intranet:8443", "[::1]:8443",
+        r"intranet:8443\path",
+    ])
+    def test_cookie_methods_accept_bare_authority_with_port(self, client_type, authority) -> None:
+        client = client_type()
+        client.set_cookies(authority, {"test_cookie": "stored"})
+        assert client.get_cookies(authority) == {"test_cookie": "stored"}
+
+    @pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+    def test_cookie_methods_accept_url_in_bare_domain_query(self, client_type) -> None:
+        client = client_type()
+        url = "example.test/path?next=https://other.test/"
+        client.set_cookies(url, {"test_cookie": "stored"})
+        assert client.get_cookies(f"https://{url}") == {"test_cookie": "stored"}
+
+    @pytest.mark.parametrize("url, error", [
+        ("ftp://example.test:8443", "unsupported URL scheme"),
+        ("tel:abc", "unsupported URL scheme"),
+        ("https://", "empty host"),
+        ("http:", "empty host"),
+        ("https:/", "empty host"),
+        ("https:/example.test", "empty host"),
+        ("https:///example.test", "empty host"),
+        ("https://\t/example.test", "empty host"),
+        ("ftp://", "empty host"),
+    ])
+    def test_cookie_methods_reject_invalid_urls(self, url, error) -> None:
+        client = primp.Client()
+        with pytest.raises(primp.BuilderError, match=error):
+            client.get_cookies(url)
+        with pytest.raises(primp.BuilderError, match=error):
+            client.set_cookies(url, {"test_cookie": "rejected"})
+        assert client.get_cookies("https://example.test/") == {}
+
+    @pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+    @pytest.mark.parametrize("url", ["", " \t", "/example.test", r"\example.test", " \t/example.test"])
+    def test_cookie_methods_reject_empty_bare_authority(self, client_type, url) -> None:
+        client = client_type()
+        valid_url = "https://example.test/"
+        client.set_cookies(valid_url, {"test_cookie": "stored"})
+        with pytest.raises(primp.BuilderError, match="empty host"):
+            client.get_cookies(url)
+        with pytest.raises(primp.BuilderError, match="empty host"):
+            client.set_cookies(url, {"test_cookie": "rejected", "new_cookie": "rejected"})
+        assert client.get_cookies(valid_url) == {"test_cookie": "stored"}
+
+
+    @pytest.mark.parametrize("name", ['bad:name', 'bad/name', 'bad"name', 'café'])
+    def test_cookie_names_must_be_http_tokens(self, name) -> None:
+        client = primp.Client()
+        with pytest.raises(primp.BuilderError, match="invalid cookie name"):
+            client.set_cookies("example.test", {"valid": "untouched", name: "value"})
+        assert client.get_cookies("example.test") == {}
+
+
+    def test_invalid_request_cookie_leaves_jar_unchanged(self, test_server: str) -> None:
+        client = primp.Client(cookies={"configured": "value"})
+        with pytest.raises(primp.BuilderError) as exc:
+            client.get(test_server, cookies={"request": "private-value "})
+        assert "private-value" not in str(exc.value)
+        assert client.get_cookies(test_server) == {}
+
 
 class TestClientContextManager:
     """Tests for Client context manager support."""

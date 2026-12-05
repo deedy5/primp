@@ -100,6 +100,7 @@ impl AsyncClient {
                 https_only,
                 http2_only,
                 dns_resolvers,
+            cookies.as_ref(),
             )?;
 
             let client = Arc::new(RwLock::new(client_builder.build()?));
@@ -221,6 +222,8 @@ impl AsyncClient {
         let auth = auth.or(self.auth.clone());
         let auth_bearer = auth_bearer.or(self.auth_bearer.clone());
 
+        let headers = headers.map(|headers| headers.to_headermap()).transpose()?;
+
         // Cookies: client-level persist in the store; per-request are merged
         // into a one-shot `Cookie` header so they don't leak into the store
         // (matches `requests`/`httpx`). The jar itself is merged per hop by
@@ -233,7 +236,7 @@ impl AsyncClient {
                 &url_parsed,
                 self.cookies.as_ref(),
                 cookies.as_ref(),
-            )
+            )?
         };
 
         // Clone the client before entering the async block so the future is
@@ -290,7 +293,7 @@ impl AsyncClient {
 
             // Headers
             if let Some(headers) = headers {
-                request_builder = request_builder.headers(headers.to_headermap()?);
+                request_builder = request_builder.headers(headers);
             }
 
             // Body: one winner per requests/httpx priority.

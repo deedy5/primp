@@ -82,6 +82,8 @@ client.patch(url, ...)
 
 ### Cookie Management
 
+Cookie methods accept HTTP(S) URLs or bare hosts with optional ports. Bare hosts default to HTTPS.
+
 ```python
 client.set_cookies(url="https://example.com", cookies={"name": "value"})
 cookies = client.get_cookies(url="https://example.com")

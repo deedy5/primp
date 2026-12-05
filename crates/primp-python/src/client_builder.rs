@@ -16,7 +16,7 @@ use pyo3::types::PyList;
 
 use crate::error::{PrimpErrorEnum, PrimpResult};
 use crate::impersonate::{parse_impersonate, parse_impersonate_os};
-use crate::traits::{insert_single_header, HeadersTraits};
+use crate::traits::{HeadersTraits, insert_single_header};
 use crate::utils::load_ca_certs;
 
 /// Type alias for IndexMap with String keys and values.
@@ -218,7 +218,13 @@ pub fn configure_client_builder(
     https_only: Option<bool>,
     http2_only: Option<bool>,
     dns_resolvers: Vec<Arc<dyn Resolve>>,
+    client_cookies: Option<&IndexMapSSR>,
 ) -> PrimpResult<(ClientBuilder, Option<String>)> {
+    if let Some(cookies) = client_cookies {
+        for (k, v) in cookies {
+            validate_cookie_pair(k, v)?;
+        }
+    }
     if let Some(imp) = impersonate {
         builder = builder.impersonate(
             parse_impersonate(imp).map_err(|e| PrimpErrorEnum::Builder(e.to_string()))?,
@@ -336,6 +342,29 @@ pub fn parse_cookies_from_header(cookie_str: &str) -> IndexMapSSR {
     cookie_map
 }
 
+pub fn validate_cookie_pair(key: &str, value: &str) -> PrimpResult<()> {
+    let invalid_name = key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+    if invalid_name {
+        return Err(PrimpErrorEnum::Builder(format!(
+            "invalid cookie name: {:?}",
+            key
+        )));
+    }
+    let invalid_value = value != value.trim()
+        || value
+            .chars()
+            .any(|c| (c as u32) < 0x20 || c as u32 == 0x7F || c == ';');
+    if invalid_value {
+        return Err(PrimpErrorEnum::Builder(format!(
+            "invalid cookie value for {key:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Converts an IndexMap of cookies to HeaderValue for setting cookies.
 pub fn cookies_to_header_values(cookies: &IndexMapSSR) -> Vec<HeaderValue> {
     let mut result = Vec::with_capacity(cookies.len());
@@ -364,7 +393,12 @@ pub fn build_request_cookie_header(
     url: &Url,
     client_cookies: Option<&IndexMapSSR>,
     request_cookies: Option<&IndexMapSSR>,
-) -> Option<String> {
+) -> PrimpResult<Option<String>> {
+    if let Some(cookies) = request_cookies {
+        for (key, value) in cookies {
+            validate_cookie_pair(key, value)?;
+        }
+    }
     // 1. Push client-level cookies to the persistent store so they persist
     //    across requests (matching old behavior and `requests`/`httpx`).
     if let Some(cookies) = client_cookies {
@@ -389,7 +423,7 @@ pub fn build_request_cookie_header(
     }
 
     if merged.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let mut header = String::new();
@@ -409,22 +443,59 @@ pub fn build_request_cookie_header(
         header.push_str(&pair);
     }
 
-    if header.is_empty() {
-        None
-    } else {
-        Some(header)
-    }
+    Ok((!header.is_empty()).then_some(header))
 }
 
 /// Parse a string as a URL, or treat a bare domain as `https://{domain}/`.
-pub fn parse_url_or_domain(input: &str) -> Result<Url, url::ParseError> {
-    if let Ok(url) = Url::parse(input) {
-        if url.scheme() == "http" || url.scheme() == "https" {
-            return Ok(url);
+pub fn parse_url_or_domain(input: &str) -> Result<Url, UrlOrDomainError> {
+    let input = input.trim_matches(|c| c <= ' ');
+    let (prefix, suffix) = input.split_once(':').unwrap_or(("", ""));
+    let explicit_http = prefix.eq_ignore_ascii_case("http") || prefix.eq_ignore_ascii_case("https");
+    let authority = input.split(['/', '\\', '?', '#']).next().unwrap_or(input);
+    if authority.trim().is_empty() {
+        return Err(UrlOrDomainError::Parse(url::ParseError::EmptyHost));
+    }
+    let bare_port = authority.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+    });
+    if bare_port && !explicit_http {
+        return Url::parse(&format!("https://{input}")).map_err(UrlOrDomainError::Parse);
+    }
+    let url = match Url::parse(input) {
+        Err(url::ParseError::RelativeUrlWithoutBase) if !explicit_http => {
+            return Url::parse(&format!("https://{input}")).map_err(UrlOrDomainError::Parse);
+        }
+        result => result.map_err(UrlOrDomainError::Parse)?,
+    };
+    match url.scheme() {
+        "http" | "https" => {
+            // The URL parser repairs missing slashes or skips extra ones for HTTP(S).
+            let authority = suffix
+                .strip_prefix("//")
+                .and_then(|rest| rest.split(['/', '\\', '?', '#']).next());
+            if !explicit_http || authority.is_none_or(|host| host.trim().is_empty()) {
+                return Err(UrlOrDomainError::Parse(url::ParseError::EmptyHost));
+            }
+            Ok(url)
+        }
+        scheme => Err(UrlOrDomainError::UnsupportedScheme(scheme.to_owned())),
+    }
+}
+
+pub enum UrlOrDomainError {
+    Parse(url::ParseError),
+    UnsupportedScheme(String),
+}
+
+impl std::fmt::Display for UrlOrDomainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(e) => write!(f, "{e}"),
+            Self::UnsupportedScheme(s) => {
+                write!(f, "unsupported URL scheme: {s} (expected http or https)")
+            }
         }
     }
-    // Treat as domain: prepend https://
-    Url::parse(&format!("https://{}/", input.trim_end_matches('/')))
 }
 
 /// Removes the COOKIE header from a HeaderMap and returns the remaining headers as IndexMap.
@@ -514,6 +585,9 @@ pub fn client_set_cookies(
         return Ok(());
     };
     let parsed = parse_url_or_domain(url).map_err(|e| PrimpErrorEnum::InvalidURL(e.to_string()))?;
+    for (key, value) in &cookies {
+        validate_cookie_pair(key, value)?;
+    }
     let header_values = cookies_to_header_values(&cookies);
     let c = client.read().unwrap_or_else(|e| e.into_inner());
     c.set_cookies(&parsed, header_values);
