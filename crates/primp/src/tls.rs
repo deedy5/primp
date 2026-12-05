@@ -271,6 +271,11 @@ impl Identity {
                     )))
                 })?
             {
+                if data.is_empty() {
+                    return Err(crate::error::builder(TLSError::General(String::from(
+                        "Invalid identity PEM file: empty section",
+                    ))));
+                }
                 match kind {
                     SectionKind::Certificate => certs.push(data.into()),
                     SectionKind::PrivateKey => sk.push(PrivateKeyDer::Pkcs8(data.into())),
@@ -677,14 +682,42 @@ mod tests {
         Identity::from_pem(b"not pem").unwrap_err();
     }
 
+
     #[test]
-    fn identity_from_pem_pkcs1_key() {
-        let pem = b"-----BEGIN CERTIFICATE-----\n\
+    fn identity_from_pem_empty_sections_rejected() {
+        let empty_cert = b"-----BEGIN CERTIFICATE-----\n\
+            -----END CERTIFICATE-----\n\
+            -----BEGIN RSA PRIVATE KEY-----\n\
+            MIIBOgIBAAJBAK\n\
+            -----END RSA PRIVATE KEY-----\n";
+        assert!(Identity::from_pem(empty_cert).is_err());
+
+        let empty_key = b"-----BEGIN CERTIFICATE-----\n\
+            MIIBtjCCAVugAwIBAgITBmyf1XSXNmY/Owua2eiedgPySjAKBggqhkjOPQQDAjA5\n\
             -----END CERTIFICATE-----\n\
             -----BEGIN RSA PRIVATE KEY-----\n\
             -----END RSA PRIVATE KEY-----\n";
+        assert!(Identity::from_pem(empty_key).is_err());
+    }
 
-        Identity::from_pem(pem).unwrap();
+    #[test]
+    fn identity_from_pem_valid_sections_accepted() {
+        const PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBczCCARmgAwIBAgIUK07VPLl7ynw8Bcx6AQHuJkjqp2wwCgYIKoZIzj0EAwIw\n\
+DzENMAsGA1UEAwwEdGVzdDAeFw0yNjA3MTQwODUxNDZaFw0zNjA3MTEwODUxNDZa\n\
+MA8xDTALBgNVBAMMBHRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATzwvAt\n\
+9EdlZSEr2Rog6m66wmdniAyboY2cklEMr3rB2d4zBYoOXv2WkHe8yOWAcGrC1k5u\n\
++dVK96bQB9EvsTMco1MwUTAdBgNVHQ4EFgQUeyiysfgXNI7leajiMRbrSLTkjeEw\n\
+HwYDVR0jBBgwFoAUeyiysfgXNI7leajiMRbrSLTkjeEwDwYDVR0TAQH/BAUwAwEB\n\
+/zAKBggqhkjOPQQDAgNIADBFAiBoiO/P2xu1DTMMnKrfB0sx8z9Za3jJkaNB2aHX\n\
+GBdcpAIhALMXjzfzjdC9ih+UdGKcpiuAqeJmQ9zeBZpGjyJCavB1\n\
+-----END CERTIFICATE-----\n\
+-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgmNUWBOYwsZssv12q\n\
+tBIyiLW0W+8v9ZahMscX84+rLVehRANCAATzwvAt9EdlZSEr2Rog6m66wmdniAyboY2cklEMr3rB2d4zBYoOXv2WkHe8yOWAcGrC1k5u\n\
++dVK96bQB9EvsTMc\n\
+-----END PRIVATE KEY-----\n";
+        assert!(Identity::from_pem(PEM.as_bytes()).is_ok());
     }
 
     #[test]
