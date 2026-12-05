@@ -518,6 +518,13 @@ class TestClientCookies:
         assert "private-value" not in str(exc.value)
         assert client.get_cookies(test_server) == {}
 
+    def test_structured_cookie_round_trips_utf8(self, test_server: str) -> None:
+        client = primp.Client()
+        client.set_cookies(test_server, {"city": "Zürich"})
+        assert client.get_cookies(test_server) == {"city": "Zürich"}
+        echoed = client.get(f"{test_server}/cookies").json()["cookies"]["city"]
+        assert echoed.encode("latin-1") == "Zürich".encode()
+
 
 class TestClientContextManager:
     """Tests for Client context manager support."""

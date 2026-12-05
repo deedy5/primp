@@ -187,7 +187,7 @@ impl CookieStore for Jar {
             .get_request_values(url)
         {
             let part = format!("{name}={value}");
-            if HeaderValue::from_str(&part).is_ok() {
+            if HeaderValue::from_bytes(part.as_bytes()).is_ok() {
                 valid_parts.push(part);
             } else {
                 // `debug!`, not `warn!`: this fires per request for
