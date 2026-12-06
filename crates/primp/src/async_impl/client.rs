@@ -590,6 +590,7 @@ impl ClientBuilder {
                  certs_verification: bool,
                  hostname_verification: bool,
                  tls_certs_only: bool,
+                 crls: &[CertificateRevocationList],
                  root_certs: &[Certificate]| {
                     let mut transport_config = TransportConfig::default();
 
@@ -633,6 +634,11 @@ impl ClientBuilder {
                         });
                     let signature_algorithms = provider.signature_verification_algorithms;
 
+                    let tls_builder =
+                        quinn::rustls::ClientConfig::builder_with_provider(provider.clone())
+                            .with_safe_default_protocol_versions()
+                            .map_err(|_| error::builder("invalid TLS versions"))?;
+
                     let roots = || -> crate::Result<quinn::rustls::RootCertStore> {
                         let mut roots = quinn::rustls::RootCertStore::empty();
                         if !tls_certs_only {
@@ -657,40 +663,36 @@ impl ClientBuilder {
                     // QUIC connection negotiates HTTP/3. The config is then
                     // wrapped into a `QuicClientConfig` and handed to the quinn
                     // transport.
-                    let mut tls_config = if !certs_verification {
-                        // Mirror `danger_accept_invalid_certs()` on the TCP/TLS
-                        // path: skip certificate and signature verification.
-                        quinn::rustls::ClientConfig::builder()
+                    let cert_builder = if !certs_verification {
+                        tls_builder
                             .dangerous()
                             .with_custom_certificate_verifier(Arc::new(QuinnNoVerifier::new(
                                 signature_algorithms,
                             )))
-                            .with_no_client_auth()
                     } else if !hostname_verification {
-                        // Mirror `danger_accept_invalid_hostnames()` on the
-                        // TCP/TLS path: verify the certificate chain but skip
-                        // the hostname check. Uses only the user-provided root
-                        // certs, matching the TCP/TLS path's `IgnoreHostname`.
-                        quinn::rustls::ClientConfig::builder()
+                        tls_builder
                             .dangerous()
                             .with_custom_certificate_verifier(Arc::new(QuinnIgnoreHostname::new(
                                 roots()?,
                                 signature_algorithms,
                             )))
-                            .with_no_client_auth()
-                    } else if tls_certs_only {
-                        // Only trust the user-provided root certs, ignoring the
-                        // system + webpki stores.
-                        quinn::rustls::ClientConfig::builder()
-                            .with_root_certificates(Arc::new(roots()?))
-                            .with_no_client_auth()
+                    } else if crls.is_empty() {
+                        tls_builder.with_root_certificates(roots()?)
                     } else {
-                        // Full chain + hostname verification against the default
-                        // root store.
-                        quinn::rustls::ClientConfig::builder()
-                            .with_root_certificates(Arc::new(roots()?))
-                            .with_no_client_auth()
+                        let crl_ders: Vec<_> = crls
+                            .iter()
+                            .map(|c| c.as_rustls_crl().to_vec().into())
+                            .collect();
+                        let v = quinn::rustls::client::WebPkiServerVerifier::builder_with_provider(
+                            Arc::new(roots()?),
+                            provider.clone(),
+                        )
+                        .with_crls(crl_ders)
+                        .build()
+                        .map_err(|_| error::builder("invalid TLS verification settings"))?;
+                        tls_builder.with_webpki_verifier(v)
                     };
+                    let mut tls_config = cert_builder.with_no_client_auth();
                     tls_config.alpn_protocols = vec![b"h3".into()];
 
                     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
@@ -737,6 +739,7 @@ impl ClientBuilder {
                             config.certs_verification,
                             config.hostname_verification,
                             config.tls_certs_only,
+                            &config.crls,
                             &config.root_certs,
                         )?;
                     }
@@ -956,6 +959,7 @@ impl ClientBuilder {
                             config.certs_verification,
                             config.hostname_verification,
                             config.tls_certs_only,
+                            &config.crls,
                             &config.root_certs,
                         )?;
                     }
