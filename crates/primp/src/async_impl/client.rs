@@ -9,19 +9,21 @@ use std::{fmt, str};
 
 use foldhash::{HashMap, HashMapExt};
 
+use super::Body;
 use super::request::{Request, RequestBuilder};
 use super::response::Response;
-use super::Body;
-use crate::async_impl::h1_client::{build_legacy_http1_client, Http1Pool, LegacyClientSettings};
+use crate::Certificate;
+use crate::Identity;
+use crate::async_impl::h1_client::{Http1Pool, LegacyClientSettings, build_legacy_http1_client};
+use crate::async_impl::h2_client::Pool;
 use crate::async_impl::h2_client::connect::{H2ClientConfig, H2Connector};
 use crate::async_impl::h2_client::pool::DEFAULT_H2_MAX_CONCURRENT_STREAMS;
-use crate::async_impl::h2_client::Pool;
+#[cfg(feature = "http3")]
+use crate::async_impl::h3_client::H3Client;
 #[cfg(feature = "http3")]
 use crate::async_impl::h3_client::connect::{
     H3ClientConfig, H3Connector, QuinnIgnoreHostname, QuinnNoVerifier,
 };
-#[cfg(feature = "http3")]
-use crate::async_impl::h3_client::H3Client;
 use crate::async_impl::negotiate::NegotiatingConnection;
 use crate::async_impl::range_guard::{self, RangeGuard};
 use crate::config::{ReadTimeout, RequestConfig, TotalTimeout};
@@ -30,8 +32,8 @@ use crate::connect::uds::UnixSocketProvider;
 #[cfg(target_os = "windows")]
 use crate::connect::windows_named_pipe::WindowsNamedPipeProvider;
 use crate::connect::{
-    sealed::{Conn, Unnameable},
     BoxedConnectorLayer, BoxedConnectorService, ConnectorBuilder,
+    sealed::{Conn, Unnameable},
 };
 #[cfg(feature = "cookies")]
 use crate::cookie;
@@ -39,22 +41,20 @@ use crate::cookie;
 use crate::cookie::service::CookieService;
 #[cfg(feature = "hickory-dns")]
 use crate::dns::hickory::HickoryDnsResolver;
-use crate::dns::{gai::GaiResolver, DnsResolverWithOverrides, DynResolver, Resolve};
+use crate::dns::{DnsResolverWithOverrides, DynResolver, Resolve, gai::GaiResolver};
 use crate::error::{self, BoxError};
 use crate::into_url::try_uri;
 use crate::proxy::Matcher as ProxyMatcher;
 use crate::redirect::{self, TowerRedirectPolicy};
 use crate::tls::CertificateRevocationList;
 use crate::tls::{self, TlsBackend};
-use crate::Certificate;
-use crate::Identity;
 use crate::{IntoUrl, Method, Proxy, Url};
 #[cfg(feature = "http3")]
 use quinn::rustls::pki_types::CertificateDer;
 
-use http::header::{Entry, HeaderMap, HeaderValue, ACCEPT, PROXY_AUTHORIZATION, USER_AGENT};
-use http::uri::Scheme;
 use http::Uri;
+use http::header::{ACCEPT, Entry, HeaderMap, HeaderValue, PROXY_AUTHORIZATION, USER_AGENT};
+use http::uri::Scheme;
 use hyper_util::client::legacy::connect::HttpConnector;
 use pin_project_lite::pin_project;
 #[cfg(feature = "http3")]
@@ -622,34 +622,14 @@ impl ClientBuilder {
                         });
                     let signature_algorithms = provider.signature_verification_algorithms;
 
-                    // Build a QUIC/rustls root store containing only the
-                    // user-provided `root_certs` (no webpki-roots, no native
-                    // store). Used when hostname verification is disabled or
-                    // `tls_certs_only()` is set, mirroring the TCP/TLS path's
-                    // `rustls_store()`.
-                    let custom_roots = || -> crate::Result<quinn::rustls::RootCertStore> {
+                    let roots = || -> crate::Result<quinn::rustls::RootCertStore> {
                         let mut roots = quinn::rustls::RootCertStore::empty();
-                        for cert in root_certs {
-                            for der in cert.as_der_many()? {
-                                roots
-                                    .add(CertificateDer::from(der))
-                                    .map_err(|e| error::builder(e.to_string()))?;
+                        if !tls_certs_only {
+                            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                            let native = rustls_native_certs::load_native_certs();
+                            for err in &native.errors {
+                                log::warn!("failed to load native root certificate: {err}");
                             }
-                        }
-                        Ok(roots)
-                    };
-
-                    // Build a QUIC/rustls root store with webpki-roots plus the
-                    // native OS root CAs, then any user-provided root certs.
-                    // Mirrors `default_root_store()` used by the TCP/TLS path.
-                    let default_roots = || -> crate::Result<quinn::rustls::RootCertStore> {
-                        let mut roots = quinn::rustls::RootCertStore::empty();
-                        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                        let native = rustls_native_certs::load_native_certs();
-                        for err in &native.errors {
-                            log::warn!("failed to load native root certificate: {err}");
-                        }
-                        if !native.certs.is_empty() {
                             roots.add_parsable_certificates(native.certs);
                         }
                         for cert in root_certs {
@@ -683,7 +663,7 @@ impl ClientBuilder {
                         quinn::rustls::ClientConfig::builder()
                             .dangerous()
                             .with_custom_certificate_verifier(Arc::new(QuinnIgnoreHostname::new(
-                                custom_roots()?,
+                                roots()?,
                                 signature_algorithms,
                             )))
                             .with_no_client_auth()
@@ -691,13 +671,13 @@ impl ClientBuilder {
                         // Only trust the user-provided root certs, ignoring the
                         // system + webpki stores.
                         quinn::rustls::ClientConfig::builder()
-                            .with_root_certificates(Arc::new(custom_roots()?))
+                            .with_root_certificates(Arc::new(roots()?))
                             .with_no_client_auth()
                     } else {
                         // Full chain + hostname verification against the default
                         // root store.
                         quinn::rustls::ClientConfig::builder()
-                            .with_root_certificates(Arc::new(default_roots()?))
+                            .with_root_certificates(Arc::new(roots()?))
                             .with_no_client_auth()
                     };
                     tls_config.alpn_protocols = vec![b"h3".into()];
@@ -878,7 +858,9 @@ impl ClientBuilder {
                         // verify against a root store (default when none are
                         // configured — an empty store rejects every handshake).
                         // Mirrors the impersonation path below.
-                        let roots: Arc<rustls::RootCertStore> = if config.root_certs.is_empty() {
+                        let roots: Arc<rustls::RootCertStore> = if config.tls_certs_only {
+                            Arc::new(crate::tls::rustls_store(&config.root_certs)?)
+                        } else if config.root_certs.is_empty() {
                             crate::tls::default_root_store_arc()
                         } else {
                             Arc::new(crate::tls::merged_root_store(&config.root_certs)?)
@@ -3857,7 +3839,7 @@ oY2cklEMr3rB2d4zBYoOXv2WkHe8yOWAcGrC1k5u+dVK96bQB9EvsTMc\n\
     }
     #[test]
     fn h2_alpn_prior_knowledge_restricts_to_h2_under_impersonation() {
-        use super::{h2_alpn_for_pref, should_override_impersonated_alpn, HttpVersionPref};
+        use super::{HttpVersionPref, h2_alpn_for_pref, should_override_impersonated_alpn};
         // Offer shapes.
         assert_eq!(
             h2_alpn_for_pref(HttpVersionPref::Http1),

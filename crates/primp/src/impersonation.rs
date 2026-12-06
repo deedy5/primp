@@ -85,7 +85,9 @@ pub(crate) fn build_impersonate_tls_config(
 
     let signature_algorithms = provider.signature_verification_algorithms;
 
-    let root_store = if custom_certs.is_empty() {
+    let root_store = if tls.tls_certs_only {
+        Arc::new(crate::tls::rustls_store(custom_certs)?)
+    } else if custom_certs.is_empty() {
         DEFAULT_ROOT_STORE
             .get_or_init(|| Arc::new(crate::tls::default_root_store().clone()))
             .clone()
@@ -148,10 +150,6 @@ pub(crate) fn build_impersonate_tls_config(
                 (*root_store).clone(),
                 signature_algorithms,
             )))
-    } else if tls.tls_certs_only {
-        // Only trust the user-provided root certs, ignoring the system and
-        // webpki built-in stores, matching the TCP/TLS path.
-        verifier_builder.with_root_certificates(Arc::new(crate::tls::rustls_store(custom_certs)?))
     } else {
         verifier_builder.with_root_certificates(root_store)
     };
@@ -259,9 +257,9 @@ mod cert_compression_tests {
     //! hashes extension *types*, not bodies, so the live JA4 tests miss a wrong
     //! algorithm list; these offline tests inspect the built `ClientConfig`.
 
-    use super::build_impersonate_tls_config;
     use super::ImpersonationTls;
-    use crate::imp::{get_browser_settings, Impersonate, ImpersonateOS, ALL_PROFILES};
+    use super::build_impersonate_tls_config;
+    use crate::imp::{ALL_PROFILES, Impersonate, ImpersonateOS, get_browser_settings};
     use rustls::CertificateCompressionAlgorithm as Alg;
 
     fn advertised_algorithms(imp: Impersonate) -> Vec<Alg> {
