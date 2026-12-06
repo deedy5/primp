@@ -367,3 +367,122 @@ async fn http3_request_stream_error() {
         .unwrap();
     assert!(err.is_body());
 }
+
+#[tokio::test]
+async fn http3_custom_ca_and_crl_control_server_verification() {
+    use quinn::crypto::rustls::QuicServerConfig;
+    use rcgen::{
+        date_time_ymd, BasicConstraints, CertificateParams, CertificateRevocationListParams, IsCa,
+        Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams, SerialNumber,
+    };
+    use std::sync::Arc;
+
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let mut leaf_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+    let serial = SerialNumber::from(42);
+    leaf_params.serial_number = Some(serial.clone());
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+    let crl = CertificateRevocationListParams {
+        this_update: date_time_ymd(2024, 1, 1),
+        next_update: date_time_ymd(2099, 1, 1),
+        crl_number: SerialNumber::from(1),
+        issuing_distribution_point: None,
+        revoked_certs: vec![RevokedCertParams {
+            serial_number: serial,
+            revocation_time: date_time_ymd(2024, 1, 1),
+            reason_code: None,
+            invalidity_date: None,
+        }],
+        key_identifier_method: KeyIdMethod::Sha256,
+    }
+    .signed_by(&issuer)
+    .unwrap();
+    let root = primp::Certificate::from_der(ca_cert.der()).unwrap();
+    let crl =
+        primp::tls::CertificateRevocationList::from_pem(crl.pem().unwrap().as_bytes()).unwrap();
+
+    let mut tls = quinn::rustls::ServerConfig::builder_with_provider(Arc::new(
+        quinn::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![leaf.der().clone()],
+        leaf_key.serialize_der().try_into().unwrap(),
+    )
+    .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let endpoint = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap())),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let mut conn =
+                    h3::server::Connection::<_, bytes::Bytes>::new(h3_quinn::Connection::new(conn))
+                        .await
+                        .unwrap();
+                while let Ok(Some(resolver)) = conn.accept().await {
+                    let (_, mut stream) = resolver.resolve_request().await.unwrap();
+                    stream.send_response(http::Response::new(())).await.unwrap();
+                    stream.finish().await.unwrap();
+                }
+            });
+        }
+    });
+
+    let builder = || {
+        primp::Client::builder()
+            .no_proxy()
+            .http3_prior_knowledge()
+            .resolve("localhost", addr)
+            .timeout(std::time::Duration::from_secs(5))
+    };
+    let url = format!("https://localhost:{}/", addr.port());
+    let response = builder()
+        .tls_certs_only([root.clone()])
+        .build()
+        .unwrap()
+        .get(&url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let response = builder()
+        .tls_certs_only([root.clone()])
+        .danger_accept_invalid_hostnames(true)
+        .build()
+        .unwrap()
+        .get(format!("https://{addr}/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let error = builder()
+        .tls_certs_only([root])
+        .tls_crls_only([crl])
+        .build()
+        .unwrap()
+        .get(&url)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:?}")
+            .to_ascii_lowercase()
+            .contains("revoked"),
+        "{error:?}"
+    );
+    task.abort();
+}
