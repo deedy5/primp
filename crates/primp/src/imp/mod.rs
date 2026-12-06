@@ -901,6 +901,7 @@ pub(crate) fn extract_ja4_os(imp: Impersonate, os: Option<ImpersonateOS>) -> (St
         certs_verification: true,
         hostname_verification: true,
         tls_certs_only: false,
+        crls: vec![],
         identity: None,
         tls_sni: true,
         tls_sslkeylogfile: false,

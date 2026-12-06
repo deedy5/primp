@@ -16,6 +16,7 @@ use std::{
 };
 
 /// An X509 certificate revocation list (CRL).
+#[derive(Clone)]
 pub struct CertificateRevocationList {
     inner: rustls_pki_types::CertificateRevocationListDer<'static>,
 }

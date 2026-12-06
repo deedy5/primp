@@ -464,6 +464,16 @@ impl ClientBuilder {
     /// This method fails if a TLS backend cannot be initialized, or the resolver
     /// cannot load the system configuration.
     pub fn build(self) -> crate::Result<Client> {
+        if matches!(self.config.tls, TlsBackend::Rustls) && !self.config.crls.is_empty() {
+            if !self.config.tls_certs_only {
+                return Err(error::builder("CRLs only allowed with tls_certs_only()"));
+            }
+            if !self.config.certs_verification || !self.config.hostname_verification {
+                return Err(error::builder(
+                    "CRLs require certificate and hostname verification",
+                ));
+            }
+        }
         {
             if self.config.impersonate.is_some() || self.config.os_type.is_some() {
                 let imp = self
@@ -479,6 +489,7 @@ impl ClientBuilder {
                     certs_verification: self.config.certs_verification,
                     hostname_verification: self.config.hostname_verification,
                     tls_certs_only: self.config.tls_certs_only,
+                    crls: self.config.crls.clone(),
                     identity: self.config.identity.clone(),
                     tls_sni: self.config.tls_sni,
                     tls_sslkeylogfile: self.config.tls_sslkeylogfile,
@@ -872,13 +883,6 @@ impl ClientBuilder {
                                 signature_algorithms,
                             )))
                     } else if !config.tls_certs_only {
-                        // Check for some misconfigurations and report them.
-                        if !config.crls.is_empty() {
-                            return Err(crate::error::builder(
-                                "CRLs only allowed with tls_certs_only()",
-                            ));
-                        }
-
                         let roots: Arc<rustls::RootCertStore> = if config.root_certs.is_empty() {
                             crate::tls::default_root_store_arc()
                         } else {
@@ -2153,8 +2157,8 @@ impl ClientBuilder {
     /// This only works if also using only provided root certificates. This
     /// cannot work with the native verifier.
     ///
-    /// If CRLs are added but `tls_certs_only()` is not called, the builder
-    /// will return an error.
+    /// The builder returns an error if CRLs are added without calling
+    /// `tls_certs_only()` or if certificate or hostname verification is disabled.
     ///
     /// # Optional
     ///
