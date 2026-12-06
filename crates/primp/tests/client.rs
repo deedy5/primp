@@ -715,3 +715,21 @@ async fn version_http3_is_clamped_to_http11_on_h1_paths() {
         );
     }
 }
+
+#[test]
+fn crls_require_custom_roots_and_full_verification() {
+    let crl =
+        primp::tls::CertificateRevocationList::from_pem(include_bytes!("support/crl.pem")).unwrap();
+    for builder in [
+        primp::Client::builder().danger_accept_invalid_certs(true),
+        primp::Client::builder()
+            .tls_certs_only([])
+            .danger_accept_invalid_certs(true),
+        primp::Client::builder()
+            .tls_certs_only([])
+            .danger_accept_invalid_hostnames(true),
+    ] {
+        let error = builder.tls_crls_only([crl.clone()]).build().unwrap_err();
+        assert!(error.is_builder(), "{error:?}");
+    }
+}

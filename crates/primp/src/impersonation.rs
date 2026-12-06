@@ -11,6 +11,7 @@ pub(crate) struct ImpersonationTls {
     pub(crate) certs_verification: bool,
     pub(crate) hostname_verification: bool,
     pub(crate) tls_certs_only: bool,
+    pub(crate) crls: Vec<crate::tls::CertificateRevocationList>,
     pub(crate) identity: Option<crate::Identity>,
     pub(crate) tls_sni: bool,
     pub(crate) tls_sslkeylogfile: bool,
@@ -129,7 +130,7 @@ pub(crate) fn build_impersonate_tls_config(
     } else {
         // When version filtered, build via explicit versions (ECH GREASE is omitted to allow filtering;
         // the user explicitly requested a version range which takes precedence over fingerprint fidelity).
-        rustls::ClientConfig::builder_with_provider(provider)
+        rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&versions)
             .map_err(|e| crate::error::builder(format!("invalid TLS versions: {e}")))?
     };
@@ -150,6 +151,24 @@ pub(crate) fn build_impersonate_tls_config(
                 (*root_store).clone(),
                 signature_algorithms,
             )))
+    } else if tls.tls_certs_only {
+        if tls.crls.is_empty() {
+            verifier_builder.with_root_certificates(root_store)
+        } else {
+            let crls = tls
+                .crls
+                .iter()
+                .map(|e| e.as_rustls_crl())
+                .collect::<Vec<_>>();
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                root_store,
+                provider.clone(),
+            )
+            .with_crls(crls)
+            .build()
+            .map_err(|_| crate::error::builder("invalid TLS verification settings"))?;
+            verifier_builder.with_webpki_verifier(verifier)
+        }
     } else {
         verifier_builder.with_root_certificates(root_store)
     };
@@ -268,6 +287,7 @@ mod cert_compression_tests {
             certs_verification: true,
             hostname_verification: true,
             tls_certs_only: false,
+            crls: vec![],
             identity: None,
             tls_sni: true,
             tls_sslkeylogfile: false,
@@ -347,6 +367,7 @@ mod cert_compression_tests {
             certs_verification: true,
             hostname_verification: true,
             tls_certs_only: false,
+            crls: vec![],
             identity: None,
             tls_sni: true,
             tls_sslkeylogfile: false,
@@ -624,6 +645,7 @@ mod cert_compression_tests {
             certs_verification: true,
             hostname_verification: true,
             tls_certs_only: false,
+            crls: vec![],
             identity: None,
             tls_sni: true,
             tls_sslkeylogfile: false,
@@ -661,6 +683,24 @@ mod cert_compression_tests {
         assert!(
             !dbg.contains("TLSv1_2"),
             "min=1.3 must exclude 1.2, got {dbg}"
+        );
+    }
+
+    #[test]
+    fn impersonation_accepts_crls_with_custom_roots() {
+        let cert =
+            crate::Certificate::from_der(include_bytes!("../tests/support/server.cert")).unwrap();
+        let crl = crate::tls::CertificateRevocationList::from_pem(include_bytes!(
+            "../tests/support/crl.pem"
+        ))
+        .unwrap();
+        assert!(
+            crate::Client::builder()
+                .impersonate(crate::Impersonate::Chrome)
+                .tls_certs_only([cert])
+                .tls_crls_only([crl])
+                .build()
+                .is_ok()
         );
     }
 }
