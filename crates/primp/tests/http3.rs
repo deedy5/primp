@@ -486,3 +486,32 @@ async fn http3_custom_ca_and_crl_control_server_verification() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn http3_requires_tls_1_3_with_either_version_selection() {
+    let builder = || {
+        primp::Client::builder()
+            .no_proxy()
+            .max_tls_version(primp::tls::Version::TLS_1_2)
+    };
+    assert!(builder()
+        .http3_prior_knowledge()
+        .build()
+        .unwrap_err()
+        .is_builder());
+
+    let client = builder().build().unwrap();
+    let server = server::http(|_| async { http::Response::new("tcp".into()) });
+    let url = format!("http://{}/", server.addr());
+    let error = client
+        .get(&url)
+        .version(http::Version::HTTP_3)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(error.is_builder(), "{error:?}");
+    assert_eq!(
+        client.get(&url).send().await.unwrap().text().await.unwrap(),
+        "tcp"
+    );
+}
