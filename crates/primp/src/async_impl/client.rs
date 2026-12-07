@@ -591,6 +591,8 @@ impl ClientBuilder {
                  hostname_verification: bool,
                  tls_certs_only: bool,
                  crls: &[CertificateRevocationList],
+                 min_tls_version: Option<tls::Version>,
+                 max_tls_version: Option<tls::Version>,
                  root_certs: &[Certificate]| {
                     let mut transport_config = TransportConfig::default();
 
@@ -627,6 +629,17 @@ impl ClientBuilder {
                         h3_client_config.send_grease = Some(send_grease);
                     }
 
+                    if min_tls_version.is_some_and(|min| min > tls::Version::TLS_1_3)
+                        || max_tls_version.is_some_and(|max| max < tls::Version::TLS_1_3)
+                    {
+                        if let HttpVersionPref::Http3 = http_version_pref {
+                            return Err(error::builder(
+                                "QUIC requires TLS 1.3, but the configured TLS version range excludes it",
+                            ));
+                        }
+                        return Ok(None);
+                    }
+
                     let provider = quinn::rustls::crypto::CryptoProvider::get_default()
                         .cloned()
                         .unwrap_or_else(|| {
@@ -636,7 +649,7 @@ impl ClientBuilder {
 
                     let tls_builder =
                         quinn::rustls::ClientConfig::builder_with_provider(provider.clone())
-                            .with_safe_default_protocol_versions()
+                            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
                             .map_err(|_| error::builder("invalid TLS versions"))?;
 
                     let roots = || -> crate::Result<quinn::rustls::RootCertStore> {
@@ -740,6 +753,8 @@ impl ClientBuilder {
                             config.hostname_verification,
                             config.tls_certs_only,
                             &config.crls,
+                            config.min_tls_version,
+                            config.max_tls_version,
                             &config.root_certs,
                         )?;
                     }
@@ -960,6 +975,8 @@ impl ClientBuilder {
                             config.hostname_verification,
                             config.tls_certs_only,
                             &config.crls,
+                            config.min_tls_version,
+                            config.max_tls_version,
                             &config.root_certs,
                         )?;
                     }
@@ -2842,7 +2859,12 @@ impl Client {
         // it anyway (`set_h2_version`). HTTP/3 survives only when the request
         // will actually be dispatched to the H3 client.
         #[cfg(feature = "http3")]
-        let version = if version == http::Version::HTTP_3 && self.inner.h3_client.is_some() {
+        let version = if version == http::Version::HTTP_3 {
+            if self.inner.h3_client.is_none() {
+                return Pending::new_err(
+                    error::builder("HTTP/3 is unavailable for this client").with_url(url),
+                );
+            }
             version
         } else {
             Self::clamp_h1_version(version)
