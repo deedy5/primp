@@ -324,6 +324,18 @@ impl Identity {
                 .map_err(crate::error::builder),
         }
     }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn as_der_many(
+        &self,
+    ) -> (
+        Vec<rustls_pki_types::CertificateDer<'static>>,
+        rustls_pki_types::PrivateKeyDer<'static>,
+    ) {
+        match &self.inner {
+            ClientCert::Pem { key, certs } => (certs.clone(), key.clone_key()),
+        }
+    }
 }
 
 impl CertificateRevocationList {

@@ -593,6 +593,7 @@ impl ClientBuilder {
                  crls: &[CertificateRevocationList],
                  min_tls_version: Option<tls::Version>,
                  max_tls_version: Option<tls::Version>,
+                 identity: Option<&Identity>,
                  root_certs: &[Certificate]| {
                     let mut transport_config = TransportConfig::default();
 
@@ -705,7 +706,14 @@ impl ClientBuilder {
                         .map_err(|_| error::builder("invalid TLS verification settings"))?;
                         tls_builder.with_webpki_verifier(v)
                     };
-                    let mut tls_config = cert_builder.with_no_client_auth();
+                    let mut tls_config = if let Some(id) = identity {
+                        let (certs, key) = id.as_der_many();
+                        cert_builder
+                            .with_client_auth_cert(certs, key)
+                            .map_err(error::builder)?
+                    } else {
+                        cert_builder.with_no_client_auth()
+                    };
                     tls_config.alpn_protocols = vec![b"h3".into()];
 
                     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
@@ -755,6 +763,7 @@ impl ClientBuilder {
                             &config.crls,
                             config.min_tls_version,
                             config.max_tls_version,
+                            config.identity.as_ref(),
                             &config.root_certs,
                         )?;
                     }
@@ -927,6 +936,31 @@ impl ClientBuilder {
                         config_builder.with_webpki_verifier(verifier)
                     };
 
+                    #[cfg(feature = "http3")]
+                    {
+                        h3_connector = build_h3_connector(
+                            resolver.clone(),
+                            config.connect_timeout,
+                            config.quic_max_idle_timeout,
+                            config.quic_stream_receive_window,
+                            config.quic_receive_window,
+                            config.quic_send_window,
+                            config.quic_congestion_bbr,
+                            config.h3_max_field_section_size,
+                            config.h3_send_grease,
+                            config.local_address,
+                            &config.http_version_pref,
+                            config.certs_verification,
+                            config.hostname_verification,
+                            config.tls_certs_only,
+                            &config.crls,
+                            config.min_tls_version,
+                            config.max_tls_version,
+                            config.identity.as_ref(),
+                            &config.root_certs,
+                        )?;
+                    }
+
                     // Finalize TLS config
                     let mut tls = if let Some(id) = config.identity {
                         id.add_to_rustls(config_builder)?
@@ -955,30 +989,6 @@ impl ClientBuilder {
                         HttpVersionPref::All => {
                             tls.alpn_protocols = vec!["h2".into(), "http/1.1".into()];
                         }
-                    }
-
-                    #[cfg(feature = "http3")]
-                    {
-                        h3_connector = build_h3_connector(
-                            resolver.clone(),
-                            config.connect_timeout,
-                            config.quic_max_idle_timeout,
-                            config.quic_stream_receive_window,
-                            config.quic_receive_window,
-                            config.quic_send_window,
-                            config.quic_congestion_bbr,
-                            config.h3_max_field_section_size,
-                            config.h3_send_grease,
-                            config.local_address,
-                            &config.http_version_pref,
-                            config.certs_verification,
-                            config.hostname_verification,
-                            config.tls_certs_only,
-                            &config.crls,
-                            config.min_tls_version,
-                            config.max_tls_version,
-                            &config.root_certs,
-                        )?;
                     }
 
                     {
