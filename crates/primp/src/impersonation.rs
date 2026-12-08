@@ -26,8 +26,8 @@ pub(crate) fn apply_impersonation(
     custom_certs: &[crate::Certificate],
     tls: ImpersonationTls,
 ) -> crate::Result<crate::Client> {
-    let tls_config = build_impersonate_tls_config(&settings, custom_certs, &tls)?;
-    let mut builder = builder.use_preconfigured_tls(tls_config);
+    let mut builder = builder
+        .use_impersonation_tls(|| build_impersonate_tls_config(&settings, custom_certs, &tls))?;
     builder = apply_http2_settings(builder, &settings.http2);
     builder = builder.default_headers(settings.headers);
 
