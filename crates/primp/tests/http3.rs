@@ -515,3 +515,101 @@ async fn http3_requires_tls_1_3_with_either_version_selection() {
         "tcp"
     );
 }
+
+#[tokio::test]
+async fn http3_sends_client_identity_and_honors_sni_setting() {
+    use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
+    use quinn::rustls::{server::WebPkiClientVerifier, RootCertStore};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use std::sync::Arc;
+
+    let server_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let client_key = KeyPair::generate().unwrap();
+    let client_cert = CertificateParams::default()
+        .signed_by(&client_key, &Issuer::new(ca_params, ca_key))
+        .unwrap();
+    let identity = format!("{}{}", client_cert.pem(), client_key.serialize_pem());
+    let identity = primp::Identity::from_pem(identity.as_bytes()).unwrap();
+
+    let mut client_roots = RootCertStore::empty();
+    client_roots.add(ca_cert.der().clone()).unwrap();
+    let mut tls = quinn::rustls::ServerConfig::builder_with_provider(Arc::new(
+        quinn::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_client_cert_verifier(
+        WebPkiClientVerifier::builder(Arc::new(client_roots))
+            .build()
+            .unwrap(),
+    )
+    .with_single_cert(
+        vec![server_cert.cert.der().clone()],
+        server_cert.signing_key.serialize_der().try_into().unwrap(),
+    )
+    .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let endpoint = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap())),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let handshake = conn
+                    .handshake_data()
+                    .unwrap()
+                    .downcast::<HandshakeData>()
+                    .unwrap();
+                let mut conn =
+                    h3::server::Connection::<_, bytes::Bytes>::new(h3_quinn::Connection::new(conn))
+                        .await
+                        .unwrap();
+                if let Ok(Some(resolver)) = conn.accept().await {
+                    let (_, mut stream) = resolver.resolve_request().await.unwrap();
+                    let response = http::Response::builder()
+                        .header(
+                            "x-test-sni",
+                            handshake.server_name.as_deref().unwrap_or("absent"),
+                        )
+                        .body(())
+                        .unwrap();
+                    stream.send_response(response).await.unwrap();
+                    stream.finish().await.unwrap();
+                    while let Ok(Some(_)) = conn.accept().await {}
+                }
+            });
+        }
+    });
+
+    let builder = || {
+        primp::Client::builder()
+            .no_proxy()
+            .http3_prior_knowledge()
+            .tls_certs_only([primp::Certificate::from_der(server_cert.cert.der()).unwrap()])
+            .resolve("localhost", addr)
+            .timeout(std::time::Duration::from_secs(3))
+    };
+    let url = format!("https://localhost:{}/", addr.port());
+    assert!(builder().build().unwrap().get(&url).send().await.is_err());
+    for (sni, expected) in [(true, "localhost"), (false, "absent")] {
+        let response = builder()
+            .identity(identity.clone())
+            .tls_sni(sni)
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["x-test-sni"], expected);
+    }
+    task.abort();
+}
