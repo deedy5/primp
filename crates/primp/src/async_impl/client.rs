@@ -594,6 +594,7 @@ impl ClientBuilder {
                  min_tls_version: Option<tls::Version>,
                  max_tls_version: Option<tls::Version>,
                  identity: Option<&Identity>,
+                 tls_sni_enabled: bool,
                  root_certs: &[Certificate]| {
                     let mut transport_config = TransportConfig::default();
 
@@ -714,6 +715,7 @@ impl ClientBuilder {
                     } else {
                         cert_builder.with_no_client_auth()
                     };
+                    tls_config.enable_sni = tls_sni_enabled;
                     tls_config.alpn_protocols = vec![b"h3".into()];
 
                     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
@@ -764,6 +766,7 @@ impl ClientBuilder {
                             config.min_tls_version,
                             config.max_tls_version,
                             config.identity.as_ref(),
+                            config.tls_sni,
                             &config.root_certs,
                         )?;
                     }
@@ -957,6 +960,7 @@ impl ClientBuilder {
                             config.min_tls_version,
                             config.max_tls_version,
                             config.identity.as_ref(),
+                            config.tls_sni,
                             &config.root_certs,
                         )?;
                     }
