@@ -2394,6 +2394,16 @@ impl ClientBuilder {
         self
     }
 
+    pub(crate) fn use_impersonation_tls(
+        mut self,
+        build: impl FnOnce() -> crate::Result<rustls::ClientConfig>,
+    ) -> crate::Result<Self> {
+        if matches!(self.config.tls, TlsBackend::Rustls) {
+            self.config.tls = TlsBackend::BuiltRustls(Box::new(build()?));
+        }
+        Ok(self)
+    }
+
     /// Add TLS information as `TlsInfo` extension to responses.
     ///
     /// # Optional
