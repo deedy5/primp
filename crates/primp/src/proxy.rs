@@ -582,7 +582,7 @@ impl fmt::Debug for Intercepted {
 /// `http://user:pass@host:8080/` becomes `http://***@host:8080/`.
 pub(crate) fn redact_uri_userinfo(uri: &http::Uri) -> String {
     let s = uri.to_string();
-    // Find the userinfo boundary: the first '@' that sits inside the authority
+    // Find the userinfo boundary: the last '@' that sits inside the authority
     // (after `scheme://` and before the first '/' or '?'). A literal IPv6 host
     // like `[::1]` has no '@'. An '@' in the path or query is NOT a userinfo
     // separator and must never be treated as one.
@@ -592,7 +592,7 @@ pub(crate) fn redact_uri_userinfo(uri: &http::Uri) -> String {
             .find('/')
             .or_else(|| rest.find('?'))
             .unwrap_or(rest.len());
-        if let Some(at) = rest[..authority_end].find('@') {
+        if let Some(at) = rest[..authority_end].rfind('@') {
             let at = scheme_end + 3 + at;
             return format!("{}***{}", &s[..scheme_end + 3], &s[at..]);
         }
@@ -840,6 +840,12 @@ mod tests {
         let redacted = redact_uri_userinfo(&with_creds);
         assert!(!redacted.contains("secret"), "leaked password: {redacted}");
         assert_eq!(redacted, "http://***@proxy.example:8080/api@v1");
+    }
+
+    #[test]
+    fn redact_uri_userinfo_masks_at_in_password() {
+        let uri: Uri = "http://user:p@ss@proxy.example:8080/".parse().unwrap();
+        assert_eq!(redact_uri_userinfo(&uri), "http://***@proxy.example:8080/");
     }
 
     #[test]
