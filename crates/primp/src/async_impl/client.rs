@@ -744,9 +744,13 @@ impl ClientBuilder {
                 };
 
             match config.tls {
-                TlsBackend::BuiltRustls(conn) => {
+                TlsBackend::BuiltRustls {
+                    config: conn,
                     #[cfg(feature = "http3")]
-                    {
+                    from_impersonation,
+                } => {
+                    #[cfg(feature = "http3")]
+                    if from_impersonation {
                         h3_connector = build_h3_connector(
                             resolver.clone(),
                             config.connect_timeout,
@@ -769,6 +773,10 @@ impl ClientBuilder {
                             config.tls_sni,
                             &config.root_certs,
                         )?;
+                    } else if matches!(config.http_version_pref, HttpVersionPref::Http3) {
+                        return Err(error::builder(
+                            "preconfigured TCP TLS cannot be used for HTTP/3",
+                        ));
                     }
 
                     let mut main_tls = (*conn).clone();
@@ -2384,13 +2392,18 @@ impl ClientBuilder {
         self.tls_backend_rustls()
     }
 
-    /// Use a preconfigured `rustls::ClientConfig` as-is for every TLS
-    /// connection, replacing the builder's own TLS settings.
+    /// Use a preconfigured `rustls::ClientConfig` for TCP TLS connections,
+    /// replacing the builder's own TLS settings. HTTP/3 is unavailable with
+    /// a preconfigured TCP TLS config.
     ///
     /// Advanced: internals carry no semver stability — prefer the typed
     /// `ClientBuilder` TLS methods when possible.
     pub fn use_preconfigured_tls(mut self, tls: rustls::ClientConfig) -> ClientBuilder {
-        self.config.tls = crate::tls::TlsBackend::BuiltRustls(Box::new(tls));
+        self.config.tls = TlsBackend::BuiltRustls {
+            config: Box::new(tls),
+            #[cfg(feature = "http3")]
+            from_impersonation: false,
+        };
         self
     }
 
@@ -2399,7 +2412,11 @@ impl ClientBuilder {
         build: impl FnOnce() -> crate::Result<rustls::ClientConfig>,
     ) -> crate::Result<Self> {
         if matches!(self.config.tls, TlsBackend::Rustls) {
-            self.config.tls = TlsBackend::BuiltRustls(Box::new(build()?));
+            self.config.tls = TlsBackend::BuiltRustls {
+                config: Box::new(build()?),
+                #[cfg(feature = "http3")]
+                from_impersonation: true,
+            };
         }
         Ok(self)
     }

@@ -733,3 +733,37 @@ fn crls_require_custom_roots_and_full_verification() {
         assert!(error.is_builder(), "{error:?}");
     }
 }
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn preconfigured_tcp_tls_cannot_be_used_for_explicit_http3() {
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let prior_knowledge = primp::Client::builder()
+        .use_preconfigured_tls(tls.clone())
+        .http3_prior_knowledge()
+        .build()
+        .unwrap_err();
+    assert!(prior_knowledge.is_builder());
+
+    let server = server::http(|_| async { http::Response::default() });
+    let client = primp::Client::builder()
+        .no_proxy()
+        .use_preconfigured_tls(tls)
+        .build()
+        .unwrap();
+    let url = format!("http://{}/", server.addr());
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
+    let unavailable = client
+        .get(&url)
+        .version(http::Version::HTTP_3)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(unavailable.is_builder(), "{unavailable:?}");
+}
