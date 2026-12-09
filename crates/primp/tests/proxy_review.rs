@@ -576,3 +576,34 @@ async fn cross_host_redirect_to_direct_host_does_not_send_proxy_auth() {
         "direct hop must not carry proxy creds; origin saw:\n{text}"
     );
 }
+
+#[tokio::test]
+async fn schemeless_connect_proxy_uses_resolver_port_when_default_is_omitted() {
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = primp::Client::builder()
+        .no_proxy()
+        .proxy(primp::Proxy::all("proxy.test:80").unwrap())
+        .resolve("proxy.test", proxy.local_addr().unwrap())
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let server = async {
+        let (mut socket, _) = proxy.accept().await.unwrap();
+        let mut prefix = [0; 8];
+        socket.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(&prefix, b"CONNECT ");
+        socket
+            .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let (result, accepted) = tokio::join!(
+        client.get("https://origin.test/").send(),
+        tokio::time::timeout(std::time::Duration::from_secs(3), server),
+    );
+    accepted.expect("CONNECT must reach the resolved proxy");
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("error sending request"));
+}

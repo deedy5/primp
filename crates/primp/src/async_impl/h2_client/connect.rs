@@ -246,27 +246,7 @@ impl H2Connector {
 
         // Resolve the proxy address.
         let proxy_uri = proxy.uri();
-        let proxy_host = proxy_uri.host().ok_or("proxy uri has no host")?;
-        let proxy_port =
-            proxy_uri
-                .port_u16()
-                .unwrap_or(if proxy_uri.scheme_str() == Some("https") {
-                    443
-                } else {
-                    8080
-                });
-        // Build a synthetic URI so we can use http_resolve.
-        let proxy_resolve_uri = Uri::builder()
-            .scheme("http")
-            .authority(format!("{}:{}", proxy_host, proxy_port))
-            .path_and_query("/")
-            .build()
-            .map_err(|e| -> BoxError { e.into() })?;
-        let proxy_addrs: Vec<_> = self
-            .resolver
-            .http_resolve(&proxy_resolve_uri)
-            .await?
-            .collect();
+        let proxy_addrs: Vec<_> = self.resolver.http_resolve(proxy_uri).await?.collect();
         if proxy_addrs.is_empty() {
             return Err(crate::error::dns(
                 "proxy dns resolution returned no addresses",
