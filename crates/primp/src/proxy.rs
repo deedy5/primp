@@ -1,14 +1,13 @@
-use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
 #[cfg(test)]
 use http::uri::Scheme;
-use http::{header::HeaderValue, HeaderMap, Uri};
+use http::{HeaderMap, Uri, header::HeaderValue};
 use hyper_util::client::proxy::matcher;
 
-use crate::into_url::{IntoUrl, IntoUrlSealed};
 use crate::Url;
+use crate::into_url::{IntoUrl, IntoUrlSealed};
 
 // # Internals
 //
@@ -87,6 +86,10 @@ pub(crate) struct Intercepted {
 
 /// Convert a value into a proxy URL. Parses URL-like types and factory-built
 /// proxy schemes.
+///
+/// A proxy address without a scheme uses HTTP. URL normalization removes the
+/// default HTTP port, so `proxy.example:80` and `proxy.example` both allow a
+/// custom DNS resolver's nonzero port to take precedence.
 pub trait IntoProxy {
     fn into_proxy(self) -> crate::Result<Url>;
 }
@@ -96,9 +99,21 @@ impl<S: IntoUrl> IntoProxy for S {
         // Proxy URLs may be socks, so parse directly with `Url::parse`
         // instead of `IntoUrl` (which only allows http/https for client
         // requests). We still require a host.
-        match Url::parse(self.as_str()) {
+        let input = self.as_str();
+        let with_http_scheme = || format!("http://{input}").into_url();
+        match Url::parse(input) {
             Ok(mut url) => {
                 if url.host_str().is_none() {
+                    // A bare hostname with a port can parse as an opaque URL.
+                    if !matches!(
+                        url.scheme(),
+                        "http" | "https" | "file" | "socks4" | "socks4a" | "socks5" | "socks5h"
+                    ) && !input
+                        .split_once(':')
+                        .is_some_and(|(_, rest)| rest.starts_with('/'))
+                    {
+                        return with_http_scheme();
+                    }
                     return Err(crate::error::builder("proxy URL must have a host"));
                 }
                 // Reject non-http(s)/socks schemes: `url::set_username` fails
@@ -120,28 +135,8 @@ impl<S: IntoUrl> IntoProxy for S {
                 }
                 Ok(url)
             }
-            Err(e) => {
-                let mut presumed_to_have_scheme = true;
-                let mut source = e.source();
-                while let Some(err) = source {
-                    if let Some(parse_error) = err.downcast_ref::<url::ParseError>() {
-                        if *parse_error == url::ParseError::RelativeUrlWithoutBase {
-                            presumed_to_have_scheme = false;
-                            break;
-                        }
-                    }
-                    source = err.source();
-                }
-                if presumed_to_have_scheme {
-                    return Err(crate::error::builder(e));
-                }
-                // the issue could have been caused by a missing scheme, so we try adding http://
-                let try_this = format!("http://{}", self.as_str());
-                try_this.into_url().map_err(|_| {
-                    // return the original error
-                    crate::error::builder(e)
-                })
-            }
+            Err(url::ParseError::RelativeUrlWithoutBase) => with_http_scheme(),
+            Err(e) => Err(crate::error::builder(e)),
         }
     }
 }
@@ -768,6 +763,30 @@ mod tests {
     }
 
     #[test]
+    fn schemeless_proxy_with_userinfo_accepted() {
+        let p = Proxy::all("user:pass@proxy.example:8080")
+            .unwrap()
+            .into_matcher();
+        assert_eq!(
+            intercepted_uri(&p, "http://example.com/"),
+            "http://proxy.example:8080/"
+        );
+        let uri: Uri = "http://example.com/".parse().unwrap();
+        let intercepted = p.intercept(&uri).unwrap().expect("intercepted");
+        let auth = intercepted.basic_auth().expect("basic auth");
+        assert_eq!(auth, &encode_basic_auth("user", "pass"));
+    }
+
+    #[test]
+    fn schemeless_proxy_without_userinfo_accepted() {
+        let p = Proxy::all("proxy.example:8080").unwrap().into_matcher();
+        assert_eq!(
+            intercepted_uri(&p, "http://example.com/"),
+            "http://proxy.example:8080/"
+        );
+    }
+
+    #[test]
     fn test_http() {
         let target = "http://example.domain/";
         let p = Proxy::http(target).unwrap().into_matcher();
@@ -1138,6 +1157,21 @@ mod tests {
             msg.to_lowercase().contains("host"),
             "unexpected message: {msg}"
         );
+    }
+
+    #[test]
+    fn schemeless_proxy_uses_http_port() {
+        for (input, port) in [
+            ("proxy.example", 80),
+            ("proxy.example:80", 80),
+            ("proxy.example:8080", 8080),
+        ] {
+            let url = input.into_proxy().unwrap();
+            assert_eq!(url.host_str(), Some("proxy.example"), "{input}");
+            assert_eq!(url.port_or_known_default(), Some(port), "{input}");
+        }
+        assert!(Proxy::all("socks5:///path").is_err());
+        assert!(Proxy::all("file:///path").is_err());
     }
 
     #[test]
