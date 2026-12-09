@@ -480,14 +480,18 @@ impl Version {
 
 pub(crate) enum TlsBackend {
     Rustls,
-    BuiltRustls(Box<rustls::ClientConfig>),
+    BuiltRustls {
+        config: Box<rustls::ClientConfig>,
+        #[cfg(feature = "http3")]
+        from_impersonation: bool,
+    },
 }
 
 impl fmt::Debug for TlsBackend {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             TlsBackend::Rustls => write!(f, "Rustls"),
-            TlsBackend::BuiltRustls(_) => write!(f, "BuiltRustls"),
+            TlsBackend::BuiltRustls { .. } => write!(f, "BuiltRustls"),
         }
     }
 }
