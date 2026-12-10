@@ -121,7 +121,7 @@ impl NegotiatingConnection {
                     // Reuse a previously negotiated HTTP/1.1 connection for
                     // this host instead of performing another TLS handshake.
                     let key = pool_key(&uri);
-                    if let Some(mut guard) = http1_pool.get(&key).await {
+                    if let Some(mut guard) = http1_pool.get(&key) {
                         // The readiness probe in `get` filters out already-dead
                         // pooled connections, but a keep-alive connection can
                         // still be closed by the server in the tiny window
