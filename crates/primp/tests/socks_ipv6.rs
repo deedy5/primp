@@ -73,6 +73,28 @@ async fn spawn_record_socks4() -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
 
 const V6_BYTES: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
+#[tokio::test]
+async fn socks_proxy_rejects_incompatible_source_family_before_dialing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let builder = primp::Client::builder()
+        .local_address(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+        .proxy(primp::Proxy::all(format!("socks5h://{addr}")).unwrap())
+        .timeout(std::time::Duration::from_secs(2));
+    let client = builder.http1_only().build().unwrap();
+
+    let err = tokio::select! {
+        biased;
+        accepted = listener.accept() => panic!("SOCKS TCP dialed despite incompatible source: {accepted:?}"),
+        result = client.get("https://target.invalid/").send() => result.unwrap_err(),
+    };
+    assert!(!err.is_timeout(), "expected immediate rejection: {err:?}");
+    assert!(
+        !err.is_dns(),
+        "SOCKS5h must not resolve the target locally: {err:?}"
+    );
+}
+
 /// socks5 (LOCAL-DNS): a resolved IPv6 target must reach the proxy as a
 /// native IPv6 address (ATYP=0x04), never as a bracketed DOMAIN name.
 #[tokio::test]
@@ -279,4 +301,36 @@ async fn socks4_password_only_auth_fails() {
         !*accepted.lock().unwrap(),
         "password-only socks4 auth must fail before dialing"
     );
+}
+
+#[tokio::test]
+async fn socks4_mixed_dns_skips_ipv6_and_preserves_proxy_rejection() {
+    struct MixedResolver;
+    impl primp::dns::Resolve for MixedResolver {
+        fn resolve(&self, _: primp::dns::Name) -> primp::dns::Resolving {
+            Box::pin(async {
+                let addresses = ["127.0.0.1:80".parse().unwrap(), "[::1]:80".parse().unwrap()];
+                Ok(Box::new(addresses.into_iter()) as primp::dns::Addrs)
+            })
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = primp::Client::builder()
+        .proxy(primp::Proxy::all(format!("socks4://{}", listener.local_addr().unwrap())).unwrap())
+        .dns_resolver(MixedResolver)
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let request = tokio::spawn(client.get("http://mixed.test/").send());
+    let (mut conn, _) = tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut frame = [0; 9];
+    conn.read_exact(&mut frame).await.unwrap();
+    assert_eq!(frame, [4, 1, 0, 80, 127, 0, 0, 1, 0]);
+    conn.write_all(&[0, 91, 0, 0, 0, 0, 0, 0]).await.unwrap();
+    let err = request.await.unwrap().unwrap_err();
+    assert!(format!("{err:?}").contains("status 91"), "{err:?}");
+    assert!(futures_util::FutureExt::now_or_never(listener.accept()).is_none());
 }

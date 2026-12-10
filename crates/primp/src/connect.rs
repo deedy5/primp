@@ -1079,7 +1079,7 @@ pub(crate) mod socks {
         let userid = socks_auth.as_ref().map_or("", |(user, _)| user.as_str());
 
         // Resolve to all IPs and try each in turn.
-        let hosts_to_try: Vec<String> = if let DnsResolve::Local = dns_mode {
+        let mut hosts_to_try: Vec<String> = if let DnsResolve::Local = dns_mode {
             let resolved: Vec<_> = resolver
                 .http_resolve(&dst)
                 .await
@@ -1097,6 +1097,16 @@ pub(crate) mod socks {
             vec![host.clone()]
         };
 
+        if matches!(scheme.as_str(), "socks4" | "socks4a") {
+            hosts_to_try.retain(|host| !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()));
+            if hosts_to_try.is_empty() {
+                return Err(socks_err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "socks4 does not support IPv6 destinations",
+                )));
+            }
+        }
+
         let mut last_err: Option<SocksProxyError> = None;
         for try_host in hosts_to_try {
             // Fresh TCP per attempt: a failed handshake consumes its stream.
@@ -1107,17 +1117,7 @@ pub(crate) mod socks {
             let tcp = tcp.into_inner();
 
             let res = match scheme.as_str() {
-                "socks4" | "socks4a" => {
-                    if try_host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
-                        // SOCKS4 addresses are 4 bytes; IPv6 cannot be expressed.
-                        Err(socks_err(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "socks4 does not support IPv6 destinations",
-                        )))
-                    } else {
-                        handshake_v4(tcp, &try_host, port, is_4a, userid).await
-                    }
-                }
+                "socks4" | "socks4a" => handshake_v4(tcp, &try_host, port, is_4a, userid).await,
                 // Auth length checked above (RFC 1929).
                 "socks5" | "socks5h" => {
                     handshake_v5(tcp, &try_host, port, socks_auth.clone()).await
