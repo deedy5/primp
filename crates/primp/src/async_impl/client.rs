@@ -3007,7 +3007,7 @@ impl Client {
                 method,
                 url,
 
-                client: self.inner.clone(),
+                _client: self.inner.clone(),
 
                 in_flight,
                 total_timeout,
@@ -3423,7 +3423,7 @@ pin_project! {
         method: Method,
         url: Url,
 
-        client: Arc<ClientRef>,
+        _client: Arc<ClientRef>,
 
         #[pin]
         in_flight: ResponseFuture,
@@ -3519,37 +3519,6 @@ impl Future for PendingRequest {
                 // In-flight still pending: check timeouts before returning Pending.
                 if let Some(delay) = self.as_mut().total_timeout().as_mut().as_pin_mut() {
                     if let Poll::Ready(()) = delay.poll(cx) {
-                        let is_socks = {
-                            let uri: Result<http::Uri, _> = self.url.as_str().parse();
-                            if let Ok(uri) = uri {
-                                let proxies = self
-                                    .client
-                                    .proxies
-                                    .read()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                proxies.iter().any(|m| {
-                                    m.intercept(&uri)
-                                        .ok()
-                                        .flatten()
-                                        .map(|ic| {
-                                            ic.uri()
-                                                .scheme_str()
-                                                .map(|s| s.starts_with("socks"))
-                                                .unwrap_or(false)
-                                        })
-                                        .unwrap_or(false)
-                                })
-                            } else {
-                                false
-                            }
-                        };
-                        if is_socks {
-                            return Poll::Ready(Err(crate::error::request(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "socks connect timeout",
-                            ))
-                            .with_url(self.url.clone())));
-                        }
                         return Poll::Ready(Err(crate::error::request(crate::error::TimedOut)
                             .with_url(self.url.clone())));
                     }
