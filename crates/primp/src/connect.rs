@@ -1,12 +1,12 @@
+use http::Uri;
 use http::header::HeaderValue;
 use http::uri::Scheme;
-use http::Uri;
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::TokioIo;
 use pin_project_lite::pin_project;
 use tower::util::{BoxCloneSyncServiceLayer, MapRequestLayer};
-use tower::{timeout::TimeoutLayer, util::BoxCloneSyncService, ServiceBuilder};
+use tower::{ServiceBuilder, timeout::TimeoutLayer, util::BoxCloneSyncService};
 use tower_service::Service;
 
 use std::future::Future;
@@ -18,8 +18,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::dns::DynResolver;
-use crate::error::{cast_to_internal_error, BoxError};
-use crate::proxy::{redact_uri_userinfo, Intercepted, Matcher as ProxyMatcher};
+use crate::error::{BoxError, cast_to_internal_error};
+use crate::proxy::{Intercepted, Matcher as ProxyMatcher, redact_uri_userinfo};
 use crate::strip_ipv6_brackets;
 use sealed::{Conn, Unnameable};
 
@@ -496,7 +496,7 @@ impl ConnectorService {
 
         match proxy.uri().scheme_str().ok_or("proxy scheme expected")? {
             "socks4" | "socks4a" | "socks5" | "socks5h" => {
-                return self.connect_socks(dst, proxy).await
+                return self.connect_socks(dst, proxy).await;
             }
             _ => (),
         }
@@ -980,8 +980,8 @@ mod rustls_tls_conn {
 pub(crate) mod socks {
     use std::net::IpAddr;
 
-    use http::uri::Scheme;
     use http::Uri;
+    use http::uri::Scheme;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tower_service::Service;
@@ -1001,6 +1001,7 @@ pub(crate) mod socks {
         SocksLocalResolve(BoxError),
         SocksConnect(BoxError),
         SocksInvalidAuth,
+        SocksInvalidV4Auth,
         SocksUnsupportedScheme,
     }
 
@@ -1011,7 +1012,9 @@ pub(crate) mod socks {
     /// Is SOCKS error deterministic (no retry)?
     pub(crate) fn socks_error_fail_fast(e: &SocksProxyError) -> bool {
         match e {
-            SocksProxyError::SocksInvalidAuth | SocksProxyError::SocksUnsupportedScheme => true,
+            SocksProxyError::SocksInvalidAuth
+            | SocksProxyError::SocksInvalidV4Auth
+            | SocksProxyError::SocksUnsupportedScheme => true,
             SocksProxyError::SocksConnect(io) => io
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied),
@@ -1031,6 +1034,13 @@ pub(crate) mod socks {
             if let Some((u, p)) = auth {
                 if u.len() > 255 || p.len() > 255 {
                     return Err(SocksProxyError::SocksInvalidAuth);
+                }
+            }
+        }
+        if matches!(scheme, "socks4" | "socks4a") {
+            if let Some((u, p)) = auth {
+                if u.contains('\0') || (!p.is_empty() && u.is_empty()) {
+                    return Err(SocksProxyError::SocksInvalidV4Auth);
                 }
             }
         }
@@ -1065,6 +1075,8 @@ pub(crate) mod socks {
         let socks_auth = proxy.socks_auth();
         validate_socks_config(&scheme, &socks_auth)?;
         let is_4a = scheme == "socks4a";
+
+        let userid = socks_auth.as_ref().map_or("", |(user, _)| user.as_str());
 
         // Resolve to all IPs and try each in turn.
         let hosts_to_try: Vec<String> = if let DnsResolve::Local = dns_mode {
@@ -1103,7 +1115,7 @@ pub(crate) mod socks {
                             "socks4 does not support IPv6 destinations",
                         )))
                     } else {
-                        handshake_v4(tcp, &try_host, port, is_4a).await
+                        handshake_v4(tcp, &try_host, port, is_4a, userid).await
                     }
                 }
                 // Auth length checked above (RFC 1929).
@@ -1132,13 +1144,14 @@ pub(crate) mod socks {
     }
 
     /// SOCKS4/4a CONNECT handshake. `is_4a` enables the domain-name request
-    /// form (DSTIP = 0.0.0.0 + domain suffix); plain SOCKS4 requires the
+    /// form (DSTIP = 0.0.0.1 + domain suffix); plain SOCKS4 requires the
     /// destination to already be an IPv4 address.
     async fn handshake_v4(
         mut tcp: TcpStream,
         host: &str,
         port: u16,
         is_4a: bool,
+        userid: &str,
     ) -> Result<TcpStream, SocksProxyError> {
         let host_is_ip = host.parse::<IpAddr>().is_ok();
         let mut req = Vec::with_capacity(9 + host.len());
@@ -1146,7 +1159,7 @@ pub(crate) mod socks {
         req.extend_from_slice(&port.to_be_bytes());
         match host.parse::<IpAddr>() {
             Ok(IpAddr::V4(ip)) => req.extend_from_slice(&ip.octets()),
-            _ if is_4a => req.extend_from_slice(&[0, 0, 0, 0]),
+            _ if is_4a => req.extend_from_slice(&[0, 0, 0, 1]),
             _ => {
                 return Err(socks_err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
@@ -1154,7 +1167,8 @@ pub(crate) mod socks {
                 )));
             }
         }
-        req.push(0); // empty user id
+        req.extend_from_slice(userid.as_bytes());
+        req.push(0);
         if is_4a && !host_is_ip {
             req.extend_from_slice(host.as_bytes());
             req.push(0);
@@ -1290,6 +1304,7 @@ pub(crate) mod socks {
                 Self::SocksNoHostInUrl => f.write_str("socks proxy destination has no host"),
                 Self::SocksLocalResolve(_) => f.write_str("error resolving for socks proxy"),
                 Self::SocksConnect(_) => f.write_str("error connecting to socks proxy"),
+                Self::SocksInvalidV4Auth => f.write_str("invalid SOCKS4 USERID"),
                 Self::SocksInvalidAuth => {
                     f.write_str("socks5 username/password must each be at most 255 bytes")
                 }
@@ -1304,7 +1319,7 @@ pub(crate) mod socks {
                 Self::SocksNoHostInUrl => None,
                 Self::SocksLocalResolve(ref e) => Some(&**e),
                 Self::SocksConnect(ref e) => Some(&**e),
-                Self::SocksInvalidAuth => None,
+                Self::SocksInvalidAuth | Self::SocksInvalidV4Auth => None,
                 Self::SocksUnsupportedScheme => None,
             }
         }
@@ -1607,8 +1622,8 @@ mod tests {
 
     #[test]
     fn socks_deterministic_errors_fail_fast() {
-        use super::socks::socks_error_fail_fast;
         use super::socks::SocksProxyError;
+        use super::socks::socks_error_fail_fast;
 
         assert!(socks_error_fail_fast(&SocksProxyError::SocksInvalidAuth));
         assert!(socks_error_fail_fast(
@@ -1632,8 +1647,26 @@ mod tests {
     }
 
     #[test]
+    fn socks4_password_only_auth_rejected() {
+        use super::socks::{SocksProxyError, validate_socks_config};
+
+        let password_only = Some((String::new(), "secret".to_string()));
+        assert!(matches!(
+            validate_socks_config("socks4", &password_only),
+            Err(SocksProxyError::SocksInvalidV4Auth)
+        ));
+        assert!(matches!(
+            validate_socks_config("socks4a", &password_only),
+            Err(SocksProxyError::SocksInvalidV4Auth)
+        ));
+        let user_only = Some(("alice".to_string(), String::new()));
+        assert!(validate_socks_config("socks4", &user_only).is_ok());
+        assert!(validate_socks_config("socks4", &None).is_ok());
+    }
+
+    #[test]
     fn socks_auth_length_gated_to_socks5() {
-        use super::socks::{validate_socks_config, SocksProxyError};
+        use super::socks::{SocksProxyError, validate_socks_config};
 
         let long = "u".repeat(256);
         let auth = Some((long.clone(), "p".to_string()));
