@@ -472,3 +472,70 @@ async fn ready_response_wins_over_simultaneous_timeout() {
         Poll::Pending => panic!("response bytes were not kernel-buffered before the deadline"),
     }
 }
+
+#[tokio::test]
+async fn socks_connect_timeout_covers_the_proxy_handshake() {
+    use tokio::io::AsyncReadExt;
+
+    for use_h2 in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("socks5h://{}", listener.local_addr().unwrap());
+        let builder = primp::Client::builder()
+            .proxy(primp::Proxy::all(proxy).unwrap())
+            .connect_timeout(Duration::from_millis(200))
+            .timeout(Duration::from_secs(3));
+        let client = if use_h2 {
+            builder.http2_prior_knowledge()
+        } else {
+            builder.http1_only()
+        }
+        .build()
+        .unwrap();
+        let request =
+            tokio::spawn(async move { client.get("http://lookup.example/").send().await });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut greeting = [0; 3];
+        socket.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        let error = tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.is_timeout(), "{error:?}");
+        assert!(!error.is_dns(), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn socks_total_timeout_after_connect_is_a_request_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = primp::Client::builder()
+        .proxy(primp::Proxy::all(format!("socks5h://{}", listener.local_addr().unwrap())).unwrap())
+        .timeout(Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let request = tokio::spawn(client.get("http://lookup.example/").send());
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut greeting = [0; 3];
+    socket.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [5, 1, 0]);
+    socket.write_all(&[5, 0]).await.unwrap();
+    let mut connect = [0; 21];
+    socket.read_exact(&mut connect).await.unwrap();
+    assert_eq!(&connect, b"\x05\x01\x00\x03\x0elookup.example\x00\x50");
+    socket
+        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+        .await
+        .unwrap();
+    let mut request_line = [0; 16];
+    socket.read_exact(&mut request_line).await.unwrap();
+    assert_eq!(&request_line, b"GET / HTTP/1.1\r\n");
+
+    let error = request.await.unwrap().unwrap_err();
+    assert!(error.is_timeout(), "{error:?}");
+    assert!(!error.is_connect(), "{error:?}");
+}
