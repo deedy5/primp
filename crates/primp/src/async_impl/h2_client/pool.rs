@@ -3,7 +3,7 @@ use std::future::Future;
 use foldhash::{HashMap, HashMapExt};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -120,8 +120,12 @@ pub(crate) struct H2ConnectResult {
 pub(crate) struct PooledSendRequest {
     pub(crate) send_request: SendRequest<Bytes>,
     pub(crate) pool_key: String,
+    reservation: StreamReservation,
+}
+
+struct StreamReservation {
     /// Active borrower refcount; at 0 the connection is truly idle.
-    pub(crate) active_streams: Arc<AtomicUsize>,
+    active_streams: Arc<AtomicUsize>,
     /// Notifies waiters when the connection becomes idle (active_streams → 0).
     stream_completed: Arc<tokio::sync::Notify>,
     /// Shared `last_used` timestamp (nanos since epoch in `AtomicU64`),
@@ -131,16 +135,35 @@ pub(crate) struct PooledSendRequest {
     /// The pool's concurrency gate (`PoolInner::max_concurrent_streams`); a
     /// slot frees when `active_streams` drops below this, waking Busy-waiters.
     capacity: usize,
+    /// Present only at zero TTL. Borrowers must not keep the pool alive.
+    retire_on_idle: Option<Arc<IdleRetirement>>,
 }
 
-impl Drop for PooledSendRequest {
-    fn drop(&mut self) {
-        // Decrement active_streams. Use compare_exchange to avoid underflow
-        // if the pool entry was already removed (Arc still valid, count stale).
+struct IdleRetirement {
+    pool: Weak<Mutex<PoolInner>>,
+    key: String,
+}
+
+impl StreamReservation {
+    fn for_body(&self) -> Self {
+        // The request still holds its reservation, so this cannot race with
+        // the connection's final release.
+        self.active_streams.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active_streams: self.active_streams.clone(),
+            stream_completed: self.stream_completed.clone(),
+            last_used: self.last_used.clone(),
+            capacity: self.capacity,
+            retire_on_idle: self.retire_on_idle.clone(),
+        }
+    }
+
+    /// Release one reservation, returning whether this was the last borrower.
+    fn release(&self) -> bool {
         let mut prev = self.active_streams.load(Ordering::Acquire);
         loop {
             if prev == 0 {
-                break;
+                return false;
             }
             if prev == 1 {
                 // Publish the idle timestamp before the sweeper can see zero.
@@ -162,7 +185,7 @@ impl Drop for PooledSendRequest {
                     if old == self.capacity || old == 1 {
                         self.stream_completed.notify_waiters();
                     }
-                    break;
+                    return old == 1;
                 }
                 Err(actual) => {
                     // Another thread changed the count — retry with the
@@ -171,6 +194,23 @@ impl Drop for PooledSendRequest {
                 }
             }
         }
+    }
+}
+
+impl Drop for StreamReservation {
+    fn drop(&mut self) {
+        if let Some(retirement) = &self.retire_on_idle {
+            if let Some(pool) = retirement.pool.upgrade() {
+                // Checkout uses this same lock. Publish zero and retire the
+                // exact entry before a checkout can reserve it again.
+                let mut pool = recover_lock(&pool);
+                if self.release() {
+                    pool.retire_connection(&retirement.key, &self.active_streams);
+                }
+                return;
+            }
+        }
+        self.release();
     }
 }
 
@@ -297,6 +337,7 @@ struct PoolInner {
     connections: HashMap<String, PooledEntry>,
     in_progress: HashMap<String, InProgress>,
     idle_timeout: Option<Duration>,
+    retire_on_idle: Option<Weak<Mutex<PoolInner>>>,
     max_connections: usize,
     /// Concurrency gate: when `active_streams` reaches this on a pooled
     /// connection, [`try_reuse`] reports `Busy`. The real h2 stream limit is
@@ -314,9 +355,36 @@ impl PoolInner {
             connections: HashMap::new(),
             in_progress: HashMap::new(),
             idle_timeout,
+            retire_on_idle: None,
             max_connections,
             max_concurrent_streams: max_concurrent_streams.max(1),
         }
+    }
+
+    fn idle_retirement(&self, key: &str) -> Option<Arc<IdleRetirement>> {
+        self.retire_on_idle.as_ref().map(|pool| {
+            Arc::new(IdleRetirement {
+                pool: pool.clone(),
+                key: key.to_owned(),
+            })
+        })
+    }
+
+    fn retire_connection(&mut self, key: &str, identity: &Arc<AtomicUsize>) -> bool {
+        if !self
+            .connections
+            .get(key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.active_streams, identity))
+        {
+            return false;
+        }
+        if let Some(mut entry) = self.connections.remove(key) {
+            entry.stream_completed.notify_waiters();
+            // A dead or draining connection can still be serving other streams.
+            entry.detach_driver_until_idle();
+            return true;
+        }
+        false
     }
 
     /// Check for a reusable connection. Returns `None` (removing stale
@@ -395,10 +463,13 @@ impl PoolInner {
             PooledSendRequest {
                 send_request: tx,
                 pool_key: key.to_string(),
-                active_streams,
-                stream_completed,
-                last_used,
-                capacity: self.max_concurrent_streams,
+                reservation: StreamReservation {
+                    active_streams,
+                    stream_completed,
+                    last_used,
+                    capacity: self.max_concurrent_streams,
+                    retire_on_idle: self.idle_retirement(key),
+                },
             },
             tls_info,
         )
@@ -571,11 +642,14 @@ impl Pool {
         max_concurrent_streams: usize,
     ) -> Self {
         Pool {
-            inner: Arc::new(Mutex::new(PoolInner::new(
-                idle_timeout,
-                max_connections.max(1),
-                max_concurrent_streams,
-            ))),
+            inner: Arc::new_cyclic(|inner| {
+                let mut pool =
+                    PoolInner::new(idle_timeout, max_connections.max(1), max_concurrent_streams);
+                if idle_timeout == Some(Duration::ZERO) {
+                    pool.retire_on_idle = Some(inner.clone());
+                }
+                Mutex::new(pool)
+            }),
             cleanup_handle: Arc::new(Mutex::new(None)),
             is_owner: true,
         }
@@ -794,11 +868,14 @@ impl Pool {
                         return Ok(ConnectOutcome::H2(GetOrConnectResult {
                             pooled: PooledSendRequest {
                                 send_request: tx,
+                                reservation: StreamReservation {
+                                    active_streams,
+                                    stream_completed,
+                                    last_used,
+                                    capacity: guard.max_concurrent_streams,
+                                    retire_on_idle: guard.idle_retirement(&key),
+                                },
                                 pool_key: key,
-                                active_streams,
-                                stream_completed,
-                                last_used,
-                                capacity: guard.max_concurrent_streams,
                             },
                             tls_info: h2_result.tls_info,
                         }));
@@ -838,35 +915,7 @@ impl Pool {
     /// so a server-initiated close does not leave a dead entry until idle
     /// timeout. Safe when no entry exists.
     pub(crate) fn remove_dead_connection(&self, key: &str, identity: &Arc<AtomicUsize>) -> bool {
-        let mut guard = recover_lock(&self.inner);
-        if let Some(entry) = guard.connections.get_mut(key) {
-            // Only remove if this is still the same connection (same Arc
-            // pointer). A newer connection inserted for the same key will
-            // have a different Arc, so we skip removal.
-            if !Arc::ptr_eq(&entry.active_streams, identity) {
-                return false;
-            }
-        }
-        if let Some(mut entry) = guard.connections.remove(key) {
-            // Signal waiters before removing so they can retry. Matches the
-            // pattern in clear_expired / insert eviction. Without this, a
-            // waiter in the Busy branch of get_or_connect stays parked in notified.await until
-            // the in-flight request (if any) finishes and its Drop fires
-            // notify_waiters() — or never, if the request is stuck on a dead
-            // connection that will never deliver more data.
-            entry.stream_completed.notify_waiters();
-            // Detach instead of aborting: external callers can reach here
-            // while other streams are still in flight on this connection
-            // (e.g. after a graceful GOAWAY whose last-stream-id is beyond
-            // them); aborting the shared driver would truncate those
-            // responses. `detach_driver_until_idle` aborts only once idle
-            // (and immediately when already idle, which covers the driver
-            // self-call path where aborting its own finished task is moot).
-            entry.detach_driver_until_idle();
-            true
-        } else {
-            false
-        }
+        recover_lock(&self.inner).retire_connection(key, identity)
     }
 
     /// Start one shared cleanup task on first use of the pool.
@@ -878,7 +927,10 @@ impl Pool {
         if handle.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
-        let Some(timeout) = recover_lock(&self.inner).idle_timeout else {
+        let Some(timeout) = recover_lock(&self.inner)
+            .idle_timeout
+            .filter(|timeout| !timeout.is_zero())
+        else {
             return;
         };
         let interval = (timeout / 2).max(Duration::from_millis(1));
@@ -923,8 +975,7 @@ impl PoolClient {
         // BrokenPipe (see h2_pool_saturation).
         let is_empty_body = http_body::Body::is_end_stream(&body);
 
-        // Clone send_request: send_request() takes self by value, and a
-        // partial move of PooledSendRequest would skip its Drop impl.
+        // Clone send_request so the reservation stays held through the send.
         let mut tx = pooled.send_request.clone();
 
         for attempt in 0..=MAX_REFUSED_RETRIES {
@@ -936,7 +987,7 @@ impl PoolClient {
                 // reuse it and fail again. This closes the TOCTOU window where
                 // other tasks could get a Reused handle for the dead connection
                 // before the driver task exits and calls remove_dead_connection.
-                pool.remove_dead_connection(&pooled.pool_key, &pooled.active_streams);
+                pool.remove_dead_connection(&pooled.pool_key, &pooled.reservation.active_streams);
                 return Err(error::request(e));
             }
 
@@ -948,7 +999,10 @@ impl PoolClient {
                         // connection died in the interim. Remove it so the next
                         // request does not reuse a dead entry before the driver
                         // task observes the close and cleans up.
-                        pool.remove_dead_connection(&pooled.pool_key, &pooled.active_streams);
+                        pool.remove_dead_connection(
+                            &pooled.pool_key,
+                            &pooled.reservation.active_streams,
+                        );
                         return Err(error::request(e));
                     }
                 };
@@ -1051,21 +1105,9 @@ impl PoolClient {
                         .get(http::header::CONTENT_LENGTH)
                         .and_then(|v: &http::HeaderValue| v.to_str().ok())
                         .and_then(|s: &str| s.parse::<u64>().ok());
-                    // Clone active_streams into H2ResponseBody. new() increments the
-                    // count so the connection stays marked as busy during streaming.
-                    let active = Some(Arc::clone(&pooled.active_streams));
-                    let stream_completed = Some(Arc::clone(&pooled.stream_completed));
-                    let last_used = Some(Arc::clone(&pooled.last_used));
                     return Ok(Response::from_parts(
                         parts,
-                        H2ResponseBody::new(
-                            recv_stream,
-                            content_length,
-                            active,
-                            stream_completed,
-                            last_used,
-                            Some(pooled.capacity),
-                        ),
+                        H2ResponseBody::new(recv_stream, content_length, pooled.reservation.for_body()),
                     ));
                 }
                 Err(e) => {
@@ -1084,7 +1126,10 @@ impl PoolClient {
                         continue;
                     }
                     if !e.is_reset() {
-                        pool.remove_dead_connection(&pooled.pool_key, &pooled.active_streams);
+                        pool.remove_dead_connection(
+                            &pooled.pool_key,
+                            &pooled.reservation.active_streams,
+                        );
                     }
                     return Err(error::request(e));
                 }
@@ -1101,18 +1146,8 @@ pub(crate) struct H2ResponseBody {
     content_length: Option<u64>,
     consumed: u64,
     saw_end_of_data: bool,
-    /// Prevents connection eviction while the response body is being streamed.
-    /// Incremented in [`new`] and decremented in [`Drop`].
-    active_streams: Option<Arc<AtomicUsize>>,
-    /// Notifies waiters when the connection becomes idle.
-    stream_completed: Option<Arc<tokio::sync::Notify>>,
-    /// Shared handle to the pool entry's `last_used` timestamp, refreshed when
-    /// this body is dropped and `active_streams` returns to 0 (see [`Drop`]).
-    last_used: Option<Arc<AtomicU64>>,
-    /// The pool's stream-concurrency gate (`PoolInner::max_concurrent_streams`),
-    /// if this body belongs to a pooled connection. A slot is freed when
-    /// `active_streams` crosses below this value — used to notify Busy-waiters.
-    capacity: Option<usize>,
+    /// Kept until the receive stream is dropped.
+    reservation: StreamReservation,
 }
 
 impl std::fmt::Debug for H2ResponseBody {
@@ -1123,48 +1158,9 @@ impl std::fmt::Debug for H2ResponseBody {
             .field("saw_end_of_data", &self.saw_end_of_data)
             .field(
                 "active_streams",
-                &self
-                    .active_streams
-                    .as_ref()
-                    .map(|a| a.load(Ordering::Relaxed)),
+                &self.reservation.active_streams.load(Ordering::Relaxed),
             )
             .finish()
-    }
-}
-
-impl Drop for H2ResponseBody {
-    fn drop(&mut self) {
-        if let Some(ref count) = self.active_streams {
-            let mut prev = count.load(Ordering::Acquire);
-            loop {
-                if prev == 0 {
-                    break;
-                }
-                if prev == 1 {
-                    if let Some(ref timestamp) = self.last_used {
-                        timestamp.fetch_max(now_nanos(), Ordering::Release);
-                    }
-                }
-                match count.compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(old) => {
-                        // Notify parked Busy-waiters whenever a stream slot frees
-                        // (count crossed below the concurrency gate), matching the
-                        // PooledSendRequest drop path — otherwise waiters would
-                        // only ever wake on full idle and starve under sustained
-                        // load, where the count never reaches 0.
-                        if old == self.capacity.unwrap_or(usize::MAX) || old == 1 {
-                            if let Some(ref notify) = self.stream_completed {
-                                notify.notify_waiters();
-                            }
-                        }
-                        break;
-                    }
-                    Err(actual) => {
-                        prev = actual;
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1172,27 +1168,15 @@ impl H2ResponseBody {
     fn new(
         stream: h2::RecvStream,
         content_length: Option<u64>,
-        active_streams: Option<Arc<AtomicUsize>>,
-        stream_completed: Option<Arc<tokio::sync::Notify>>,
-        last_used: Option<Arc<AtomicU64>>,
-        capacity: Option<usize>,
+        reservation: StreamReservation,
     ) -> Self {
-        // Increment active_streams so the connection stays busy during
-        // streaming. Paired with Drop: try_reuse +1, this +1, PooledSendRequest::drop
-        // -1, Drop -1 — reaches 0 only when the body is fully consumed.
-        if let Some(ref count) = active_streams {
-            count.fetch_add(1, Ordering::AcqRel);
-        }
         H2ResponseBody {
             stream,
             trailers: None,
             content_length,
             consumed: 0,
             saw_end_of_data: false,
-            active_streams,
-            stream_completed,
-            last_used,
-            capacity,
+            reservation,
         }
     }
 }
@@ -1540,10 +1524,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_zero_idle_timeout_spawns_cleanup() {
+    async fn test_zero_idle_timeout_skips_cleanup() {
         let pool = Pool::new(Some(Duration::ZERO), 256, DEFAULT_H2_MAX_CONCURRENT_STREAMS);
         pool.spawn_idle_cleanup();
-        assert!(recover_lock(&pool.cleanup_handle).is_some());
+        assert!(recover_lock(&pool.cleanup_handle).is_none());
     }
 
     #[tokio::test]
@@ -2173,16 +2157,17 @@ mod tests {
         let pooled = PooledSendRequest {
             send_request: send_request.clone(),
             pool_key: key.clone(),
-            active_streams: Arc::clone(&identity),
-            stream_completed: {
-                let g = recover_lock(&pool.inner);
-                Arc::clone(&g.connections[&key].stream_completed)
+            reservation: {
+                let inner = recover_lock(&pool.inner);
+                let entry = &inner.connections[&key];
+                StreamReservation {
+                    active_streams: Arc::clone(&identity),
+                    stream_completed: entry.stream_completed.clone(),
+                    last_used: entry.last_used.clone(),
+                    capacity: DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+                    retire_on_idle: None,
+                }
             },
-            last_used: {
-                let g = recover_lock(&pool.inner);
-                Arc::clone(&g.connections[&key].last_used)
-            },
-            capacity: DEFAULT_H2_MAX_CONCURRENT_STREAMS,
         };
 
         let req = http::Request::builder()
@@ -2302,7 +2287,7 @@ mod tests {
     /// on checkout. When it later returned to idle, `clear_expired` /
     /// `try_reuse` treated it as expired and aborted its healthy driver. The
     /// fix refreshes `last_used` when `active_streams` transitions back to 0 via
-    /// the `PooledSendRequest` / `H2ResponseBody` Drop impls.
+    /// the `StreamReservation` held by a request or response body.
     #[tokio::test]
     async fn last_used_refreshed_on_idle_return_prevents_eviction() {
         let idle_timeout = Duration::from_millis(50);
