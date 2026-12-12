@@ -767,3 +767,99 @@ async fn preconfigured_tcp_tls_cannot_be_used_for_explicit_http3() {
         .unwrap_err();
     assert!(unavailable.is_builder(), "{unavailable:?}");
 }
+
+#[test]
+fn http2_idle_connection_closes_when_client_is_built_outside_runtime() {
+    use std::time::Duration;
+
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http2_prior_knowledge()
+        .pool_idle_timeout(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let mut server = server::http(|_| async { http::Response::new("hello".into()) });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let response = client
+            .get(format!("http://{}/", server.addr()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), http::Version::HTTP_2);
+        assert_eq!(response.text().await.unwrap(), "hello");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !server
+                .events()
+                .iter()
+                .any(|event| matches!(event, server::Event::ConnectionClosed))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("idle HTTP/2 socket should close without another request");
+    });
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn http2_zero_idle_timeout_closes_only_after_last_response() {
+    use std::time::Duration;
+
+    let tail = std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut server = server::http({
+        let tail = tail.clone();
+        move |req| {
+            let tail = tail.clone();
+            async move {
+                let body = if req.uri().path() == "/stream" {
+                    use futures_util::{StreamExt, stream};
+                    primp::Body::wrap_stream(
+                        stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"head"))])
+                            .chain(stream::once(async move {
+                                tail.notified().await;
+                                Ok(bytes::Bytes::from_static(b"tail"))
+                            })),
+                    )
+                } else {
+                    primp::Body::from("hello")
+                };
+                http::Response::new(body)
+            }
+        }
+    });
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http2_prior_knowledge()
+        .pool_idle_timeout(Duration::ZERO)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://{}", server.addr());
+    let mut streaming = client.get(format!("{url}/stream")).send().await.unwrap();
+    assert_eq!(streaming.chunk().await.unwrap().unwrap(), "head");
+
+    let sibling = client.get(&url).send().await.unwrap();
+    assert_eq!(sibling.text().await.unwrap(), "hello");
+    let events = server.events();
+    assert_eq!(events.len(), 1, "both streams should share one connection");
+    assert!(matches!(events[0], server::Event::ConnectionAccepted));
+
+    tail.notify_one();
+    assert_eq!(streaming.text().await.unwrap(), "tail");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !server
+            .events()
+            .iter()
+            .any(|event| matches!(event, server::Event::ConnectionClosed))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("idle HTTP/2 socket should close without another request");
+}
