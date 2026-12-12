@@ -364,16 +364,7 @@ mod tests {
         alpn_protocols: Vec<Vec<u8>>,
         body: Vec<u8>,
     ) -> (SocketAddr, Arc<AtomicUsize>) {
-        let cert = std::fs::read("tests/support/server.cert").unwrap();
-        let key = std::fs::read("tests/support/server.key").unwrap();
-        let cert_der = CertificateDer::from(cert);
-        let key_der = PrivateKeyDer::try_from(key).unwrap();
-        let mut tls = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der], key_der)
-            .unwrap();
-        tls.alpn_protocols = alpn_protocols;
-        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        let acceptor = tls_acceptor(alpn_protocols);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -411,6 +402,66 @@ mod tests {
         });
 
         (addr, accepts)
+    }
+
+    fn tls_acceptor(alpn_protocols: Vec<Vec<u8>>) -> TlsAcceptor {
+        let cert = CertificateDer::from(std::fs::read("tests/support/server.cert").unwrap());
+        let key =
+            PrivateKeyDer::try_from(std::fs::read("tests/support/server.key").unwrap()).unwrap();
+        let mut tls = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        tls.alpn_protocols = alpn_protocols;
+        TlsAcceptor::from(Arc::new(tls))
+    }
+
+    #[tokio::test]
+    async fn h2_connect_waiter_takes_over_after_failed_tls_handshake() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let client = Client::builder()
+            .no_proxy()
+            .http2_prior_knowledge()
+            .danger_accept_invalid_certs(true)
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let leader = tokio::spawn(client.get(&url).send());
+        let (failed_socket, _) = listener.accept().await.unwrap();
+        let mut waiter = Box::pin(client.get(url).send());
+        poll_fn(|cx| {
+            assert!(waiter.as_mut().poll(cx).is_pending());
+            assert!(listener.poll_accept(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(failed_socket);
+        assert!(leader.await.unwrap().is_err());
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let tls = tls_acceptor(vec![b"h2".to_vec()])
+                .accept(socket)
+                .await
+                .unwrap();
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(tls),
+                    service_fn(|_| async {
+                        Ok::<_, std::convert::Infallible>(http::Response::new(Body::from(
+                            "recovered",
+                        )))
+                    }),
+                )
+                .await
+                .unwrap();
+        });
+        assert_eq!(waiter.await.unwrap().text().await.unwrap(), "recovered");
+        server.abort();
     }
 
     /// Issues `n` sequential requests to `addr` and asserts each returns `"hello"`.

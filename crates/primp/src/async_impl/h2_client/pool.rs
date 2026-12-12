@@ -261,7 +261,6 @@ static SENTINEL_ID: AtomicU64 = AtomicU64::new(1);
 /// completion or failure), then re-check the pool.
 struct InProgress {
     tx: watch::Sender<()>,
-    created: Instant,
     /// Unique ID so InProgressGuard only removes the sentinel it inserted.
     id: u64,
 }
@@ -476,7 +475,7 @@ impl PoolInner {
         );
     }
 
-    /// Remove expired connections and stale in-progress sentinels.
+    /// Remove expired idle connections. In-flight dials are owned by their guards.
     fn clear_expired(&mut self) {
         // Remove expired connections if idle_timeout is configured.
         if let Some(idle_timeout) = self.idle_timeout {
@@ -509,21 +508,6 @@ impl PoolInner {
                 }
             }
         }
-        // Clean up stale sentinels from panicked connecting tasks.
-        // Threshold: 2x idle timeout (or 60s), capped at 1 hour.
-        const MAX_STALE_THRESHOLD: Duration = Duration::from_secs(3600);
-        let stale_threshold = self
-            .idle_timeout
-            .map(|t| t.saturating_mul(2).min(MAX_STALE_THRESHOLD))
-            .unwrap_or(Duration::from_secs(60));
-        self.in_progress.retain(|key, entry| {
-            if entry.created.elapsed() > stale_threshold {
-                warn!("h2 pool: removing stale in-progress sentinel for {:?}", key);
-                false
-            } else {
-                true
-            }
-        });
     }
 }
 
@@ -713,17 +697,12 @@ impl Pool {
                     let mut guard = recover_lock(&self.inner);
                     if let Some(entry) = guard.in_progress.get(&key) {
                         (Some(entry.tx.subscribe()), 0)
+                    } else if guard.connections.contains_key(&key) {
+                        continue;
                     } else {
                         let (tx, _rx) = watch::channel(());
                         let id = SENTINEL_ID.fetch_add(1, Ordering::Relaxed);
-                        guard.in_progress.insert(
-                            key.clone(),
-                            InProgress {
-                                tx,
-                                created: Instant::now(),
-                                id,
-                            },
-                        );
+                        guard.in_progress.insert(key.clone(), InProgress { tx, id });
                         (None, id)
                     }
                 };
@@ -841,7 +820,7 @@ impl Pool {
                         }));
                     }
                     Ok(H2ConnectOutcome::Http1 {
-                        key,
+                        key: http1_key,
                         stream,
                         tls_info,
                     }) => {
@@ -855,7 +834,7 @@ impl Pool {
                         }
                         _progress_guard.completed = true;
                         return Ok(ConnectOutcome::Http1 {
-                            key,
+                            key: http1_key,
                             stream,
                             tls_info,
                         });
@@ -1710,7 +1689,6 @@ mod tests {
                 key.clone(),
                 InProgress {
                     tx: tx1,
-                    created: Instant::now(),
                     id: 1,
                 },
             );
@@ -1753,7 +1731,6 @@ mod tests {
                 key.clone(),
                 InProgress {
                     tx: tx1,
-                    created: Instant::now(),
                     id: 1,
                 },
             );
@@ -1795,7 +1772,6 @@ mod tests {
                 key.clone(),
                 InProgress {
                     tx: tx1,
-                    created: Instant::now(),
                     id: 1,
                 },
             );
@@ -1820,41 +1796,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_clear_expired_removes_stale_sentinels() {
-        let pool = PoolInner::new(
-            Some(Duration::from_millis(10)),
-            256,
+    async fn idle_cleanup_does_not_interrupt_a_live_dial() {
+        let pool = Arc::new(Mutex::new(PoolInner::new(
+            Some(Duration::ZERO),
+            4,
             DEFAULT_H2_MAX_CONCURRENT_STREAMS,
-        );
-        let inner = Arc::new(Mutex::new(pool));
-
-        // Insert a stale sentinel (created long ago)
-        let (tx, _rx) = watch::channel(());
-        {
-            let mut guard = inner.lock().unwrap();
-            guard.in_progress.insert(
-                "key".to_string(),
-                InProgress {
-                    tx,
-                    created: Instant::now() - Duration::from_millis(100),
-                    id: 1,
-                },
-            );
-        }
-
-        // Wait for stale_threshold to pass
-        tokio::time::sleep(Duration::from_millis(25)).await;
-
-        {
-            let mut guard = inner.lock().unwrap();
-            guard.clear_expired();
-        }
-
-        let guard = inner.lock().unwrap();
+        )));
+        let (tx, mut rx) = watch::channel(());
+        recover_lock(&pool)
+            .in_progress
+            .insert("key".to_owned(), InProgress { tx, id: 1 });
+        let dial = InProgressGuard {
+            inner: pool.clone(),
+            key: "key".to_owned(),
+            completed: false,
+            sentinel_id: 1,
+        };
+        recover_lock(&pool).clear_expired();
         assert!(
-            guard.in_progress.is_empty(),
-            "stale sentinel should be removed"
+            rx.has_changed().is_ok(),
+            "idle cleanup closed the dial notification"
         );
+        drop(dial);
+        assert!(rx.changed().await.is_err());
     }
 
     #[test]
@@ -1880,27 +1844,6 @@ mod tests {
         pool.clear_expired();
         assert!(pool.connections.is_empty());
         assert!(pool.in_progress.is_empty());
-    }
-
-    #[test]
-    fn test_pool_inner_clear_expired_no_idle_timeout() {
-        let mut pool = PoolInner::new(None, 256, DEFAULT_H2_MAX_CONCURRENT_STREAMS);
-        let (tx, _rx) = watch::channel(());
-        pool.in_progress.insert(
-            "key".to_string(),
-            InProgress {
-                tx,
-                created: Instant::now() - Duration::from_secs(999),
-                id: 1,
-            },
-        );
-        pool.clear_expired();
-        // No idle_timeout: connections are not expired, but stale sentinels
-        // are still cleaned up using a 60-second default threshold.
-        assert!(
-            !pool.in_progress.contains_key("key"),
-            "stale sentinel should be removed even when idle_timeout is None"
-        );
     }
 
     #[test]
@@ -2233,7 +2176,6 @@ mod tests {
                 key.clone(),
                 InProgress {
                     tx,
-                    created: Instant::now(),
                     id: 1,
                 },
             );
