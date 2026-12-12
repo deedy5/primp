@@ -21,10 +21,10 @@ use http_body_util::BodyExt;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 
+use crate::async_impl::BoxBody;
 use crate::async_impl::body::Body;
 use crate::async_impl::h2_client::pool::AsyncStream;
-use crate::async_impl::BoxBody;
-use crate::error::{request, BoxError};
+use crate::error::{BoxError, request};
 use crate::tls::TlsInfo;
 use crate::util::recover_lock;
 
@@ -119,7 +119,7 @@ impl Http1Pool {
     }
 
     fn spawn_idle_cleanup(&self) {
-        let Some(timeout) = self.idle_timeout.filter(|t| !t.is_zero()) else {
+        let Some(timeout) = self.idle_timeout.filter(|timeout| !timeout.is_zero()) else {
             return;
         };
         let mut cleanup_handle = recover_lock(&self.cleanup_handle);
@@ -143,8 +143,6 @@ impl Http1Pool {
             }
         }));
     }
-
-
 
     #[cfg(test)]
     pub(crate) fn clear(&self) {
@@ -429,6 +427,11 @@ fn host_authority(uri: &Uri) -> Option<String> {
 }
 /// Park the most recently returned sender.
 fn return_sender(pool: &Http1Pool, key: &str, sender: SendRequest, tls_info: Option<TlsInfo>) {
+    if pool.idle_timeout == Some(Duration::ZERO) {
+        drop(sender);
+        return_sender_discard(pool, key);
+        return;
+    }
     let mut g = recover_lock(&pool.inner);
     if let Some(entry) = g.get_mut(key) {
         entry.busy = entry.busy.saturating_sub(1);
@@ -1037,14 +1040,15 @@ mod tests {
         guard.park();
 
         // The entry now holds an idle sender.
-        assert!(pool
-            .inner
-            .lock()
-            .unwrap()
-            .get(&key)
-            .unwrap()
-            .sender
-            .is_some());
+        assert!(
+            pool.inner
+                .lock()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .sender
+                .is_some()
+        );
 
         // Backdate the idle timestamp beyond the timeout.
         {
@@ -1079,6 +1083,29 @@ mod tests {
         assert_eq!(recover_lock(&pool.inner).get(key).unwrap().busy, 1);
         drop(busy);
         assert_eq!(pool.len(), 1, "the outstanding loan can still return");
+    }
+
+    #[tokio::test]
+    async fn zero_idle_timeout_discards_on_return_without_cleanup() {
+        let pool = Http1Pool::with_idle_timeout(1, Some(Duration::ZERO));
+        let key = "http:zero-idle.example.com:80";
+        let (response, mut peer) = request_with_pending_body(&pool, key).await;
+        assert!(recover_lock(&pool.cleanup_handle).is_none());
+        assert_eq!(recover_lock(&pool.inner)[key].busy, 1);
+
+        peer.write_all(b"body").await.unwrap();
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "body"
+        );
+        assert!(!recover_lock(&pool.inner).contains_key(key));
+
+        let mut byte = [0];
+        let read = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte))
+            .await
+            .expect("idle HTTP/1.1 connection should close without another request")
+            .unwrap();
+        assert_eq!(read, 0);
     }
 
     #[tokio::test]

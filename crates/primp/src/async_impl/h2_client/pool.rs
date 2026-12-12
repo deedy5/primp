@@ -592,6 +592,7 @@ impl Pool {
         connector: &H2Connector,
         uri: &Uri,
     ) -> Result<ConnectOutcome, crate::error::BoxError> {
+        self.spawn_idle_cleanup();
         let key = pool_key(uri);
 
         let mut retries = 0;
@@ -869,7 +870,7 @@ impl Pool {
     }
 
     /// Start one shared cleanup task on first use of the pool.
-    pub(crate) fn spawn_idle_cleanup(&self) {
+    fn spawn_idle_cleanup(&self) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -877,10 +878,7 @@ impl Pool {
         if handle.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
-        let Some(timeout) = recover_lock(&self.inner)
-            .idle_timeout
-            .filter(|timeout| !timeout.is_zero())
-        else {
+        let Some(timeout) = recover_lock(&self.inner).idle_timeout else {
             return;
         };
         let interval = (timeout / 2).max(Duration::from_millis(1));
@@ -1542,10 +1540,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_zero_idle_timeout_does_not_spawn_cleanup() {
+    async fn test_zero_idle_timeout_spawns_cleanup() {
         let pool = Pool::new(Some(Duration::ZERO), 256, DEFAULT_H2_MAX_CONCURRENT_STREAMS);
         pool.spawn_idle_cleanup();
-        assert!(recover_lock(&pool.cleanup_handle).is_none());
+        assert!(recover_lock(&pool.cleanup_handle).is_some());
     }
 
     #[tokio::test]
