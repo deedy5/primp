@@ -5,12 +5,12 @@
 //! the counter used to count Busy-waiter cycles, failing requests with a bare
 //! string error after 1000 wake-up races).
 
-mod support;
-use support::server;
-
 use std::time::Duration;
 
 use primp::Client;
+
+mod support;
+use support::server;
 
 /// ~1100 concurrent requests against one slow h2 connection (pool gate 2 →
 /// 1 in-flight at a time): the last winner accumulates ~1100 wake-up races,
@@ -54,4 +54,51 @@ async fn many_concurrent_requests_all_succeed_on_one_saturated_connection() {
 
     drop(client);
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn capacity_eviction_allows_an_active_response_to_finish() {
+    let mut first = server::http(|_| async { http::Response::new(vec![b'x'; 1_000_000].into()) });
+    let mut second = server::http(|_| async { http::Response::new("second".into()) });
+    let client = Client::builder()
+        .no_proxy()
+        .http2_prior_knowledge()
+        .pool_max_connections(1)
+        .pool_idle_timeout(None)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let active = client
+        .get(format!("http://{}/", first.addr()))
+        .send()
+        .await
+        .unwrap();
+    let other = client
+        .get(format!("http://{}/", second.addr()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.text().await.unwrap(), "second");
+    assert_eq!(active.bytes().await.unwrap(), vec![b'x'; 1_000_000]);
+    wait_for_disconnect(&mut first).await;
+
+    drop(client);
+    wait_for_disconnect(&mut second).await;
+}
+
+async fn wait_for_disconnect(server: &mut server::Server) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if server
+                .events()
+                .iter()
+                .any(|event| matches!(event, server::Event::ConnectionClosed))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("H2 driver must close its connection");
 }

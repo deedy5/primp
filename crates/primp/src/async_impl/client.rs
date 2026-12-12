@@ -1125,7 +1125,7 @@ impl ClientBuilder {
             // legacy hyper_util pool's pool_max_idle_per_host handling.
             let pool_max =
                 fallback_pool_max(config.pool_max_idle_per_host, config.pool_max_connections);
-            let mut pool = Pool::new(config.pool_idle_timeout, pool_max, max_streams);
+            let pool = Pool::new(config.pool_idle_timeout, pool_max, max_streams);
             pool.spawn_idle_cleanup();
             pool
         };
