@@ -51,6 +51,50 @@ pub(crate) struct H3Connector {
     connect_timeout: Option<Duration>,
 }
 
+#[cfg(any(
+    target_os = "android",
+    target_os = "fuchsia",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "solaris",
+    target_os = "tvos",
+    target_os = "visionos",
+    target_os = "watchos",
+))]
+fn bind_interface(sock: &socket2::Socket, addr: SocketAddr, interface: &str) -> io::Result<()> {
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    sock.bind_device(Some(interface.as_bytes()))?;
+    #[cfg(any(
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "macos",
+        target_os = "solaris",
+        target_os = "tvos",
+        target_os = "visionos",
+        target_os = "watchos",
+    ))]
+    {
+        let c_interface = std::ffi::CString::new(interface).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "interface name contains NUL")
+        })?;
+        let idx = unsafe { libc::if_nametoindex(c_interface.as_ptr()) };
+        let idx = std::num::NonZeroU32::new(idx).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("interface {interface} not found"),
+            )
+        })?;
+        match addr {
+            SocketAddr::V4(_) => sock.bind_device_by_index_v4(Some(idx))?,
+            SocketAddr::V6(_) => sock.bind_device_by_index_v6(Some(idx))?,
+        }
+    }
+    let _ = addr;
+    Ok(())
+}
+
 impl H3Connector {
     pub fn new(
         resolver: DynResolver,
@@ -59,6 +103,19 @@ impl H3Connector {
         transport_config: TransportConfig,
         client_config: H3ClientConfig,
         connect_timeout: Option<Duration>,
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        interface: Option<String>,
     ) -> Result<H3Connector, BoxError> {
         let mut config = quinn_config;
         // FIXME: Replace this when there is a setter.
@@ -70,6 +127,50 @@ impl H3Connector {
             None => "[::]:0".parse::<SocketAddr>().unwrap(),
         };
 
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        let mut endpoint = if let Some(iface) = &interface {
+            let udp = socket2::Socket::new(
+                socket2::Domain::for_address(socket_addr),
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            if socket_addr.is_ipv6() {
+                if let Err(err) = udp.set_only_v6(false) {
+                    log::debug!("unable to make socket dual-stack: {err}");
+                }
+            }
+            bind_interface(&udp, socket_addr, iface)?;
+            udp.bind(&socket_addr.into())?;
+            let runtime = quinn::default_runtime().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "no quinn runtime available")
+            })?;
+            Endpoint::new(quinn::EndpointConfig::default(), None, udp.into(), runtime)?
+        } else {
+            Endpoint::client(socket_addr)?
+        };
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        )))]
         let mut endpoint = Endpoint::client(socket_addr)?;
         endpoint.set_default_client_config(config);
 
