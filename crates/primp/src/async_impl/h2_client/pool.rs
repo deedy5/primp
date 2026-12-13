@@ -963,10 +963,7 @@ impl PoolClient {
         req: Request<crate::async_impl::body::Body>,
         pool: &Pool,
     ) -> Result<Response<H2ResponseBody>, crate::Error> {
-        const MAX_REFUSED_RETRIES: usize = 2;
-
-        let (parts, mut body) = req.into_parts();
-        let body_source = body.try_clone();
+        let (parts, body) = req.into_parts();
         // Bodyless requests (GET, HEAD, DELETE without body) must close the
         // stream on HEADERS (END_STREAM) instead of sending a trailing empty
         // DATA frame. primp-h2 0.4.19 counts empty DATA toward a lifetime
@@ -978,165 +975,135 @@ impl PoolClient {
         // Clone send_request so the reservation stays held through the send.
         let mut tx = pooled.send_request.clone();
 
-        for attempt in 0..=MAX_REFUSED_RETRIES {
-            // Check for a connection error or a pending stream on this handle.
-            // Readiness on a fresh clone does not reserve stream capacity.
-            if let Err(e) = std::future::poll_fn(|cx| tx.poll_ready(cx)).await {
-                // The connection is likely dead (GOAWAY, FIN, or transport error).
-                // Proactively remove it from the pool so the next request does not
-                // reuse it and fail again. This closes the TOCTOU window where
-                // other tasks could get a Reused handle for the dead connection
-                // before the driver task exits and calls remove_dead_connection.
+        // Check for a connection error or a pending stream on this handle.
+        // Readiness on a fresh clone does not reserve stream capacity.
+        if let Err(e) = std::future::poll_fn(|cx| tx.poll_ready(cx)).await {
+            // The connection is likely dead (GOAWAY, FIN, or transport error).
+            // Proactively remove it from the pool so the next request does not
+            // reuse it and fail again. This closes the TOCTOU window where
+            // other tasks could get a Reused handle for the dead connection
+            // before the driver task exits and calls remove_dead_connection.
+            pool.remove_dead_connection(&pooled.pool_key, &pooled.reservation.active_streams);
+            return Err(error::request(e));
+        }
+
+        let (response_fut, send_stream) = match tx
+            .send_request(Request::from_parts(parts, ()), is_empty_body)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                // send_request failed after poll_ready succeeded — the
+                // connection died in the interim. Remove it so the next
+                // request does not reuse a dead entry before the driver
+                // task observes the close and cleans up.
                 pool.remove_dead_connection(&pooled.pool_key, &pooled.reservation.active_streams);
                 return Err(error::request(e));
             }
+        };
 
-            let (response_fut, send_stream) =
-                match tx.send_request(Request::from_parts(parts.clone(), ()), is_empty_body) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        // send_request failed after poll_ready succeeded — the
-                        // connection died in the interim. Remove it so the next
-                        // request does not reuse a dead entry before the driver
-                        // task observes the close and cleans up.
-                        pool.remove_dead_connection(
-                            &pooled.pool_key,
-                            &pooled.reservation.active_streams,
-                        );
-                        return Err(error::request(e));
-                    }
-                };
-
-            // Stream the request body frame by frame instead of buffering.
-            // Bodyless requests already closed the stream on HEADERS above;
-            // skip streaming and the trailing empty DATA frame entirely.
-            if !is_empty_body {
-                let mut send_stream = Some(send_stream);
-                let mut request_body = if attempt == 0 {
-                    std::mem::take(&mut body)
-                } else {
-                    body_source
-                        .as_ref()
-                        .and_then(|source| source.try_clone())
-                        .ok_or_else(|| {
-                            error::request("h2 stream refused: request body cannot be replayed")
-                        })?
-                };
-                while let Some(frame) = request_body.frame().await {
-                    let frame = frame.map_err(error::request)?;
-                    match frame.into_data() {
-                        Ok(data) => {
-                            if !data.is_empty() {
-                                match send_stream.as_mut() {
-                                    Some(stream) => {
-                                        // Gate large chunks on flow-control window to
-                                        // bound memory; small bodies use direct send.
-                                        if data.len() <= 1024 {
-                                            stream
-                                                .send_data(data, false)
-                                                .map_err(error::request)?;
-                                        } else {
-                                            let mut remaining = data;
-                                            while !remaining.is_empty() {
-                                                let len = remaining.len();
-                                                stream.reserve_capacity(len);
-                                                let capacity = std::future::poll_fn(|cx| {
-                                                    stream.poll_capacity(cx)
-                                                })
-                                                .await;
-                                                let capacity = match capacity {
-                                                    Some(Ok(c)) => c,
-                                                    Some(Err(e)) => {
-                                                        return Err(error::request(e));
-                                                    }
-                                                    None => {
-                                                        return Err(error::request(
-                                                            std::io::Error::new(
-                                                                std::io::ErrorKind::BrokenPipe,
-                                                                "h2 stream closed while waiting for capacity",
-                                                            ),
-                                                        ));
-                                                    }
-                                                };
-                                                if capacity == 0 {
-                                                    tokio::task::yield_now().await;
-                                                    continue;
+        // Stream the request body frame by frame instead of buffering.
+        // Bodyless requests already closed the stream on HEADERS above;
+        // skip streaming and the trailing empty DATA frame entirely.
+        'upload: {
+            if is_empty_body {
+                break 'upload;
+            }
+            let mut body = body;
+            let mut send_stream = Some(send_stream);
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(error::request)?;
+                match frame.into_data() {
+                    Ok(data) => {
+                        if !data.is_empty() {
+                            match send_stream.as_mut() {
+                                Some(stream) => {
+                                    // Gate large chunks on flow-control window to
+                                    // bound memory; small bodies use direct send.
+                                    if data.len() <= 1024 {
+                                        stream.send_data(data, false).map_err(error::request)?;
+                                    } else {
+                                        let mut remaining = data;
+                                        while !remaining.is_empty() {
+                                            let len = remaining.len();
+                                            stream.reserve_capacity(len);
+                                            let capacity =
+                                                std::future::poll_fn(|cx| stream.poll_capacity(cx))
+                                                    .await;
+                                            let capacity = match capacity {
+                                                Some(Ok(c)) => c,
+                                                Some(Err(e)) => {
+                                                    return Err(error::request(e));
                                                 }
-                                                let to_send =
-                                                    std::cmp::min(capacity, remaining.len());
-                                                let chunk = remaining.split_to(to_send);
-                                                stream
-                                                    .send_data(chunk, false)
-                                                    .map_err(error::request)?;
+                                                // The response future preserves the peer's reset reason.
+                                                None => break 'upload,
+                                            };
+                                            if capacity == 0 {
+                                                tokio::task::yield_now().await;
+                                                continue;
                                             }
+                                            let to_send = std::cmp::min(capacity, remaining.len());
+                                            let chunk = remaining.split_to(to_send);
+                                            stream
+                                                .send_data(chunk, false)
+                                                .map_err(error::request)?;
                                         }
                                     }
-                                    None => {
-                                        // Data after trailers — protocol violation.
-                                        return Err(error::request("data frame after trailers"));
-                                    }
+                                }
+                                None => {
+                                    // Data after trailers — protocol violation.
+                                    return Err(error::request("data frame after trailers"));
                                 }
                             }
                         }
-                        Err(frame) => {
-                            if let Ok(trailers) = frame.into_trailers() {
-                                if let Some(mut stream) = send_stream.take() {
-                                    stream.send_trailers(trailers).map_err(error::request)?;
-                                }
+                    }
+                    Err(frame) => {
+                        if let Ok(trailers) = frame.into_trailers() {
+                            if let Some(mut stream) = send_stream.take() {
+                                stream.send_trailers(trailers).map_err(error::request)?;
                             }
-                            // Frame is not data — must be trailers. If into_trailers()
-                            // also fails, skip the unknown frame type.
                         }
+                        // Frame is not data — must be trailers. If into_trailers()
+                        // also fails, skip the unknown frame type.
                     }
                 }
-                // Signal end of request body.
-                if let Some(mut stream) = send_stream.take() {
-                    stream
-                        .send_data(Bytes::new(), true)
-                        .map_err(error::request)?;
-                }
-            } // end non-empty body streaming
-
-            match response_fut.await {
-                Ok(response) => {
-                    let (parts, recv_stream) = response.into_parts();
-                    let content_length = parts
-                        .headers
-                        .get(http::header::CONTENT_LENGTH)
-                        .and_then(|v: &http::HeaderValue| v.to_str().ok())
-                        .and_then(|s: &str| s.parse::<u64>().ok());
-                    return Ok(Response::from_parts(
-                        parts,
-                        H2ResponseBody::new(recv_stream, content_length, pooled.reservation.for_body()),
-                    ));
-                }
-                Err(e) => {
-                    // A connection-level failure (GOAWAY, transport/IO error,
-                    // or the connection going away) means this pooled entry is
-                    // dead. Remove it so subsequent requests do not reuse it
-                    // before the driver task observes the close. A per-stream
-                    // RST from the peer (e.reason() set, e.is_reset()) leaves
-                    // the connection usable, so those are left in the pool.
-                    if e.is_reset()
-                        && e.is_remote()
-                        && e.reason() == Some(h2::Reason::REFUSED_STREAM)
-                        && attempt < MAX_REFUSED_RETRIES
-                        && body_source.is_some()
-                    {
-                        continue;
-                    }
-                    if !e.is_reset() {
-                        pool.remove_dead_connection(
-                            &pooled.pool_key,
-                            &pooled.reservation.active_streams,
-                        );
-                    }
-                    return Err(error::request(e));
-                }
+            }
+            // Signal end of request body.
+            if let Some(mut stream) = send_stream.take() {
+                stream
+                    .send_data(Bytes::new(), true)
+                    .map_err(error::request)?;
             }
         }
 
-        Err(error::request("h2 stream refused after maximum retries"))
+        match response_fut.await {
+            Ok(response) => {
+                let (parts, recv_stream) = response.into_parts();
+                let content_length = parts
+                    .headers
+                    .get(http::header::CONTENT_LENGTH)
+                    .and_then(|v: &http::HeaderValue| v.to_str().ok())
+                    .and_then(|s: &str| s.parse::<u64>().ok());
+                Ok(Response::from_parts(
+                    parts,
+                    H2ResponseBody::new(recv_stream, content_length, pooled.reservation.for_body()),
+                ))
+            }
+            Err(e) => {
+                // A connection-level failure (GOAWAY, transport/IO error,
+                // or the connection going away) means this pooled entry is
+                // dead. Remove it so subsequent requests do not reuse it
+                // before the driver task observes the close. A per-stream
+                // RST from the peer (e.reason() set, e.is_reset()) leaves
+                // the connection usable, so those are left in the pool.
+                if !e.is_reset() {
+                    pool.remove_dead_connection(
+                        &pooled.pool_key,
+                        &pooled.reservation.active_streams,
+                    );
+                }
+                Err(error::request(e))
+            }
+        }
     }
 }
 
@@ -2619,28 +2586,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_stream_twice_with_replayable_body_is_retried_with_fresh_copy() {
-        let upload = Bytes::from_static(b"replayable-data");
+    async fn refused_stream_during_upload_is_returned_to_retry_policy() {
+        let upload = Bytes::from(vec![b'x'; 64 * 1024]);
         let (io_client, io_server) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
             let mut conn = h2::server::Builder::new()
+                .initial_window_size(0)
                 .handshake::<_, bytes::Bytes>(io_server)
                 .await
                 .unwrap();
-            let mut accepted = 0;
-            while let Some(Ok((request, mut send))) = conn.accept().await {
-                accepted += 1;
-                if accepted <= 2 {
-                    let _ = send.send_reset(h2::Reason::REFUSED_STREAM);
-                    continue;
-                }
-                let mut body = request.into_body();
-                let mut received = Vec::new();
-                while let Some(Ok(data)) = body.data().await {
-                    received.extend_from_slice(&data);
-                }
-                let mut response = send.send_response(http::Response::new(()), false).unwrap();
-                response.send_data(Bytes::from(received), true).unwrap();
+            while let Some(Ok((_request, mut send))) = conn.accept().await {
+                send.send_reset(h2::Reason::REFUSED_STREAM);
             }
         });
 
@@ -2665,17 +2621,23 @@ mod tests {
             }
         };
 
-        let body = crate::async_impl::body::Body::reusable(upload.clone());
+        let body = crate::async_impl::body::Body::reusable(upload);
         let request = http::Request::builder().uri("/").body(body).unwrap();
-        let response = PoolClient::send_request(pooled, request, &pool)
-            .await
-            .expect("a replayable request must retry a remote REFUSED_STREAM");
-        let received = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        assert_eq!(&received[..], &upload[..]);
-        drop(server_task);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            PoolClient::send_request(pooled, request, &pool),
+        )
+        .await
+        .unwrap();
+        let Err(error) = result else {
+            panic!("expected remote stream reset");
+        };
+        let reset = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<h2::Error>())
+            .unwrap_or_else(|| panic!("expected typed HTTP/2 error: {error:?}"));
+        assert!(reset.is_remote());
+        assert_eq!(reset.reason(), Some(h2::Reason::REFUSED_STREAM));
+        server_task.abort();
     }
 
     /// Build a live `SendRequest` from a throwaway duplex handshake. The
