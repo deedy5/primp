@@ -92,7 +92,11 @@ async fn out_of_scope_retryables_do_not_drain_the_budget() {
         }
     });
 
-    let client = primp::Client::builder().retry(retries).build().unwrap();
+    let client = primp::Client::builder()
+        .no_proxy()
+        .retry(retries)
+        .build()
+        .unwrap();
 
     // Enough out-of-scope retryable responses to exhaust the shared budget
     // (TpsBudget withdrawal is 5 tokens each; reserve is 500). If these drained
@@ -122,57 +126,95 @@ async fn out_of_scope_retryables_do_not_drain_the_budget() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_retries_have_a_limit() {
-    let _ = env_logger::try_init();
+    for negotiate in [false, true] {
+        assert_h2_retry_count(negotiate, false, 3).await;
+        assert_h2_retry_count(negotiate, true, 1).await;
+    }
+}
 
-    // The default policy (no budget) retries protocol nacks exactly
-    // `max_retries_per_request` (2) times on top of the original: 3 wire
-    // hits in total. tower::retry always sends one more attempt than
-    // `clone_request` grants (the taken clone), and the final attempt's
-    // failure never reaches `retry()`, so the count is exact.
-    //
-    // A hyper server cannot produce a retryable error here: hyper's
-    // `find_source::<h2::Error>` matches against the REGISTRY h2 type,
-    // while the handler error in this test would be the FORK `h2::Error` —
-    // a type mismatch sends INTERNAL_ERROR, which is not retryable. A raw
-    // fork-h2 server instead sends genuine remote per-stream
-    // REFUSED_STREAM resets.
-    //
-    // Layering: each tower attempt passes through the h2 pool, which itself
-    // retries REFUSED_STREAM up to MAX_REFUSED_RETRIES (32) on the same
-    // connection for replayable bodies. A persistently-refusing server
-    // therefore sees 3 tower attempts × 33 pool attempts = 99 wire hits
-    // before the final error surfaces.
-    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+async fn assert_h2_retry_count(negotiate: bool, disable_retry: bool, expected: usize) {
+    use tokio_rustls::rustls::{
+        self,
+        pki_types::{CertificateDer, PrivateKeyDer},
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits2 = hits.clone();
     let server_task = tokio::spawn(async move {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _ = addr_tx.send(listener.local_addr().unwrap());
         let (io, _) = listener.accept().await.unwrap();
-        let mut conn = h2::server::Builder::new()
-            .handshake::<_, bytes::Bytes>(io)
-            .await
-            .unwrap();
-        while let Some(Ok((_req, mut send))) = conn.accept().await {
-            hits2.fetch_add(1, Ordering::Relaxed);
-            let _ = send.send_reset(h2::Reason::REFUSED_STREAM);
+        if negotiate {
+            let cert = CertificateDer::from(include_bytes!("support/server.cert").to_vec());
+            let key =
+                PrivateKeyDer::try_from(include_bytes!("support/server.key").to_vec()).unwrap();
+            let mut tls = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap();
+            tls.alpn_protocols = vec![b"h2".to_vec()];
+            let io = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+                .accept(io)
+                .await
+                .unwrap();
+            refuse_h2_streams(io, hits2).await;
+        } else {
+            refuse_h2_streams(io, hits2).await;
         }
     });
 
-    let client = primp::Client::builder()
-        .http2_prior_knowledge()
-        .build()
-        .unwrap();
-
-    let url = format!("http://{}", addr_rx.await.unwrap());
-
-    let _err = client.get(url).send().await.unwrap_err();
+    let mut builder = primp::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5));
+    let scheme = if negotiate {
+        builder = builder.danger_accept_invalid_certs(true);
+        "https"
+    } else {
+        builder = builder.http2_prior_knowledge();
+        "http"
+    };
+    if disable_retry {
+        builder = builder.retry(primp::retry::never());
+    }
+    let client = builder.build().unwrap();
+    let err = client
+        .put(format!("{scheme}://{addr}"))
+        .body(RETRY_UPLOAD)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(!err.is_timeout(), "{err:?}");
     assert_eq!(
         hits.load(Ordering::Relaxed),
-        99,
-        "default policy must retry exactly max_retries_per_request (2) times on top of the original"
+        expected,
+        "negotiate={negotiate}, disable_retry={disable_retry}"
     );
-    drop(server_task);
+    server_task.abort();
+}
+
+const RETRY_UPLOAD: &str = "replayable-data";
+
+async fn refuse_h2_streams(
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    hits: Arc<AtomicUsize>,
+) {
+    let mut conn = h2::server::handshake(io).await.unwrap();
+    while let Some(Ok((request, mut send))) = conn.accept().await {
+        let hits = hits.clone();
+        tokio::spawn(async move {
+            let mut body = request.into_body();
+            let mut received = Vec::new();
+            while let Some(chunk) = body.data().await {
+                received.extend_from_slice(&chunk.unwrap());
+            }
+            if received != RETRY_UPLOAD.as_bytes() {
+                send.send_reset(h2::Reason::INTERNAL_ERROR);
+                return;
+            }
+            hits.fetch_add(1, Ordering::Relaxed);
+            send.send_reset(h2::Reason::REFUSED_STREAM);
+        });
+    }
 }
 
 // NOTE: using the default "current_thread" runtime here would cause the test to
