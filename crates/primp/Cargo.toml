@@ -83,6 +83,7 @@ hyper = { version = "1.8", features = ["http1", "http2", "client"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "client", "client-legacy", "client-proxy", "tokio"] }
 h2 = { version = "0.4.21", path = "../primp-h2", package = "primp-h2", features = ["unstable"] }
 log = "0.4.17"
+socket2 = { version = "0.6", features = ["all"] }
 percent-encoding = "2.3"
 tokio = { version = "1.0", default-features = false, features = ["net", "time", "io-util", "macros", "sync"] }
 tower = { version = "0.5.2", default-features = false, features = ["retry", "timeout", "util"] }
@@ -103,6 +104,9 @@ h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 quinn = { version = "0.11.1", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
 
+[target.'cfg(any(target_vendor = "apple", target_os = "illumos", target_os = "solaris"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rcgen = "0.14"
 tokio = { version = "1.0", default-features = false, features = ["macros", "rt-multi-thread", "time", "test-util"] }
@@ -119,7 +123,6 @@ doc-comment = "0.3"
 futures-util = { version = "0.3.28", default-features = false, features = ["std", "alloc"] }
 tower = { version = "0.5.2", default-features = false, features = ["limit"] }
 num_cpus = "1.0"
-libc = "0.2"
 tokio-rustls = "0.26"
 huginn-net-tls = "2.0.0-rc"
 md5 = "0.8"

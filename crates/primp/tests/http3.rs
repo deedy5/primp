@@ -372,8 +372,8 @@ async fn http3_request_stream_error() {
 async fn http3_custom_ca_and_crl_control_server_verification() {
     use quinn::crypto::rustls::QuicServerConfig;
     use rcgen::{
-        date_time_ymd, BasicConstraints, CertificateParams, CertificateRevocationListParams, IsCa,
-        Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams, SerialNumber,
+        BasicConstraints, CertificateParams, CertificateRevocationListParams, IsCa, Issuer,
+        KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams, SerialNumber, date_time_ymd,
     };
     use std::sync::Arc;
 
@@ -494,11 +494,13 @@ async fn http3_requires_tls_1_3_with_either_version_selection() {
             .no_proxy()
             .max_tls_version(primp::tls::Version::TLS_1_2)
     };
-    assert!(builder()
-        .http3_prior_knowledge()
-        .build()
-        .unwrap_err()
-        .is_builder());
+    assert!(
+        builder()
+            .http3_prior_knowledge()
+            .build()
+            .unwrap_err()
+            .is_builder()
+    );
 
     let client = builder().build().unwrap();
     let server = server::http(|_| async { http::Response::new("tcp".into()) });
@@ -519,7 +521,7 @@ async fn http3_requires_tls_1_3_with_either_version_selection() {
 #[tokio::test]
 async fn http3_sends_client_identity_and_honors_sni_setting() {
     use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
-    use quinn::rustls::{server::WebPkiClientVerifier, RootCertStore};
+    use quinn::rustls::{RootCertStore, server::WebPkiClientVerifier};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use std::sync::Arc;
 
@@ -612,4 +614,53 @@ async fn http3_sends_client_identity_and_honors_sni_setting() {
         assert_eq!(response.headers()["x-test-sni"], expected);
     }
     task.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn http3_loopback_interface_reaches_ipv4_from_default_endpoint() {
+    let server = server::Http3::new().build(|_| async { http::Response::default() });
+    let response = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .interface("lo")
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap()
+        .get(format!("https://{}/", server.addr()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.version(), http::Version::HTTP_3);
+    assert_eq!(response.status(), http::StatusCode::OK);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn http3_sets_interface_before_binding_link_local_source() {
+    let builder = || {
+        primp::Client::builder()
+            .no_proxy()
+            .http3_prior_knowledge()
+            .interface("/") // Linux interface names cannot contain a slash.
+    };
+    let interface_error = builder().build().unwrap_err();
+    let link_local_error = builder()
+        .local_address("fe80::1".parse::<std::net::IpAddr>().unwrap())
+        .build()
+        .unwrap_err();
+    let raw_os_error = |error: &primp::Error| {
+        error
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap()
+            .raw_os_error()
+            .unwrap()
+    };
+    assert_eq!(
+        raw_os_error(&link_local_error),
+        raw_os_error(&interface_error)
+    );
 }
