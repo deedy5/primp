@@ -664,3 +664,20 @@ async fn http3_sets_interface_before_binding_link_local_source() {
         raw_os_error(&interface_error)
     );
 }
+
+#[tokio::test]
+async fn http3_incompatible_local_address_family_is_a_connect_error() {
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        .resolve("family.test", "[::1]:443".parse().unwrap())
+        .build()
+        .unwrap();
+
+    for url in ["https://[::1]/", "https://family.test/"] {
+        let error = client.get(url).send().await.unwrap_err();
+        assert!(error.is_connect(), "{url}: {error:?}");
+        assert!(!error.is_dns(), "{url}: {error:?}");
+    }
+}
