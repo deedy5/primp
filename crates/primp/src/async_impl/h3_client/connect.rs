@@ -227,6 +227,14 @@ impl H3Connector {
             }
         }
 
+        if ipv6_addrs.is_empty() && ipv4_addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "destination has no addresses compatible with the local address family",
+            )
+            .into());
+        }
+
         let connect_timeout = self.connect_timeout;
 
         if ipv6_addrs.is_empty() {
