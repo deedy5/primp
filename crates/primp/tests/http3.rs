@@ -921,3 +921,169 @@ async fn http3_waiters_share_completed_connect_failure() {
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_cross_origin_sweep_uses_time_since_last_body_finished() {
+    use std::time::Duration;
+
+    let mut first =
+        server::Http3::new().build(|_| async { http::Response::new(primp::Body::from("body")) });
+    let second = server::Http3::new().build(|_| async { http::Response::default() });
+    let first_url = format!("https://{}/", first.addr());
+    let second_url = format!("https://{}/", second.addr());
+    let idle_timeout = Duration::from_millis(200);
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .pool_idle_timeout(idle_timeout)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let body = client.get(&first_url).send().await.unwrap();
+    tokio::time::sleep(idle_timeout * 2).await;
+    client.get(&second_url).send().await.unwrap();
+    assert_eq!(body.text().await.unwrap(), "body");
+    assert_eq!(
+        client
+            .get(&first_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "body"
+    );
+    assert_eq!(
+        first
+            .events()
+            .into_iter()
+            .filter(|event| { matches!(event, server::Event::QuicConnectionEstablished) })
+            .count(),
+        1
+    );
+
+    tokio::time::sleep(idle_timeout * 2).await;
+    client.get(&second_url).send().await.unwrap();
+    wait_for_connection_closed(&mut first).await;
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_active_body_drains_after_client_drops_outside_runtime() {
+    let mut server = server::Http3::new()
+        .build(|_| async { http::Response::new(primp::Body::from(vec![b'x'; 1_000_000])) });
+    let client = primp::Client::builder()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("https://{}/", server.addr()))
+        .send()
+        .await
+        .unwrap();
+    std::thread::spawn(move || drop(client)).join().unwrap();
+    assert_eq!(response.bytes().await.unwrap(), vec![b'x'; 1_000_000]);
+    wait_for_connection_closed(&mut server).await;
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_pool_does_not_retain_overflow_connections() {
+    assert_h3_pool_overflow_closes(1).await;
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_pool_zero_does_not_retain_connections() {
+    assert_h3_pool_overflow_closes(0).await;
+}
+
+#[tokio::test]
+async fn http3_per_host_idle_limit_keeps_connections_to_multiple_origins() {
+    let mut first = server::Http3::new().build(|_| async { http::Response::default() });
+    let second = server::Http3::new().build(|_| async { http::Response::default() });
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .pool_max_idle_per_host(1)
+        .build()
+        .unwrap();
+    for addr in [first.addr(), second.addr(), first.addr()] {
+        client
+            .get(format!("https://{addr}/"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        first
+            .events()
+            .into_iter()
+            .filter(|event| { matches!(event, server::Event::QuicConnectionEstablished) })
+            .count(),
+        1
+    );
+}
+
+#[cfg(feature = "http3")]
+async fn assert_h3_pool_overflow_closes(limit: usize) {
+    let mut first = server::Http3::new()
+        .build(|_| async { http::Response::new(primp::Body::from(vec![b'x'; 1_000_000])) });
+    let mut second = server::Http3::new().build(|_| async { http::Response::default() });
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .pool_max_connections(1)
+        .pool_max_idle_per_host(if limit == 0 { 0 } else { usize::MAX })
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let first_url = format!("https://{}/", first.addr());
+    let active = client.get(&first_url).send().await.unwrap();
+    client
+        .get(format!("https://{}/", second.addr()))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    wait_for_connection_closed(&mut second).await;
+    assert_eq!(active.bytes().await.unwrap(), vec![b'x'; 1_000_000]);
+    if limit == 1 {
+        drop(client);
+    }
+    wait_for_connection_closed(&mut first).await;
+}
+
+#[cfg(feature = "http3")]
+async fn wait_for_connection_closed(server: &mut server::Server) {
+    // Quinn's default idle timeout keeps a retained connection past this deadline.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if server
+            .events()
+            .iter()
+            .any(|e| matches!(e, server::Event::QuicConnectionClosed))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server never saw the HTTP/3 connection close"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}

@@ -4,11 +4,10 @@ use std::future;
 use foldhash::{HashMap, HashMapExt};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 use crate::Body;
@@ -35,24 +34,13 @@ pub struct Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        // Owner tears down drivers; if body still streams, detach until idle.
+        // Drop pooled senders; an active body keeps its driver alive.
         if self.is_owner {
             let mut inner = recover_lock(&self.inner);
             for conn in inner.idle_conns.values_mut() {
-                if conn.active_streams.load(Ordering::Acquire) == 0 {
-                    if let Some(handle) = &conn.connection_task {
-                        handle.abort();
-                    }
-                } else if tokio::runtime::Handle::try_current().is_ok() {
-                    conn.detach_driver_until_idle();
-                } else {
-                    // No runtime — `spawn` would panic; leak so body can finish.
-                    let handle = conn.connection_task.take();
-                    let pool_clone = Arc::clone(&self.inner);
-                    std::mem::forget(handle);
-                    std::mem::forget(pool_clone);
-                }
+                conn.retire_driver();
             }
+            inner.idle_conns.clear();
         }
     }
 }
@@ -135,12 +123,13 @@ impl Clone for Pool {
 }
 
 impl Pool {
-    pub fn new(timeout: Option<Duration>) -> Self {
+    pub fn new(timeout: Option<Duration>, max_connections: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PoolInner {
                 connecting: HashMap::new(),
                 idle_conns: HashMap::new(),
                 timeout,
+                max_connections,
             })),
             is_owner: true,
         }
@@ -169,44 +158,44 @@ impl Pool {
         mut driver: h3::client::Connection<Connection, Bytes>,
         tx: SendRequest<OpenStreams, Bytes>,
     ) -> PoolClient {
-        let (close_tx, close_rx) = std::sync::mpsc::channel();
         let connection_task = tokio::spawn(async move {
             let e = future::poll_fn(|cx| driver.poll_close(cx)).await;
             trace!("poll_close returned error {e:?}");
-            close_tx.send(e).ok();
         });
 
         let active_streams = Arc::new(AtomicUsize::new(0));
-        let stream_completed = Arc::new(Notify::new());
         let idle_timeout = Arc::new(Mutex::new(Instant::now()));
 
         let mut inner = recover_lock(&self.inner);
+        inner.sweep_expired();
 
         // We clean up "connecting" here so we don't have to acquire the lock again.
         let key = lock.forget();
-        let Some(notifier) = inner.connecting.remove(&key) else {
-            unreachable!("there should be one connecting lock at a time");
-        };
+        let notifier = inner.connecting.remove(&key);
         let template = PoolClient::new(tx);
 
         // Send a borrower to awaiters; if there are none, the unsent
         // borrower is dropped and its increment undone.
-        let _ = notifier.send(Some(Ok(template.checked_out(
-            &active_streams,
-            &stream_completed,
-            &idle_timeout,
-        ))));
+        if let Some(notifier) = &notifier {
+            let _ = notifier.send(Some(Ok(
+                template.checked_out(&active_streams, &idle_timeout)
+            )));
+        }
 
-        let mut conn = PoolConnection::new(
+        // The caller is a borrower too: build its handle from the template
+        // while still holding the lock, before insertion, so no entry lookup
+        // is needed afterwards (a concurrent `try_pool` could remove the
+        // just-inserted entry in between and make a re-lock lookup fail).
+        let caller = template.checked_out(&active_streams, &idle_timeout);
+
+        let conn = PoolConnection::new(
             template,
-            close_rx,
             connection_task,
-            active_streams,
-            stream_completed,
-            idle_timeout,
+            Arc::clone(&active_streams),
+            Arc::clone(&idle_timeout),
         );
-        let caller = conn.pool();
         inner.insert(key, conn);
+
         caller
     }
 }
@@ -215,49 +204,65 @@ struct PoolInner {
     connecting: HashMap<Key, watch::Sender<Option<ConnectResult>>>,
     idle_conns: HashMap<Key, PoolConnection>,
     timeout: Option<Duration>,
+    max_connections: usize,
 }
 
 impl PoolInner {
     fn try_pool(&mut self, key: &Key) -> Option<PoolClient> {
-        let timeout = self.timeout;
-        let unusable = self.idle_conns.get(key).is_some_and(|conn| {
-            // remove the connection from the pool if invalid or expired
-            if conn.is_invalid() {
-                return true;
-            }
-
-            if let Some(duration) = timeout {
-                // Only idle connections (no active streams) are considered for
-                // expiry — mirrors H1/H2 `busy == 0` / `active_streams == 0`
-                // gating so a long-held borrow isn't evicted mid-stream.
-                if conn.active_streams.load(Ordering::Acquire) == 0 {
-                    let idle = *recover_lock(&conn.idle_timeout);
-                    if Instant::now().saturating_duration_since(idle) > duration {
-                        return true;
-                    }
-                }
-            }
-
-            false
-        });
-
-        if unusable {
-            trace!("removing unusable pooled HTTP/3 connection...");
-            if let Some(mut conn) = self.idle_conns.remove(key) {
-                conn.detach_driver_until_idle();
-            }
-            return None;
-        }
-
-        self.idle_conns.get_mut(key).map(|conn| conn.pool())
+        self.sweep_expired();
+        self.idle_conns.get_mut(key).map(PoolConnection::pool)
     }
 
     fn insert(&mut self, key: Key, conn: PoolConnection) {
         if let Some(mut old) = self.idle_conns.remove(&key) {
             trace!("h3 pool: replacing existing connection for {key:?}");
-            old.detach_driver_until_idle();
+            old.retire_driver();
+        }
+        // Cap the pool like the h2 pool: evict the longest-idle entry when
+        // full. The per-connection `idle_timeout` timestamp (refreshed on
+        // checkout and when the last borrower returns) is the LRU key, so no
+        // separate ordering field is needed.
+        if self.idle_conns.len() >= self.max_connections {
+            let victim = self
+                .idle_conns
+                .iter()
+                .filter(|(_, c)| c.active_streams.load(Ordering::Acquire) == 0)
+                .min_by_key(|(_, c)| *recover_lock(&c.idle_timeout))
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
+                // The callers hold SendRequest clones, so the unpooled driver
+                // runs until the last borrower closes the connection.
+                return;
+            };
+            if let Some(mut evicted) = self.idle_conns.remove(&victim) {
+                trace!("h3 pool: evicting idle connection for {victim:?} at capacity");
+                evicted.retire_driver();
+            }
         }
         self.idle_conns.insert(key, conn);
+    }
+
+    /// Lazily drop entries that are invalid or past the idle timeout,
+    /// mirroring the h2 pool's `clear_expired` gating (`active_streams == 0`).
+    /// Invalid entries are dropped regardless of borrowers: their driver has
+    /// already signalled close. Active bodies keep a retired driver alive
+    /// until their last sender is dropped.
+    fn sweep_expired(&mut self) {
+        let timeout = self.timeout;
+        let now = Instant::now();
+        self.idle_conns.retain(|key, conn| {
+            let expired = conn.is_invalid()
+                || timeout.is_some_and(|duration| {
+                    conn.active_streams.load(Ordering::Acquire) == 0
+                        && now.saturating_duration_since(*recover_lock(&conn.idle_timeout))
+                            > duration
+                });
+            if expired {
+                trace!("h3 pool: sweeping expired connection for {key:?}");
+                conn.retire_driver();
+            }
+            !expired
+        });
     }
 }
 
@@ -266,38 +271,19 @@ pub struct PoolClient {
     /// None for the pool-stored template client; Some for borrowers.
     /// Borrower Drop decrements `active_streams`.
     active_streams: Option<Arc<AtomicUsize>>,
-    stream_completed: Option<Arc<Notify>>,
     idle_timeout: Option<Arc<Mutex<Instant>>>,
 }
 
 impl Drop for PoolClient {
     fn drop(&mut self) {
         // Only borrowers carry counters; the template never increments.
-        let Some(count) = &self.active_streams else {
+        let (Some(count), Some(idle)) = (&self.active_streams, &self.idle_timeout) else {
             return;
         };
-        let mut prev = count.load(Ordering::Acquire);
-        loop {
-            if prev == 0 {
-                break;
-            }
-            match count.compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(old) => {
-                    // last borrower gone: connection is idle again
-                    if old == 1 {
-                        if let Some(ref idle) = self.idle_timeout {
-                            *idle.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
-                        }
-                        if let Some(ref notify) = self.stream_completed {
-                            notify.notify_waiters();
-                        }
-                    }
-                    break;
-                }
-                Err(actual) => {
-                    prev = actual;
-                }
-            }
+        // A sweep observing zero must wait for the matching idle timestamp.
+        let mut idle = recover_lock(idle);
+        if count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *idle = Instant::now();
         }
     }
 }
@@ -309,7 +295,6 @@ impl Clone for PoolClient {
         let client = Self {
             inner: self.inner.clone(),
             active_streams: self.active_streams.clone(),
-            stream_completed: self.stream_completed.clone(),
             idle_timeout: self.idle_timeout.clone(),
         };
         if let Some(ref count) = client.active_streams {
@@ -324,7 +309,6 @@ impl PoolClient {
         Self {
             inner: tx,
             active_streams: None,
-            stream_completed: None,
             idle_timeout: None,
         }
     }
@@ -334,13 +318,11 @@ impl PoolClient {
     fn checked_out(
         &self,
         active_streams: &Arc<AtomicUsize>,
-        stream_completed: &Arc<Notify>,
         idle_timeout: &Arc<Mutex<Instant>>,
     ) -> Self {
         let client = Self {
             inner: self.inner.clone(),
             active_streams: Some(Arc::clone(active_streams)),
-            stream_completed: Some(Arc::clone(stream_completed)),
             idle_timeout: Some(Arc::clone(idle_timeout)),
         };
         active_streams.fetch_add(1, Ordering::AcqRel);
@@ -366,7 +348,9 @@ impl PoolClient {
         let (mut send, mut recv) = self.inner.send_request(req).await?.split();
 
         let (tx, mut rx) = oneshot::channel::<Result<(), BoxError>>();
+        let borrower = self.clone();
         tokio::spawn(async move {
+            let _borrower = borrower;
             let mut req_body = Pin::new(&mut req_body);
             loop {
                 match std::future::poll_fn(|cx| req_body.as_mut().poll_frame(cx)).await {
@@ -415,9 +399,7 @@ impl PoolClient {
                     recv,
                     resp.headers(),
                     rx,
-                    self.active_streams.clone(),
-                    self.stream_completed.clone(),
-                    self.idle_timeout.clone(),
+                    self.clone(),
                 ));
                 Ok(resp.map(|_| resp_body))
             }
@@ -426,81 +408,54 @@ impl PoolClient {
 }
 
 pub struct PoolConnection {
-    // This receives errors from polling h3 driver.
-    close_rx: Receiver<h3::error::ConnectionError>,
     /// Pool-stored template client (uncounted); borrowers are clones via
     /// [`PoolConnection::pool`].
     client: PoolClient,
     idle_timeout: Arc<Mutex<Instant>>,
-    /// Driver task handle, aborted on eviction or pool drop (the driver
-    /// holds the quinn connection — without aborting, it leaks).
+    /// Driver task handle. Idle retirement aborts it; active retirement
+    /// detaches it until the last sender closes the connection.
     connection_task: Option<tokio::task::JoinHandle<()>>,
     /// Borrow count (checked-out `PoolClient`s + response bodies); at 0 the
     /// connection is truly idle and its driver can be aborted.
     active_streams: Arc<AtomicUsize>,
-    /// Notifies waiters when the connection becomes idle (active_streams → 0).
-    stream_completed: Arc<Notify>,
 }
 
 impl PoolConnection {
     pub fn new(
         client: PoolClient,
-        close_rx: Receiver<h3::error::ConnectionError>,
         connection_task: tokio::task::JoinHandle<()>,
         active_streams: Arc<AtomicUsize>,
-        stream_completed: Arc<Notify>,
         idle_timeout: Arc<Mutex<Instant>>,
     ) -> Self {
         Self {
-            close_rx,
             client,
             idle_timeout,
             connection_task: Some(connection_task),
             active_streams,
-            stream_completed,
         }
     }
 
     pub fn pool(&mut self) -> PoolClient {
         *recover_lock(&self.idle_timeout) = Instant::now();
-        self.client.checked_out(
-            &self.active_streams,
-            &self.stream_completed,
-            &self.idle_timeout,
-        )
+        self.client
+            .checked_out(&self.active_streams, &self.idle_timeout)
     }
 
     pub fn is_invalid(&self) -> bool {
-        match self.close_rx.try_recv() {
-            Err(TryRecvError::Empty) => false,
-            Err(TryRecvError::Disconnected) => true,
-            Ok(_) => true,
-        }
+        self.connection_task
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
     }
 
-    /// Abort the driver once the connection is truly idle; if streams are
-    /// still active, a watcher task aborts when `active_streams` hits 0
-    /// (aborting mid-stream would kill in-flight responses).
-    fn detach_driver_until_idle(&mut self) {
+    /// Abort an idle driver. An active driver exits when the last h3
+    /// `SendRequest` drops and closes the connection.
+    fn retire_driver(&mut self) {
         let Some(handle) = self.connection_task.take() else {
             return;
         };
         if self.active_streams.load(Ordering::Acquire) == 0 {
             handle.abort();
-            return;
         }
-        let active_streams = Arc::clone(&self.active_streams);
-        let stream_completed = Arc::clone(&self.stream_completed);
-        tokio::spawn(async move {
-            loop {
-                let notified = stream_completed.notified();
-                if active_streams.load(Ordering::Acquire) == 0 {
-                    handle.abort();
-                    return;
-                }
-                notified.await;
-            }
-        });
     }
 }
 
@@ -508,11 +463,7 @@ struct Incoming<S, B> {
     inner: h3::client::RequestStream<S, B>,
     content_length: Option<u64>,
     send_rx: oneshot::Receiver<Result<(), BoxError>>,
-    /// Shared counters cloned from the borrower: keep the connection busy
-    /// while the body streams, so the driver is not aborted mid-body.
-    active_streams: Option<Arc<AtomicUsize>>,
-    stream_completed: Option<Arc<Notify>>,
-    idle_timeout: Option<Arc<Mutex<Instant>>>,
+    _borrower: PoolClient,
 }
 
 impl<S, B> Incoming<S, B> {
@@ -520,13 +471,8 @@ impl<S, B> Incoming<S, B> {
         stream: h3::client::RequestStream<S, B>,
         headers: &http::header::HeaderMap,
         send_rx: oneshot::Receiver<Result<(), BoxError>>,
-        active_streams: Option<Arc<AtomicUsize>>,
-        stream_completed: Option<Arc<Notify>>,
-        idle_timeout: Option<Arc<Mutex<Instant>>>,
+        borrower: PoolClient,
     ) -> Self {
-        if let Some(ref count) = active_streams {
-            count.fetch_add(1, Ordering::AcqRel);
-        }
         Self {
             inner: stream,
             content_length: headers
@@ -534,39 +480,7 @@ impl<S, B> Incoming<S, B> {
                 .and_then(|h| h.to_str().ok())
                 .and_then(|v| v.parse().ok()),
             send_rx,
-            active_streams,
-            stream_completed,
-            idle_timeout,
-        }
-    }
-}
-
-impl<S, B> Drop for Incoming<S, B> {
-    fn drop(&mut self) {
-        let Some(count) = &self.active_streams else {
-            return;
-        };
-        let mut prev = count.load(Ordering::Acquire);
-        loop {
-            if prev == 0 {
-                break;
-            }
-            match count.compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(old) => {
-                    if old == 1 {
-                        if let Some(ref idle) = self.idle_timeout {
-                            *recover_lock(idle) = Instant::now();
-                        }
-                        if let Some(ref notify) = self.stream_completed {
-                            notify.notify_waiters();
-                        }
-                    }
-                    break;
-                }
-                Err(actual) => {
-                    prev = actual;
-                }
-            }
+            _borrower: borrower,
         }
     }
 }
