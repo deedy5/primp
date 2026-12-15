@@ -785,3 +785,34 @@ async fn http3_pending_handshake_survives_same_family_fallback() {
     relay_task.abort();
     assert_eq!(result.unwrap().version(), http::Version::HTTP_3);
 }
+
+#[tokio::test]
+async fn http3_pending_request_reuses_connection_after_client_drop() {
+    let mut server = server::Http3::new().build(|_| async { http::Response::default() });
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let url = format!("https://{}", server.addr());
+    client
+        .get(&url)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let request = client.get(url).send();
+    drop(client);
+    request.await.unwrap().bytes().await.unwrap();
+    assert_eq!(
+        server
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, server::Event::QuicConnectionEstablished))
+            .count(),
+        1
+    );
+}
