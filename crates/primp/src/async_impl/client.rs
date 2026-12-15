@@ -1240,7 +1240,13 @@ impl ClientBuilder {
                 #[cfg(feature = "http3")]
                 h3_client: match h3_connector {
                     Some(h3_connector) => {
-                        let h3_service = H3Client::new(h3_connector, config.pool_idle_timeout);
+                        let pool_max = if config.pool_max_idle_per_host == 0 {
+                            0
+                        } else {
+                            config.pool_max_connections
+                        };
+                        let h3_service =
+                            H3Client::new(h3_connector, config.pool_idle_timeout, pool_max);
                         let base = tower::retry::Retry::new(retry_policy.clone(), h3_service);
                         #[cfg(feature = "cookies")]
                         let base = CookieService::new(base, config.cookie_store.clone());
@@ -1748,10 +1754,11 @@ impl ClientBuilder {
         self
     }
 
-    /// Sets the maximum number of H2 connections to keep in the pool.
+    /// Sets the maximum number of connections to retain in each of the HTTP/2
+    /// and HTTP/3 pools.
     ///
-    /// When the pool is full, the oldest idle connection is evicted to make
-    /// room for a new one.
+    /// At capacity, the pool can evict an idle connection or use a new
+    /// connection without retaining it.
     ///
     /// Default is 256.
     pub fn pool_max_connections(mut self, max: usize) -> ClientBuilder {

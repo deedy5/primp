@@ -25,9 +25,13 @@ pub(crate) struct H3Client {
 }
 
 impl H3Client {
-    pub fn new(connector: H3Connector, pool_timeout: Option<Duration>) -> Self {
+    pub fn new(
+        connector: H3Connector,
+        pool_timeout: Option<Duration>,
+        max_connections: usize,
+    ) -> Self {
         H3Client {
-            pool: Pool::new(pool_timeout),
+            pool: Pool::new(pool_timeout, max_connections),
             connector,
         }
     }
