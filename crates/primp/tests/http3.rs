@@ -681,3 +681,107 @@ async fn http3_incompatible_local_address_family_is_a_connect_error() {
         assert!(!error.is_dns(), "{url}: {error:?}");
     }
 }
+
+#[tokio::test]
+async fn http3_accepts_an_unrepresentable_connect_deadline() {
+    let server = server::Http3::new().build(|_| async { http::Response::default() });
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .connect_timeout(std::time::Duration::MAX)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let url = format!("https://{}/", server.addr());
+    let response = client.get(url).send().await.unwrap();
+    assert_eq!(response.version(), http::Version::HTTP_3);
+}
+
+#[tokio::test]
+async fn http3_connect_budget_includes_dns_and_multiple_addrs() {
+    use std::{net::SocketAddr, time::Duration};
+    struct Resolver([SocketAddr; 2]);
+    impl primp::dns::Resolve for Resolver {
+        fn resolve(&self, _: primp::dns::Name) -> primp::dns::Resolving {
+            let addrs = self.0;
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Ok(Box::new(addrs.into_iter()) as primp::dns::Addrs)
+            })
+        }
+    }
+    let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .dns_resolver(Resolver([
+            first.local_addr().unwrap(),
+            second.local_addr().unwrap(),
+        ]))
+        .connect_timeout(Duration::from_millis(250))
+        .build()
+        .unwrap();
+    let error = tokio::time::timeout(
+        Duration::from_millis(450),
+        client.get("https://budget.test/").send(),
+    )
+    .await
+    .expect("the same deadline must cover DNS and both handshakes")
+    .unwrap_err();
+    assert!(
+        error.is_connect() && error.is_timeout() && !error.is_dns(),
+        "{error:?}"
+    );
+    let mut buf = [0; 2048];
+    second
+        .try_recv_from(&mut buf)
+        .expect("the second candidate must get a share of the budget");
+}
+
+#[tokio::test]
+async fn http3_pending_handshake_survives_same_family_fallback() {
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+
+    let server = server::Http3::new().build(|_| async { http::Response::default() });
+    let server_addr = server.addr();
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let stalled = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addresses = [relay.local_addr().unwrap(), stalled.local_addr().unwrap()];
+
+    let relay_task = tokio::spawn(async move {
+        let mut buf = [0; 2048];
+        let (len, client_addr) = relay.recv_from(&mut buf).await.unwrap();
+        relay.send_to(&buf[..len], server_addr).await.unwrap();
+
+        // Keep the first QUIC handshake pending until the IPv4 fallback starts.
+        stalled.recv_from(&mut buf).await.unwrap();
+        loop {
+            let (len, from) = relay.recv_from(&mut buf).await.unwrap();
+            let to = if from == server_addr {
+                client_addr
+            } else {
+                server_addr
+            };
+            relay.send_to(&buf[..len], to).await.unwrap();
+        }
+    });
+
+    let result = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .resolve_to_addrs("fallback.test", &addresses)
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+        .get("https://fallback.test/")
+        .send()
+        .await;
+    relay_task.abort();
+    assert_eq!(result.unwrap().version(), http::Version::HTTP_3);
+}
