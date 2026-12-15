@@ -816,3 +816,108 @@ async fn http3_pending_request_reuses_connection_after_client_drop() {
         1
     );
 }
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn http3_waiter_survives_cancelled_handshake_leaders() {
+    use std::future::{self, Future};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Context;
+    use std::time::Duration;
+
+    struct Resolver {
+        addr: SocketAddr,
+        calls: Arc<AtomicUsize>,
+    }
+    impl primp::dns::Resolve for Resolver {
+        fn resolve(&self, name: primp::dns::Name) -> primp::dns::Resolving {
+            assert_eq!(name.as_str(), "quic.test");
+            if self.calls.fetch_add(1, Ordering::Relaxed) < 3 {
+                Box::pin(future::pending())
+            } else {
+                Box::pin(future::ready(Ok(
+                    Box::new([self.addr].into_iter()) as primp::dns::Addrs
+                )))
+            }
+        }
+    }
+
+    let mut server = server::Http3::new().build(|_| async { http::Response::default() });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .dns_resolver(Resolver {
+            addr: server.addr(),
+            calls: calls.clone(),
+        })
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("https://quic.test:{}/", server.addr().port());
+    let mut waiter = Box::pin(client.get(&url).send());
+    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    for attempt in 1..=3 {
+        let mut leader = Box::pin(client.get(&url).send());
+        assert!(leader.as_mut().poll(&mut cx).is_pending());
+        assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(calls.load(Ordering::Relaxed), attempt);
+        drop(leader);
+    }
+
+    let follower = client.get(&url).send();
+    let (response, second) = tokio::join!(waiter, follower);
+    assert_eq!(response.unwrap().status(), 200);
+    assert_eq!(second.unwrap().status(), 200);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        server
+            .events()
+            .into_iter()
+            .filter(|event| { matches!(event, server::Event::QuicConnectionEstablished) })
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn http3_waiters_share_completed_connect_failure() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct FailingResolver(Arc<AtomicUsize>);
+    impl primp::dns::Resolve for FailingResolver {
+        fn resolve(&self, _: primp::dns::Name) -> primp::dns::Resolving {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Err("resolver failed".into())
+            })
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .dns_cache_ttl(Duration::ZERO)
+        .dns_resolver(FailingResolver(calls.clone()))
+        .build()
+        .unwrap();
+    let url = "https://quic.test/";
+    let (first, second, third) = tokio::join!(
+        client.get(url).send(),
+        client.get(url).send(),
+        client.get(url).send(),
+    );
+    assert!(
+        [first, second, third]
+            .into_iter()
+            .all(|r| r.unwrap_err().is_dns())
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}

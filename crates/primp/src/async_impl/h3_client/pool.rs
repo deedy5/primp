@@ -6,15 +6,15 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::task::{ready, Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::sync::{oneshot, watch, Notify};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::async_impl::body::ResponseBody;
-use crate::error::{BoxError, Error, Kind};
-use crate::util::recover_lock;
 use crate::Body;
+use crate::async_impl::body::ResponseBody;
+use crate::error::{BoxError, Error, Kind, SharedError};
+use crate::util::recover_lock;
 use bytes::Buf;
 use h3::client::SendRequest;
 use h3_quinn::{Connection, OpenStreams};
@@ -23,6 +23,7 @@ use http::{Request, Response, Uri};
 use log::{error, trace};
 
 pub(super) type Key = (Scheme, Authority);
+type ConnectResult = Result<PoolClient, SharedError>;
 
 pub struct Pool {
     inner: Arc<Mutex<PoolInner>>,
@@ -66,14 +67,15 @@ struct ConnectingLockInner {
 pub struct ConnectingLock(Option<ConnectingLockInner>);
 
 /// A waiter that receives updates when a connection is established or its
-/// attempt fails (e.g. when the connecting lock is dropped on error).
+/// attempt fails. A dropped lock without a result means the dial was cancelled.
 pub struct ConnectingWaiter {
-    receiver: watch::Receiver<Option<PoolClient>>,
+    receiver: watch::Receiver<Option<ConnectResult>>,
 }
 
 pub enum Connecting {
     /// A connection attempt is already in progress; subscribe for updates.
     InProgress(ConnectingWaiter),
+    Ready(PoolClient),
     /// The connection lock is acquired; you may initiate a new connection.
     Acquired(ConnectingLock),
 }
@@ -89,6 +91,19 @@ impl ConnectingLock {
         // lock
         self.0.take().unwrap().key
     }
+
+    pub(super) fn fail(mut self, error: BoxError) -> BoxError {
+        if let Some(ConnectingLockInner { key, pool }) = self.0.take() {
+            if let Some(notifier) = recover_lock(&pool).connecting.remove(&key) {
+                if notifier.receiver_count() > 0 {
+                    let error = SharedError(Arc::new(error));
+                    let _ = notifier.send(Some(Err(error.clone())));
+                    return Box::new(error);
+                }
+            }
+        }
+        error
+    }
 }
 
 impl Drop for ConnectingLock {
@@ -102,12 +117,11 @@ impl Drop for ConnectingLock {
 }
 
 impl ConnectingWaiter {
-    pub async fn receive(mut self) -> Option<PoolClient> {
+    pub async fn receive(mut self) -> Option<Result<PoolClient, BoxError>> {
         self.receiver.wait_for(Option::is_some).await.ok()?;
         let guard = self.receiver.borrow_and_update();
-        let client = guard.as_ref()?;
         // clone counts as borrower; the watch-held original balances on drop
-        Some(client.clone())
+        Some(guard.as_ref()?.clone().map_err(|e| Box::new(e) as BoxError))
     }
 }
 
@@ -136,7 +150,9 @@ impl Pool {
     pub fn connecting(&self, key: &Key) -> Connecting {
         let mut inner = recover_lock(&self.inner);
 
-        if let Some(sender) = inner.connecting.get(key) {
+        if let Some(client) = inner.try_pool(key) {
+            Connecting::Ready(client)
+        } else if let Some(sender) = inner.connecting.get(key) {
             Connecting::InProgress(ConnectingWaiter {
                 receiver: sender.subscribe(),
             })
@@ -145,41 +161,6 @@ impl Pool {
             inner.connecting.insert(key.clone(), tx);
             Connecting::Acquired(ConnectingLock::new(key.clone(), Arc::clone(&self.inner)))
         }
-    }
-
-    pub fn try_pool(&self, key: &Key) -> Option<PoolClient> {
-        let mut inner = recover_lock(&self.inner);
-        let timeout = inner.timeout;
-        let unusable = inner.idle_conns.get(key).is_some_and(|conn| {
-            // remove the connection from the pool if invalid or expired
-            if conn.is_invalid() {
-                return true;
-            }
-
-            if let Some(duration) = timeout {
-                // Only idle connections (no active streams) are considered for
-                // expiry — mirrors H1/H2 `busy == 0` / `active_streams == 0`
-                // gating so a long-held borrow isn't evicted mid-stream.
-                if conn.active_streams.load(Ordering::Acquire) == 0 {
-                    let idle = *recover_lock(&conn.idle_timeout);
-                    if Instant::now().saturating_duration_since(idle) > duration {
-                        return true;
-                    }
-                }
-            }
-
-            false
-        });
-
-        if unusable {
-            trace!("removing unusable pooled HTTP/3 connection...");
-            if let Some(mut conn) = inner.idle_conns.remove(key) {
-                conn.detach_driver_until_idle();
-            }
-            return None;
-        }
-
-        inner.idle_conns.get_mut(key).map(|conn| conn.pool())
     }
 
     pub fn new_connection(
@@ -210,13 +191,13 @@ impl Pool {
 
         // Send a borrower to awaiters; if there are none, the unsent
         // borrower is dropped and its increment undone.
-        let _ = notifier.send(Some(template.checked_out(
+        let _ = notifier.send(Some(Ok(template.checked_out(
             &active_streams,
             &stream_completed,
             &idle_timeout,
-        )));
+        ))));
 
-        let conn = PoolConnection::new(
+        let mut conn = PoolConnection::new(
             template,
             close_rx,
             connection_task,
@@ -224,26 +205,53 @@ impl Pool {
             stream_completed,
             idle_timeout,
         );
-        inner.insert(key.clone(), conn);
-        drop(inner);
-
-        // The caller is a borrower too: it holds the response body as it
-        // streams on this connection.
-        recover_lock(&self.inner)
-            .idle_conns
-            .get_mut(&key)
-            .map(PoolConnection::pool)
-            .expect("just inserted")
+        let caller = conn.pool();
+        inner.insert(key, conn);
+        caller
     }
 }
 
 struct PoolInner {
-    connecting: HashMap<Key, watch::Sender<Option<PoolClient>>>,
+    connecting: HashMap<Key, watch::Sender<Option<ConnectResult>>>,
     idle_conns: HashMap<Key, PoolConnection>,
     timeout: Option<Duration>,
 }
 
 impl PoolInner {
+    fn try_pool(&mut self, key: &Key) -> Option<PoolClient> {
+        let timeout = self.timeout;
+        let unusable = self.idle_conns.get(key).is_some_and(|conn| {
+            // remove the connection from the pool if invalid or expired
+            if conn.is_invalid() {
+                return true;
+            }
+
+            if let Some(duration) = timeout {
+                // Only idle connections (no active streams) are considered for
+                // expiry — mirrors H1/H2 `busy == 0` / `active_streams == 0`
+                // gating so a long-held borrow isn't evicted mid-stream.
+                if conn.active_streams.load(Ordering::Acquire) == 0 {
+                    let idle = *recover_lock(&conn.idle_timeout);
+                    if Instant::now().saturating_duration_since(idle) > duration {
+                        return true;
+                    }
+                }
+            }
+
+            false
+        });
+
+        if unusable {
+            trace!("removing unusable pooled HTTP/3 connection...");
+            if let Some(mut conn) = self.idle_conns.remove(key) {
+                conn.detach_driver_until_idle();
+            }
+            return None;
+        }
+
+        self.idle_conns.get_mut(key).map(|conn| conn.pool())
+    }
+
     fn insert(&mut self, key: Key, conn: PoolConnection) {
         if let Some(mut old) = self.idle_conns.remove(&key) {
             trace!("h3 pool: replacing existing connection for {key:?}");
