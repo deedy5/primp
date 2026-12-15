@@ -3473,6 +3473,7 @@ pin_project! {
         method: Method,
         url: Url,
 
+        // H3 request services borrow the pool, including across redirects.
         _client: Arc<ClientRef>,
 
         #[pin]
