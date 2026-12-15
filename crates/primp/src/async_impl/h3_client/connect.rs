@@ -1,3 +1,4 @@
+use crate::async_impl::connect_race::{self, fallback_delay};
 use crate::async_impl::h3_client::dns::resolve;
 use crate::dns::DynResolver;
 use crate::error::BoxError;
@@ -22,13 +23,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 
 type H3Connection = (
     h3::client::Connection<Connection, Bytes>,
     SendRequest<OpenStreams, Bytes>,
 );
-
-const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 
 /// HTTP/3 client configuration.
 #[derive(Clone, Default)]
@@ -191,26 +191,50 @@ impl H3Connector {
             .trim_end_matches(']');
         let port = dest.port_u16().unwrap_or(443);
 
+        let deadline = self
+            .connect_timeout
+            .and_then(|timeout| Instant::now().checked_add(timeout));
         let addrs = if let Ok(addr) = IpAddr::from_str(host) {
-            // If the host is already an IP address, skip resolving.
             vec![SocketAddr::new(addr, port)]
         } else {
-            let addrs = resolve(&mut self.resolver, Name::from_str(host)?).await?;
+            let name = Name::from_str(host)?;
+            let resolved = match deadline {
+                Some(deadline) => {
+                    match tokio::time::timeout_at(deadline, resolve(&mut self.resolver, name)).await
+                    {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            return Err(crate::error::dns(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "connection timed out",
+                            )));
+                        }
+                    }
+                }
+                None => resolve(&mut self.resolver, name).await?,
+            };
             let explicit_port = dest.port().is_some();
-            let addrs = addrs.map(|mut addr| {
+            let addrs = resolved.map(|mut addr| {
                 set_port(&mut addr, port, explicit_port);
                 addr
             });
             addrs.collect()
         };
 
-        self.remote_connect(addrs, host).await
+        let connect = self.remote_connect(addrs, host, deadline);
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, connect)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http3 connect timed out"))?,
+            None => connect.await,
+        }
     }
 
     async fn remote_connect(
         &mut self,
         addrs: Vec<SocketAddr>,
         server_name: &str,
+        deadline: Option<Instant>,
     ) -> Result<H3Connection, BoxError> {
         if addrs.is_empty() {
             return Err(crate::error::dns("dns resolution returned no addresses"));
@@ -235,15 +259,13 @@ impl H3Connector {
             .into());
         }
 
-        let connect_timeout = self.connect_timeout;
-
         if ipv6_addrs.is_empty() {
             return Self::try_addresses_static(
                 &self.endpoint,
                 &ipv4_addrs,
                 server_name,
                 &self.client_config,
-                connect_timeout,
+                deadline,
             )
             .await;
         }
@@ -253,7 +275,7 @@ impl H3Connector {
                 &ipv6_addrs,
                 server_name,
                 &self.client_config,
-                connect_timeout,
+                deadline,
             )
             .await;
         }
@@ -267,7 +289,7 @@ impl H3Connector {
             &ipv4_addrs,
             server_name,
             &client_config,
-            connect_timeout,
+            deadline,
         )
         .await
     }
@@ -277,59 +299,23 @@ impl H3Connector {
         addrs: &[SocketAddr],
         server_name: &str,
         client_config: &H3ClientConfig,
-        connect_timeout: Option<Duration>,
+        deadline: Option<Instant>,
     ) -> Result<H3Connection, BoxError> {
-        let mut last_err: Option<BoxError> = None;
-
-        for addr in addrs {
-            match endpoint.connect(*addr, server_name) {
-                Ok(connecting) => {
-                    // The QUIC handshake is bounded by `connect_timeout` (like
-                    // the h1/h2 TCP+TLS stages); without it a blackholed peer
-                    // hangs for quinn's 10s default regardless of the user's
-                    // `connect_timeout`. Errors are converted to `io::Error`
-                    // (quinn maps kinds itself) so `is_connect()`/`is_timeout()`
-                    // classify them like other protocols' connect failures.
-                    let connected = match connect_timeout {
-                        Some(timeout) => match tokio::time::timeout(timeout, connecting).await {
-                            Ok(result) => {
-                                result.map_err(|e| -> BoxError { Box::new(io::Error::from(e)) })
-                            }
-                            Err(_) => Err(Box::new(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "http3 connect timed out",
-                            )) as BoxError),
-                        },
-                        None => connecting
-                            .await
-                            .map_err(|e| -> BoxError { Box::new(io::Error::from(e)) }),
-                    };
-                    match connected {
-                        Ok(new_conn) => {
-                            let quinn_conn = Connection::new(new_conn);
-                            let mut h3_client_builder = h3::client::builder();
-                            if let Some(max_field_section_size) =
-                                client_config.max_field_section_size
-                            {
-                                h3_client_builder.max_field_section_size(max_field_section_size);
-                            }
-                            if let Some(send_grease) = client_config.send_grease {
-                                h3_client_builder.send_grease(send_grease);
-                            }
-                            return Ok(h3_client_builder.build(quinn_conn).await?);
-                        }
-                        Err(e) => {
-                            last_err = Some(e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    last_err = Some(Box::new(e) as BoxError);
-                }
+        connect_race::connect(addrs.iter().copied(), deadline, |addr| async move {
+            let conn = endpoint
+                .connect(addr, server_name)?
+                .await
+                .map_err(io::Error::from)?;
+            let mut builder = h3::client::builder();
+            if let Some(size) = client_config.max_field_section_size {
+                builder.max_field_section_size(size);
             }
-        }
-
-        Err(last_err.unwrap_or_else(|| "no addresses available".into()))
+            if let Some(grease) = client_config.send_grease {
+                builder.send_grease(grease);
+            }
+            Ok(builder.build(Connection::new(conn)).await?)
+        })
+        .await
     }
 
     async fn try_addresses_happy_eyeballs(
@@ -338,68 +324,66 @@ impl H3Connector {
         ipv4_addrs: &[SocketAddr],
         server_name: &str,
         client_config: &H3ClientConfig,
-        connect_timeout: Option<Duration>,
+        deadline: Option<Instant>,
     ) -> Result<H3Connection, BoxError> {
-        let ipv6_connect = Self::try_addresses_static(
-            endpoint,
-            ipv6_addrs,
-            server_name,
-            client_config,
-            connect_timeout,
-        );
+        let ipv6_connect =
+            Self::try_addresses_static(endpoint, ipv6_addrs, server_name, client_config, deadline);
         tokio::pin!(ipv6_connect);
 
-        let delay = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
+        let delay = tokio::time::sleep(fallback_delay(deadline, 2));
         tokio::pin!(delay);
 
         tokio::select! {
             result = &mut ipv6_connect => {
                 return match result {
                     Ok(conn) => Ok(conn),
-                    Err(_) => {
-                        Self::try_addresses_static(
+                    Err(e) => {
+                        match Self::try_addresses_static(
                             endpoint,
                             ipv4_addrs,
                             server_name,
                             client_config,
-                            connect_timeout,
+                            deadline,
                         )
                         .await
+                        {
+                            Ok(conn) => Ok(conn),
+                            Err(e4) => Err(combine_family_errors(e, e4)),
+                        }
                     }
                 };
             }
             _ = &mut delay => {}
         }
 
-        let ipv4_connect = Self::try_addresses_static(
-            endpoint,
-            ipv4_addrs,
-            server_name,
-            client_config,
-            connect_timeout,
-        );
+        let ipv4_connect =
+            Self::try_addresses_static(endpoint, ipv4_addrs, server_name, client_config, deadline);
         tokio::pin!(ipv4_connect);
 
-        let wait_for_ipv6 = tokio::select! {
-            result = &mut ipv6_connect => {
-                match result {
-                    Ok(conn) => return Ok(conn),
-                    Err(_) => false,
-                }
-            }
-            result = &mut ipv4_connect => {
-                match result {
-                    Ok(conn) => return Ok(conn),
-                    Err(_) => true,
-                }
-            }
-        };
-
-        if wait_for_ipv6 {
-            ipv6_connect.await
-        } else {
-            ipv4_connect.await
+        tokio::select! {
+            result = &mut ipv6_connect => match result {
+                Ok(conn) => Ok(conn),
+                Err(e6) => ipv4_connect.await.map_err(|e4| combine_family_errors(e6, e4)),
+            },
+            result = &mut ipv4_connect => match result {
+                Ok(conn) => Ok(conn),
+                Err(e4) => ipv6_connect.await.map_err(|e6| combine_family_errors(e6, e4)),
+            },
         }
+    }
+}
+
+fn combine_family_errors(ipv6_err: BoxError, ipv4_err: BoxError) -> BoxError {
+    let ipv6_timed_out = ipv6_err
+        .downcast_ref::<io::Error>()
+        .is_some_and(|err| err.kind() == io::ErrorKind::TimedOut);
+    let error = crate::error::request_with_previous(ipv4_err, ipv6_err);
+    // The IPv4 error is the primary source. An IPv6 timeout must also be
+    // visible to the timeout classifier, even when IPv4 failed differently.
+    if ipv6_timed_out {
+        Box::new(io::Error::new(io::ErrorKind::TimedOut, error))
+    } else {
+        Box::new(error)
     }
 }
 
