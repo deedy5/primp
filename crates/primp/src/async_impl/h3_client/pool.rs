@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use std::future;
+use std::future::{self, Future};
 
 use foldhash::{HashMap, HashMapExt};
 use std::pin::Pin;
@@ -345,64 +345,95 @@ impl PoolClient {
             }
         }
 
-        let (mut send, mut recv) = self.inner.send_request(req).await?.split();
+        let (send, mut recv) = self.inner.send_request(req).await?.split();
+        let mut upload = UploadStream {
+            stream: send,
+            finished: false,
+            _borrower: self.clone(),
+        };
 
         let (tx, mut rx) = oneshot::channel::<Result<(), BoxError>>();
-        let borrower = self.clone();
-        tokio::spawn(async move {
-            let _borrower = borrower;
-            let mut req_body = Pin::new(&mut req_body);
-            loop {
-                match std::future::poll_fn(|cx| req_body.as_mut().poll_frame(cx)).await {
-                    Some(Ok(frame)) => {
-                        if let Ok(b) = frame.into_data() {
-                            if let Err(e) = send.send_data(Bytes::copy_from_slice(&b)).await {
-                                if is_stop_sending(&e) {
-                                    let _ = tx.send(Ok(()));
-                                    return;
-                                }
-                                if let Err(e) = tx.send(Err(e.into())) {
-                                    error!("Failed to communicate send.send_data() error: {e:?}");
-                                }
-                                return;
-                            }
-                        }
-                    }
-                    Some(Err(e)) => {
-                        if let Err(e) = tx.send(Err(e.into())) {
-                            error!("Failed to communicate req_body read error: {e:?}");
-                        }
-                        return;
-                    }
+        let pump = tokio::spawn(async move {
+            use http_body_util::BodyExt as _;
 
-                    None => break,
+            let result: Result<(), BoxError> = async {
+                while let Some(frame) = req_body.frame().await {
+                    match frame?.into_data() {
+                        Ok(data) => upload.stream.send_data(data).await?,
+                        Err(_) => {}
+                    }
                 }
+                upload.stream.finish().await?;
+                Ok(())
             }
+            .await;
 
-            if let Err(e) = send.finish().await {
-                if !is_stop_sending(&e) {
-                    if let Err(e) = tx.send(Err(e.into())) {
-                        error!("Failed to communicate send.finish read error: {e:?}");
-                    }
-                    return;
+            let result = match result {
+                Err(e)
+                    if e.downcast_ref::<h3::error::StreamError>()
+                        .is_some_and(is_stop_sending) =>
+                {
+                    Ok(())
                 }
+                result => result,
+            };
+            upload.finished = result.is_ok();
+            drop(upload);
+            if let Err(Err(e)) = tx.send(result) {
+                error!("Failed to communicate HTTP/3 upload error: {e:?}");
             }
-
-            let _ = tx.send(Ok(()));
         });
+        let mut pump_guard = PumpGuard {
+            handle: Some(pump.abort_handle()),
+        };
 
-        tokio::select! {
-            Ok(Err(e)) = &mut rx => Err(e),
-            resp = recv.recv_response() => {
-                let resp = resp?;
-                let resp_body = crate::async_impl::body::boxed(Incoming::new(
-                    recv,
-                    resp.headers(),
-                    rx,
-                    self.clone(),
-                ));
-                Ok(resp.map(|_| resp_body))
+        let (resp, pending_upload) = {
+            let mut response = std::pin::pin!(recv.recv_response());
+            tokio::select! {
+                result = &mut rx => {
+                    if let Ok(Err(error)) = result {
+                        pump_guard.handle.take();
+                        return Err(error);
+                    }
+                    (response.await?, None)
+                },
+                resp = &mut response => (resp?, Some(rx)),
             }
+        };
+        let resp_body = crate::async_impl::body::boxed(Incoming::new(
+            recv,
+            resp.headers(),
+            pending_upload,
+            pump_guard,
+            self.clone(),
+        ));
+        Ok(resp.map(|_| resp_body))
+    }
+}
+
+struct UploadStream {
+    stream: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    finished: bool,
+    _borrower: PoolClient,
+}
+
+impl Drop for UploadStream {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.stream
+                .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        }
+    }
+}
+
+struct PumpGuard {
+    handle: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for PumpGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
         }
     }
 }
@@ -461,27 +492,45 @@ impl PoolConnection {
 
 struct Incoming<S, B> {
     inner: h3::client::RequestStream<S, B>,
+    phase: ReceivePhase,
     content_length: Option<u64>,
-    send_rx: oneshot::Receiver<Result<(), BoxError>>,
-    _borrower: PoolClient,
+    send_rx: Option<oneshot::Receiver<Result<(), BoxError>>>,
+    pump_guard: Option<PumpGuard>,
+    // h3 closes the connection when its last SendRequest is dropped.
+    borrower: Option<PoolClient>,
+}
+
+enum ReceivePhase {
+    Data,
+    Done,
 }
 
 impl<S, B> Incoming<S, B> {
     fn new(
         stream: h3::client::RequestStream<S, B>,
         headers: &http::header::HeaderMap,
-        send_rx: oneshot::Receiver<Result<(), BoxError>>,
+        send_rx: Option<oneshot::Receiver<Result<(), BoxError>>>,
+        pump_guard: PumpGuard,
         borrower: PoolClient,
     ) -> Self {
         Self {
             inner: stream,
+            phase: ReceivePhase::Data,
             content_length: headers
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|h| h.to_str().ok())
                 .and_then(|v| v.parse().ok()),
             send_rx,
-            _borrower: borrower,
+            pump_guard: Some(pump_guard),
+            borrower: Some(borrower),
         }
+    }
+
+    fn complete(&mut self) {
+        self.phase = ReceivePhase::Done;
+        self.send_rx.take();
+        self.pump_guard.take();
+        self.borrower.take();
     }
 }
 
@@ -496,16 +545,31 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context,
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        if let Ok(Err(e)) = self.send_rx.try_recv() {
-            return Poll::Ready(Some(Err(crate::error::body(e))));
+        if matches!(self.phase, ReceivePhase::Done) {
+            return Poll::Ready(None);
+        }
+        if let Some(receiver) = &mut self.send_rx {
+            if let Poll::Ready(result) = Pin::new(receiver).poll(cx) {
+                self.send_rx.take();
+                if let Ok(Err(error)) = result {
+                    self.complete();
+                    return Poll::Ready(Some(Err(crate::error::body(error))));
+                }
+            }
         }
 
         match ready!(self.inner.poll_recv_data(cx)) {
-            Ok(Some(mut b)) => Poll::Ready(Some(Ok(hyper::body::Frame::data(
-                b.copy_to_bytes(b.remaining()),
+            Ok(Some(mut data)) => Poll::Ready(Some(Ok(hyper::body::Frame::data(
+                data.copy_to_bytes(data.remaining()),
             )))),
-            Ok(None) => Poll::Ready(None),
-            Err(e) => Poll::Ready(Some(Err(crate::error::body(e)))),
+            Err(error) => {
+                self.complete();
+                Poll::Ready(Some(Err(crate::error::body(error))))
+            }
+            Ok(None) => {
+                self.complete();
+                Poll::Ready(None)
+            }
         }
     }
 
