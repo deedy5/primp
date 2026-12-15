@@ -17,6 +17,30 @@ pub struct Error {
 
 pub(crate) type BoxError = Box<dyn StdError + Send + Sync>;
 
+/// Wraps an `Arc<BoxError>` so a shared in-flight result can be returned as a
+/// `BoxError`. Its `source()` forwards to the inner error, so
+/// `is_dns`/`is_connect`/`is_timeout` walks still observe the original error.
+#[derive(Clone)]
+pub(crate) struct SharedError(pub(crate) std::sync::Arc<BoxError>);
+
+impl fmt::Display for SharedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl fmt::Debug for SharedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl StdError for SharedError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&**self.0 as _)
+    }
+}
+
 struct Inner {
     kind: Kind,
     source: Option<BoxError>,
@@ -447,8 +471,13 @@ impl StdError for WithPrevious {
 
 pub(crate) fn dns<E: Into<BoxError>>(e: E) -> BoxError {
     let inner = e.into();
-    if inner.is::<DnsError>() || inner.is::<crate::dns::cache::ArcErr>() {
-        return inner;
+    let mut source = Some(inner.as_ref() as &(dyn StdError + 'static));
+    for _ in 0..64 {
+        let Some(err) = source else { break };
+        if err.is::<DnsError>() {
+            return inner;
+        }
+        source = err.source();
     }
     Box::new(DnsError { inner })
 }
@@ -699,6 +728,15 @@ mod tests {
         let err = super::dns(super::dns("boom"));
         assert!(err.is::<DnsError>());
         assert!(!err.source().unwrap().is::<DnsError>());
+    }
+
+    #[test]
+    fn dns_tags_shared_errors_only_when_needed() {
+        let untagged = super::SharedError(std::sync::Arc::new("boom".into()));
+        assert!(super::dns(untagged).is::<DnsError>());
+
+        let tagged = super::SharedError(std::sync::Arc::new(super::dns("boom")));
+        assert!(super::dns(tagged).is::<super::SharedError>());
     }
 
     #[test]

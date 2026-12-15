@@ -7,7 +7,7 @@ mod pool;
 use crate::async_impl::body::ResponseBody;
 use crate::async_impl::h3_client::pool::{Key, Pool, PoolClient};
 use crate::error::{BoxError, Error, Kind};
-use crate::{error, Body};
+use crate::{Body, error};
 use connect::H3Connector;
 use http::{Request, Response};
 use log::trace;
@@ -33,30 +33,30 @@ impl H3Client {
     }
 
     async fn get_pooled_client(&mut self, key: Key) -> Result<PoolClient, BoxError> {
-        if let Some(client) = self.pool.try_pool(&key) {
-            trace!("getting client from pool with key {key:?}");
-            return Ok(client);
-        }
+        // Only a cancelled leader leaves waiters without a dial result.
+        loop {
+            let lock = match self.pool.connecting(&key) {
+                pool::Connecting::Ready(client) => return Ok(client),
+                pool::Connecting::InProgress(waiter) => {
+                    trace!("connecting to {key:?} is already in progress, subscribing...");
 
-        trace!("did not find connection {key:?} in pool so connecting...");
-
-        let dest = pool::domain_as_uri(key.clone())?;
-
-        let lock = match self.pool.connecting(&key) {
-            pool::Connecting::InProgress(waiter) => {
-                trace!("connecting to {key:?} is already in progress, subscribing...");
-
-                match waiter.receive().await {
-                    Some(client) => return Ok(client),
-                    None => return Err("failed to establish connection for HTTP/3 request".into()),
+                    match waiter.receive().await {
+                        Some(result) => return result,
+                        None => continue,
+                    }
                 }
-            }
-            pool::Connecting::Acquired(lock) => lock,
-        };
-        trace!("connecting to {key:?}...");
-        let (driver, tx) = self.connector.connect(dest).await?;
-        trace!("saving new pooled connection to {key:?}");
-        Ok(self.pool.new_connection(lock, driver, tx))
+                pool::Connecting::Acquired(lock) => lock,
+            };
+
+            trace!("connecting to {key:?}...");
+            let dest = pool::domain_as_uri(key.clone())?;
+            let (driver, tx) = match self.connector.connect(dest).await {
+                Ok(connection) => connection,
+                Err(error) => return Err(lock.fail(error)),
+            };
+            trace!("saving new pooled connection to {key:?}");
+            return Ok(self.pool.new_connection(lock, driver, tx));
+        }
     }
 
     async fn send_request(
@@ -80,7 +80,7 @@ impl H3Client {
             Err(e) => {
                 return H3ResponseFuture {
                     inner: SyncWrapper::new(Box::pin(future::ready(Err(e)))),
-                }
+                };
             }
         };
         H3ResponseFuture {

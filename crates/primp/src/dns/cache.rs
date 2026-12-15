@@ -9,16 +9,10 @@ use std::time::{Duration, Instant};
 use super::lru::LruCache;
 use super::{Addrs, Name, Resolve, Resolving};
 
-use crate::error::BoxError;
-
-use std::error::Error as StdError;
-use std::fmt;
+use crate::error::{BoxError, SharedError};
 
 use tokio::sync::watch;
 
-/// Wraps an `Arc<BoxError>` so a shared in-flight result can be returned as a
-/// `BoxError`. Its `source()` forwards to the inner error, so
-/// `is_dns`/`is_connect`/`is_timeout` walks still observe the original error.
 /// Yields cached `SocketAddr`s by copy from a cheaply-cloned `Arc<[SocketAddr]>`,
 /// so serving a cache hit needs no `Vec` allocation.
 struct ArcAddrs {
@@ -40,26 +34,6 @@ impl Iterator for ArcAddrs {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let remaining = self.arc.len().saturating_sub(self.idx);
         (remaining, Some(remaining))
-    }
-}
-
-pub(crate) struct ArcErr(Arc<BoxError>);
-
-impl fmt::Display for ArcErr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&*self.0, f)
-    }
-}
-
-impl fmt::Debug for ArcErr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&*self.0, f)
-    }
-}
-
-impl StdError for ArcErr {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        Some(&**self.0 as _)
     }
 }
 
@@ -216,7 +190,9 @@ impl Resolve for DnsCacheResolver {
                 if let Some(entry) = cache.get_mut(&host_key) {
                     if let Some(err) = entry.failed_err() {
                         let err = err.clone();
-                        return Box::pin(async move { Err(Box::new(ArcErr(err)) as BoxError) });
+                        return Box::pin(
+                            async move { Err(Box::new(SharedError(err)) as BoxError) },
+                        );
                     }
                 }
                 // Unreachable: `peek` confirmed a `Failed` entry (see above).
@@ -253,7 +229,7 @@ impl Resolve for DnsCacheResolver {
                     await_inflight(&mut rx, inner, name, timeout)
                         .await
                         .map(|a| Box::new(a.into_iter()) as Addrs)
-                        .map_err(|e| Box::new(ArcErr(e)) as BoxError)
+                        .map_err(|e| Box::new(SharedError(e)) as BoxError)
                 });
             }
 
@@ -335,7 +311,7 @@ impl Resolve for DnsCacheResolver {
                     // Preserve the original error (and its `is_dns()` tag,
                     // if any) instead of re-wrapping it into a plain
                     // `io::Error`, which would erase the classification.
-                    Err(Box::new(ArcErr(Arc::clone(e))) as BoxError)
+                    Err(Box::new(SharedError(Arc::clone(e))) as BoxError)
                 }
             };
 
@@ -413,8 +389,8 @@ mod tests {
     use super::*;
     use foldhash::{HashMap, HashMapExt};
     use std::str::FromStr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc as StdArc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::dns::resolve::DnsResolverWithOverrides;
 
