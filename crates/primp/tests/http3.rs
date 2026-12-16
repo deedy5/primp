@@ -1096,7 +1096,7 @@ async fn http3_cancelled_upload_resets_before_and_after_headers() {
     use std::sync::{Arc, Mutex};
     use tokio::sync::oneshot;
 
-    for (early_response, read_eof) in [(false, false), (true, false), (true, true)] {
+    for early_response in [false, true] {
         let (started, mut wait_started) = oneshot::channel();
         let (finished, wait_finished) = oneshot::channel();
         let signals = Arc::new(Mutex::new(Some((started, finished))));
@@ -1138,11 +1138,8 @@ async fn http3_cancelled_upload_resets_before_and_after_headers() {
                 .send(),
         );
         if early_response {
-            let mut response = request.await.unwrap();
+            let response = request.await.unwrap();
             wait_started.await.unwrap();
-            if read_eof {
-                assert!(response.chunk().await.unwrap().is_none());
-            }
             drop(response);
         } else {
             tokio::select! {
@@ -1260,4 +1257,162 @@ async fn http3_upload_finishes_after_trailers() {
         .await
         .unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
+}
+
+#[cfg(all(feature = "http3", feature = "stream"))]
+#[tokio::test]
+async fn http3_response_delivers_trailers_after_data() {
+    use http_body_util::{BodyExt, StreamBody};
+
+    let server = server::Http3::new().build(|_| async {
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-checksum", "response-trailer".parse().unwrap());
+        let frames = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(http_body::Frame::data(bytes::Bytes::from_static(b"reply"))),
+            Ok(http_body::Frame::trailers(trailers)),
+        ]);
+        http::Response::new(primp::Body::wrap(StreamBody::new(frames)))
+    });
+    let response = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap()
+        .get(format!("https://{}/", server.addr()))
+        .send()
+        .await
+        .unwrap();
+    let response: http::Response<primp::Body> = response.into();
+    let body = response.into_body().collect().await.unwrap();
+    assert_eq!(body.trailers().unwrap()["x-checksum"], "response-trailer");
+    assert_eq!(body.to_bytes(), "reply");
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn http3_clean_response_eof_does_not_cancel_upload() {
+    use futures_util::{StreamExt, stream};
+    use http_body_util::BodyExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    let (received, wait_received) = oneshot::channel();
+    let received = Arc::new(Mutex::new(Some(received)));
+    let server = server::Http3::new().build(move |mut request| {
+        let received = received.lock().unwrap().take().unwrap();
+        async move {
+            assert_eq!(
+                request.frame().await.unwrap().unwrap().into_data().unwrap(),
+                "prefix"
+            );
+            tokio::spawn(async move {
+                let _ = received.send(request.collect().await.map(|body| body.to_bytes()));
+            });
+            http::Response::default()
+        }
+    });
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let (release, wait_release) = oneshot::channel();
+    let body = stream::iter([Ok::<_, std::io::Error>("prefix")]).chain(stream::once(async {
+        wait_release.await.unwrap();
+        Ok("suffix")
+    }));
+    let response = client
+        .post(format!("https://{}/", server.addr()))
+        .body(primp::Body::wrap_stream(body))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), response.bytes())
+            .await
+            .expect("response EOF must not wait for the upload")
+            .unwrap()
+            .is_empty()
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), wait_received)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        "suffix"
+    );
+}
+
+#[cfg(all(feature = "http3", feature = "stream"))]
+#[tokio::test]
+async fn http3_clean_response_eof_keeps_the_upload_deadline() {
+    use futures_util::{StreamExt, stream};
+    use http_body_util::BodyExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    let (reset, wait_reset) = oneshot::channel();
+    let reset = Arc::new(Mutex::new(Some(reset)));
+    let server = server::Http3::new().build(move |mut request| {
+        let reset = reset.lock().unwrap().take().unwrap();
+        async move {
+            assert_eq!(
+                request.frame().await.unwrap().unwrap().into_data().unwrap(),
+                "prefix"
+            );
+            tokio::spawn(async move {
+                let _ = reset.send(request.frame().await.transpose().map(|_| ()));
+            });
+            http::Response::default()
+        }
+    });
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let (upload_live, mut upload_dropped) = oneshot::channel::<()>();
+    let body =
+        stream::iter([Ok::<_, std::io::Error>("prefix")]).chain(stream::poll_fn(move |_| {
+            let _keep_sender_alive = &upload_live;
+            std::task::Poll::Pending
+        }));
+    let response = client
+        .post(format!("https://{}/", server.addr()))
+        .timeout(Duration::from_secs(1))
+        .body(primp::Body::wrap_stream(body))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.bytes().await.unwrap().is_empty());
+    assert!(matches!(
+        upload_dropped.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    let error = tokio::time::timeout(Duration::from_secs(3), wait_reset)
+        .await
+        .expect("upload must reset at the request deadline")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            h3::error::StreamError::RemoteTerminate {
+                code: h3::error::Code::H3_REQUEST_CANCELLED,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(upload_dropped.await.is_err());
 }

@@ -16,7 +16,11 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use sync_wrapper::SyncWrapper;
+use tokio::time::Instant;
 use tower::Service;
+
+#[derive(Clone, Copy)]
+pub(super) struct UploadDeadline(pub Instant);
 
 #[derive(Clone)]
 pub(crate) struct H3Client {
