@@ -335,6 +335,7 @@ impl PoolClient {
     ) -> Result<Response<ResponseBody>, BoxError> {
         use hyper::body::Body as _;
 
+        let deadline = req.extensions().get::<super::UploadDeadline>().copied();
         let (head, mut req_body) = req.into_parts();
         let mut req = Request::from_parts(head, ());
 
@@ -356,7 +357,7 @@ impl PoolClient {
         let pump = tokio::spawn(async move {
             use http_body_util::BodyExt as _;
 
-            let result: Result<(), BoxError> = async {
+            let send_body = async {
                 while let Some(frame) = req_body.frame().await {
                     match frame?.into_data() {
                         Ok(data) => upload.stream.send_data(data).await?,
@@ -370,8 +371,18 @@ impl PoolClient {
                 }
                 upload.stream.finish().await?;
                 Ok(())
-            }
-            .await;
+            };
+            let result: Result<(), BoxError> = match deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline.0, send_body).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        drop(upload);
+                        let _ = tx.send(Err(crate::error::TimedOut.into()));
+                        return;
+                    }
+                },
+                None => send_body.await,
+            };
 
             let result = match result {
                 Err(e)
@@ -507,6 +518,8 @@ struct Incoming<S, B> {
 
 enum ReceivePhase {
     Data,
+    Trailers,
+    Eof,
     Done,
 }
 
@@ -563,19 +576,43 @@ where
             }
         }
 
-        match ready!(self.inner.poll_recv_data(cx)) {
-            Ok(Some(mut data)) => Poll::Ready(Some(Ok(hyper::body::Frame::data(
-                data.copy_to_bytes(data.remaining()),
-            )))),
-            Err(error) => {
+        if matches!(self.phase, ReceivePhase::Data) {
+            let result = match ready!(self.inner.poll_recv_data(cx)) {
+                Ok(Some(mut data)) => {
+                    return Poll::Ready(Some(Ok(hyper::body::Frame::data(
+                        data.copy_to_bytes(data.remaining()),
+                    ))));
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
                 self.complete();
-                Poll::Ready(Some(Err(crate::error::body(error))))
+                return Poll::Ready(Some(Err(crate::error::body(error))));
             }
-            Ok(None) => {
-                self.complete();
-                Poll::Ready(None)
+            self.phase = ReceivePhase::Trailers;
+        }
+
+        if matches!(self.phase, ReceivePhase::Trailers) {
+            match ready!(self.inner.poll_recv_trailers(cx)) {
+                Ok(Some(trailers)) => {
+                    self.phase = ReceivePhase::Eof;
+                    return Poll::Ready(Some(Ok(hyper::body::Frame::trailers(trailers))));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.complete();
+                    return Poll::Ready(Some(Err(crate::error::body(error))));
+                }
             }
         }
+
+        // A clean response may end while a valid upload is still sending.
+        if let Some(guard) = &mut self.pump_guard {
+            guard.handle.take();
+        }
+        self.complete();
+        Poll::Ready(None)
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {

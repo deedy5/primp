@@ -3029,9 +3029,21 @@ impl Client {
             >::new(Some(one_shot)));
         }
 
+        let total_timeout = self
+            .inner
+            .total_timeout
+            .fetch(&extensions)
+            .copied()
+            .map(tokio::time::sleep)
+            .map(Box::pin);
+
         #[cfg(feature = "http3")]
         let in_flight = if version == http::Version::HTTP_3 {
             if let Some(h3_client) = self.inner.h3_client.as_ref() {
+                if let Some(timeout) = &total_timeout {
+                    req.extensions_mut()
+                        .insert(super::h3_client::UploadDeadline(timeout.deadline()));
+                }
                 let mut h3 = h3_client.clone();
                 ResponseFuture::H3(Box::pin(h3.call(req)))
             } else {
@@ -3047,14 +3059,6 @@ impl Client {
             let mut svc = self.inner.service.clone();
             ResponseFuture::Response(Box::pin(svc.call(req)))
         };
-
-        let total_timeout = self
-            .inner
-            .total_timeout
-            .fetch(&extensions)
-            .copied()
-            .map(tokio::time::sleep)
-            .map(Box::pin);
 
         let read_timeout_duration = self.inner.read_timeout.fetch(&extensions).copied();
         let read_timeout_fut = read_timeout_duration.map(tokio::time::sleep).map(Box::pin);
