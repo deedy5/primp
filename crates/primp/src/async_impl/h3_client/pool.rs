@@ -360,7 +360,12 @@ impl PoolClient {
                 while let Some(frame) = req_body.frame().await {
                     match frame?.into_data() {
                         Ok(data) => upload.stream.send_data(data).await?,
-                        Err(_) => {}
+                        Err(frame) => {
+                            if let Ok(trailers) = frame.into_trailers() {
+                                upload.stream.send_trailers(trailers).await?;
+                                break;
+                            }
+                        }
                     }
                 }
                 upload.stream.finish().await?;

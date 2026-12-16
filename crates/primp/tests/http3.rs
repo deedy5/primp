@@ -1228,3 +1228,36 @@ async fn late_http3_upload_error_wakes_pending_response_reader() {
             .any(|source| source.to_string() == "late upload failure")
     );
 }
+
+#[cfg(all(feature = "http3", feature = "stream"))]
+#[tokio::test]
+async fn http3_upload_finishes_after_trailers() {
+    use http_body_util::{BodyExt, StreamBody};
+
+    let server = server::Http3::new().build(|request| async {
+        let body = request.collect().await.unwrap();
+        let trailers = body.trailers().unwrap();
+        assert_eq!(trailers["x-checksum"], "trailer-value");
+        assert_eq!(body.to_bytes(), "upload");
+        http::Response::default()
+    });
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-checksum", "trailer-value".parse().unwrap());
+    let frames = futures_util::stream::iter([
+        Ok::<_, std::io::Error>(http_body::Frame::data(bytes::Bytes::from_static(b"upload"))),
+        Ok(http_body::Frame::trailers(trailers)),
+    ]);
+    let response = primp::Client::builder()
+        .no_proxy()
+        .http3_prior_knowledge()
+        .danger_accept_invalid_certs(true)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap()
+        .post(format!("https://{}/", server.addr()))
+        .body(primp::Body::wrap(StreamBody::new(frames)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+}
