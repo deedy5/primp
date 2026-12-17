@@ -5,7 +5,7 @@ use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::TokioIo;
 use pin_project_lite::pin_project;
-use tower::util::{BoxCloneSyncServiceLayer, MapRequestLayer};
+use tower::util::BoxCloneSyncServiceLayer;
 use tower::{ServiceBuilder, timeout::TimeoutLayer, util::BoxCloneSyncService};
 use tower_service::Service;
 
@@ -13,13 +13,13 @@ use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::dns::DynResolver;
 use crate::error::{BoxError, cast_to_internal_error};
-use crate::proxy::{Intercepted, Matcher as ProxyMatcher, redact_uri_userinfo};
+use crate::proxy::{Intercepted, redact_uri_userinfo};
 use crate::strip_ipv6_brackets;
 use sealed::{Conn, Unnameable};
 
@@ -32,6 +32,7 @@ pub(crate) enum Connector {
     // at least one custom layer along with maybe an outer timeout layer
     // from `builder.connect_timeout()`
     WithLayers(BoxCloneSyncService<Unnameable, Conn, BoxError>),
+    WithProxy(Box<Connector>, Arc<Intercepted>),
 }
 
 impl Service<Uri> for Connector {
@@ -43,13 +44,24 @@ impl Service<Uri> for Connector {
         match self {
             Connector::Simple(service) => service.poll_ready(cx),
             Connector::WithLayers(service) => service.poll_ready(cx),
+            Connector::WithProxy(service, _) => service.poll_ready(cx),
         }
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
+        self.connect(Unnameable(dst, None))
+    }
+}
+
+impl Connector {
+    fn connect(&mut self, mut request: Unnameable) -> Connecting {
         match self {
-            Connector::Simple(service) => service.call(dst),
-            Connector::WithLayers(service) => service.call(Unnameable(dst)),
+            Connector::Simple(service) => service.call(request),
+            Connector::WithLayers(service) => service.call(request),
+            Connector::WithProxy(service, proxy) => {
+                request.1 = Some(proxy.clone());
+                service.connect(request)
+            }
         }
     }
 }
@@ -73,7 +85,6 @@ fn wrap_connector_layers(
 
 pub(crate) struct ConnectorBuilder {
     inner: Inner,
-    proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
     verbose: verbose::Wrapper,
     timeout: Option<Duration>,
     nodelay: bool,
@@ -91,7 +102,6 @@ impl ConnectorBuilder {
         // construct the inner tower service
         let mut base_service = ConnectorService {
             inner: self.inner,
-            proxies: self.proxies,
             verbose: self.verbose,
             nodelay: self.nodelay,
             tls_info: self.tls_info,
@@ -104,29 +114,6 @@ impl ConnectorBuilder {
             windows_named_pipe: self.windows_named_pipe,
         };
 
-        #[cfg(unix)]
-        if base_service.unix_socket.is_some()
-            && !base_service
-                .proxies
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-        {
-            base_service.proxies = Default::default();
-            log::trace!("unix_socket() set, proxies are ignored");
-        }
-        #[cfg(target_os = "windows")]
-        if base_service.windows_named_pipe.is_some()
-            && !base_service
-                .proxies
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-        {
-            base_service.proxies = Default::default();
-            log::trace!("windows_named_pipe() set, proxies are ignored");
-        }
-
         if layers.is_empty() {
             // we have no user-provided layers, only use concrete types
             base_service.simple_timeout = self.timeout;
@@ -135,11 +122,7 @@ impl ConnectorBuilder {
 
         // otherwise we have user provided layers
         // so we need type erasure all the way through
-        // as well as mapping the unnameable type of the layers back to Uri for the inner service
-        let unnameable_service = ServiceBuilder::new()
-            .layer(MapRequestLayer::new(|request: Unnameable| request.0))
-            .service(base_service);
-        let base = BoxCloneSyncService::new(unnameable_service);
+        let base = BoxCloneSyncService::new(base_service);
         let service = wrap_connector_layers(base, layers);
 
         // now we handle the concrete stuff - any `connect_timeout`,
@@ -175,7 +158,6 @@ impl ConnectorBuilder {
     pub(crate) fn new_rustls_tls<T>(
         mut http: HttpConnector,
         tls: rustls::ClientConfig,
-        proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
         user_agent: Option<HeaderValue>,
         local_addr: T,
         #[cfg(any(
@@ -227,7 +209,6 @@ impl ConnectorBuilder {
                 tls,
                 tls_proxy,
             },
-            proxies,
             verbose: verbose::OFF,
             nodelay,
             tls_info,
@@ -289,7 +270,6 @@ impl ConnectorBuilder {
 #[derive(Clone)]
 pub(crate) struct ConnectorService {
     inner: Inner,
-    proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
     verbose: verbose::Wrapper,
     /// When the only configured layer is a single timeout, it is embedded in
     /// `Service::call` to avoid an extra `Box::pin` (`tokio::time::Timeout` is `Unpin`).
@@ -611,7 +591,7 @@ where
     }
 }
 
-impl Service<Uri> for ConnectorService {
+impl Service<Unnameable> for ConnectorService {
     type Response = Conn;
     type Error = BoxError;
     type Future = Connecting;
@@ -620,7 +600,7 @@ impl Service<Uri> for ConnectorService {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, dst: Uri) -> Self::Future {
+    fn call(&mut self, Unnameable(dst, proxy): Unnameable) -> Self::Future {
         log::debug!("starting new connection '{:?}'", dst.host());
         let timeout = self.simple_timeout;
 
@@ -633,20 +613,11 @@ impl Service<Uri> for ConnectorService {
             ));
         }
 
-        let proxies = self.proxies.read().unwrap_or_else(|e| e.into_inner());
-        for prox in proxies.iter() {
-            match prox.intercept(&dst) {
-                Ok(Some(intercepted)) => {
-                    return Box::pin(with_timeout(
-                        timeout,
-                        self.clone().connect_via_proxy(dst, intercepted),
-                    ));
-                }
-                Ok(None) => continue,
-                Err(e) => {
-                    return Box::pin(async move { Err(e.into()) });
-                }
-            }
+        if let Some(proxy) = proxy {
+            return Box::pin(with_timeout(
+                timeout,
+                self.clone().connect_via_proxy(dst, (*proxy).clone()),
+            ));
         }
 
         Box::pin(with_timeout(
@@ -716,7 +687,10 @@ type BoxConn = Box<dyn AsyncConnWithInfo>;
 pub(crate) mod sealed {
     use super::*;
     #[derive(Debug)]
-    pub struct Unnameable(pub(super) Uri);
+    pub struct Unnameable(
+        pub(super) Uri,
+        pub(super) Option<std::sync::Arc<crate::proxy::Intercepted>>,
+    );
 
     pin_project! {
         /// `is_proxy` means *is a plain-text HTTP proxy*. When false, hyper writes
@@ -1492,12 +1466,10 @@ mod tests {
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-        let proxies = Arc::new(RwLock::new(Vec::new()));
         let http = HttpConnector::new_with_resolver(crate::dns::DynResolver::gai());
         let builder = ConnectorBuilder::new_rustls_tls(
             http,
             tls,
-            proxies,
             None,
             None::<std::net::IpAddr>,
             #[cfg(any(
@@ -1616,7 +1588,7 @@ mod tests {
 
         // Request path goes outermost-first: A sees the request before B.
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let _ = svc.call(Unnameable(uri)).await;
+        let _ = svc.call(Unnameable(uri, None)).await;
         assert_eq!(*wrap_log.lock().unwrap(), vec!["B", "A", "A", "B"]);
     }
 

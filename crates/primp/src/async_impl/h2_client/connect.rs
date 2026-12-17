@@ -5,7 +5,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 
 use crate::dns::DynResolver;
 use crate::error::BoxError;
-use crate::proxy::Matcher as ProxyMatcher;
+use crate::proxy::Intercepted;
 use crate::strip_ipv6_brackets;
 
 /// Apply an optional timeout to a future returning `Result<T, BoxError>`.
@@ -75,7 +75,6 @@ pub(crate) struct H2Connector {
     pub(crate) config: H2ClientConfig,
     pub(crate) nodelay: bool,
     pub(crate) connect_timeout: Option<Duration>,
-    pub(crate) proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
     pub(crate) user_agent: Option<http::HeaderValue>,
     pub(crate) tls_info: bool,
     pub(crate) local_address: Option<IpAddr>,
@@ -100,7 +99,6 @@ pub(crate) struct H2Connector {
 pub(crate) enum H2ConnectOutcome {
     H2(super::pool::H2ConnectResult),
     Http1 {
-        key: String,
         stream: Box<dyn super::pool::AsyncStream + Unpin + Send + 'static>,
         tls_info: Option<crate::tls::TlsInfo>,
     },
@@ -279,7 +277,6 @@ impl H2Connector {
         config: H2ClientConfig,
         nodelay: bool,
         connect_timeout: Option<Duration>,
-        proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
         user_agent: Option<http::HeaderValue>,
         tls_info: bool,
         local_address: Option<IpAddr>,
@@ -304,7 +301,6 @@ impl H2Connector {
             config,
             nodelay,
             connect_timeout,
-            proxies,
             user_agent,
             tls_info,
             local_address,
@@ -324,26 +320,12 @@ impl H2Connector {
         }
     }
 
-    pub(crate) async fn connect(&self, uri: &Uri) -> Result<H2ConnectOutcome, BoxError> {
-        // Check if a proxy intercepts this request.
-        let mut proxy: Option<crate::proxy::Intercepted> = None;
-        for p in self
-            .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            match p.intercept(uri) {
-                Ok(Some(inter)) => {
-                    proxy = Some(inter);
-                    break;
-                }
-                Ok(None) => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-
-        if let Some(ref proxy) = proxy {
+    pub(crate) async fn connect(
+        &self,
+        uri: &Uri,
+        proxy: Option<&Intercepted>,
+    ) -> Result<H2ConnectOutcome, BoxError> {
+        if let Some(proxy) = proxy {
             let scheme = proxy.uri().scheme_str().unwrap_or("");
             match scheme {
                 "socks4" | "socks4a" | "socks5" | "socks5h" => {
@@ -383,6 +365,7 @@ impl H2Connector {
 
         // Resolve the proxy address.
         let proxy_uri = proxy.uri();
+        let proxy_host = proxy_uri.host().ok_or("proxy uri has no host")?;
         let proxy_addrs: Vec<_> = self.resolver.http_resolve(proxy_uri).await?.collect();
         if proxy_addrs.is_empty() {
             return Err(crate::error::dns(
@@ -393,7 +376,6 @@ impl H2Connector {
         // Try each proxy address.
         let mut last_err: BoxError = "no proxy addresses to try".into();
         for proxy_addr in &proxy_addrs {
-            // TCP connect to proxy.
             let tcp = match with_timeout(self.connect_timeout, self.connect_bound(proxy_addr)).await
             {
                 Ok(Ok(stream)) => stream,
@@ -421,8 +403,7 @@ impl H2Connector {
                         continue;
                     }
                 };
-                let proxy_host_for_tls = proxy_uri.host().unwrap_or("").to_owned();
-                let proxy_host_stripped = strip_ipv6_brackets(&proxy_host_for_tls);
+                let proxy_host_stripped = strip_ipv6_brackets(proxy_host);
                 let proxy_server_name = match ServerName::try_from(proxy_host_stripped.to_owned()) {
                     Ok(s) => s,
                     Err(_) => {
@@ -750,51 +731,25 @@ impl H2Connector {
             )
             .await??;
 
-            match tls_stream.alpn_protocol() {
-                Some(alpn) if alpn == b"h2" => {}
-                _ => {
-                    // Server picked HTTP/1.1 — return the *already established*
-                    // TLS stream so the caller can run HTTP/1.1 over it without
-                    // performing a second TLS handshake.
-                    let tls_info = if self.tls_info {
-                        let peer_certificate = tls_stream
-                            .peer_certificates()
-                            .and_then(|certs| certs.first())
-                            .map(|cert| cert.as_ref().to_vec());
-                        let version = tls_stream
-                            .protocol_version()
-                            .and_then(crate::tls::Version::from_rustls);
-                        peer_certificate.map(|pc| crate::tls::TlsInfo {
-                            peer_certificate: Some(pc),
-                            version,
-                        })
-                    } else {
-                        None
-                    };
-                    return Ok(H2ConnectOutcome::Http1 {
-                        key: super::pool::pool_key(uri),
-                        stream: Box::new(tls_stream)
-                            as Box<dyn super::pool::AsyncStream + Unpin + Send + 'static>,
-                        tls_info,
-                    });
-                }
-            }
-
             let tls_info = if self.tls_info {
-                let peer_certificate = tls_stream
-                    .peer_certificates()
-                    .and_then(|certs| certs.first())
-                    .map(|cert| cert.as_ref().to_vec());
-                let version = tls_stream
-                    .protocol_version()
-                    .and_then(crate::tls::Version::from_rustls);
-                peer_certificate.map(|pc| crate::tls::TlsInfo {
-                    peer_certificate: Some(pc),
-                    version,
+                Some(crate::tls::TlsInfo {
+                    peer_certificate: tls_stream
+                        .peer_certificates()
+                        .and_then(|certs| certs.first())
+                        .map(|cert| cert.as_ref().to_vec()),
+                    version: tls_stream
+                        .protocol_version()
+                        .and_then(crate::tls::Version::from_rustls),
                 })
             } else {
                 None
             };
+            if tls_stream.alpn_protocol() != Some(b"h2") {
+                return Ok(H2ConnectOutcome::Http1 {
+                    stream: Box::new(tls_stream),
+                    tls_info,
+                });
+            }
 
             let (sr, mut conn) = with_timeout(
                 self.connect_timeout,
@@ -959,6 +914,43 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
+    async fn connect_bound_rejects_mismatched_local_family() {
+        let connector = H2Connector {
+            resolver: DynResolver::gai(),
+            tls: None,
+            tls_proxy: None,
+            config: H2ClientConfig::default(),
+            nodelay: false,
+            connect_timeout: Some(Duration::from_secs(2)),
+            user_agent: None,
+            tls_info: false,
+            local_address: Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            interface: None,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err = connector
+            .connect_bound(&listener.local_addr().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+    }
+
+    #[tokio::test]
     async fn connect_through_proxy_tcp_honors_connect_timeout() {
         // A proxy that accepts but never replies must fail within
         // connect_timeout instead of hanging the request.
@@ -987,7 +979,6 @@ mod tests {
             H2ClientConfig::default(),
             false,
             Some(std::time::Duration::from_millis(300)),
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
             None,
@@ -1041,7 +1032,6 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
             None,
@@ -1126,7 +1116,6 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
             None,
@@ -1220,7 +1209,6 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
             None,
@@ -1286,7 +1274,6 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
             None,
@@ -1386,7 +1373,6 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
             None,
@@ -1492,7 +1478,6 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
             None,
@@ -1523,43 +1508,5 @@ mod tests {
         );
 
         server_task.abort();
-    }
-
-    #[tokio::test]
-    async fn connect_bound_rejects_mismatched_local_family() {
-        let connector = H2Connector {
-            resolver: DynResolver::gai(),
-            tls: None,
-            tls_proxy: None,
-            config: H2ClientConfig::default(),
-            nodelay: false,
-            connect_timeout: Some(Duration::from_secs(2)),
-            proxies: Arc::new(RwLock::new(Vec::new())),
-            user_agent: None,
-            tls_info: false,
-            local_address: Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
-            #[cfg(any(
-                target_os = "android",
-                target_os = "fuchsia",
-                target_os = "illumos",
-                target_os = "ios",
-                target_os = "linux",
-                target_os = "macos",
-                target_os = "solaris",
-                target_os = "tvos",
-                target_os = "visionos",
-                target_os = "watchos",
-            ))]
-            interface: None,
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let err = connector
-            .connect_bound(&listener.local_addr().unwrap())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::AddrNotAvailable
-        );
     }
 }

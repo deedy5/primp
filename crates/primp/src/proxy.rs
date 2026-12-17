@@ -1,13 +1,14 @@
 use std::fmt;
 use std::sync::Arc;
 
-#[cfg(test)]
-use http::uri::Scheme;
-use http::{HeaderMap, Uri, header::HeaderValue};
+use http::{
+    header::{HeaderValue, PROXY_AUTHORIZATION},
+    HeaderMap, Uri,
+};
 use hyper_util::client::proxy::matcher;
 
-use crate::Url;
 use crate::into_url::{IntoUrl, IntoUrlSealed};
+use crate::Url;
 
 // # Internals
 //
@@ -65,8 +66,6 @@ struct Extra {
 pub(crate) struct Matcher {
     inner: Matcher_,
     extra: Extra,
-    maybe_has_http_auth: bool,
-    maybe_has_http_custom_headers: bool,
 }
 
 enum Matcher_ {
@@ -212,6 +211,9 @@ impl Proxy {
 
     /// Provide a custom function to determine what traffic to proxy to where.
     ///
+    /// The matcher is evaluated for each request because its decision can depend
+    /// on the full URL. Connections can be reused for the same resolved route.
+    ///
     /// # Example
     ///
     /// ```
@@ -354,67 +356,33 @@ impl Proxy {
             no_proxy,
         } = self;
 
-        let maybe_has_http_auth;
-        let maybe_has_http_custom_headers;
-
         let inner = match intercept {
-            Intercept::All(url) => {
-                maybe_has_http_auth = cache_maybe_has_http_auth(&url, &extra.auth);
-                maybe_has_http_custom_headers =
-                    cache_maybe_has_http_custom_headers(&url, &extra.misc);
-                Matcher_::Util(Box::new(
-                    matcher::Matcher::builder()
-                        .all(String::from(url))
-                        .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
-                ))
-            }
-            Intercept::Http(url) => {
-                maybe_has_http_auth = cache_maybe_has_http_auth(&url, &extra.auth);
-                maybe_has_http_custom_headers =
-                    cache_maybe_has_http_custom_headers(&url, &extra.misc);
-                Matcher_::Util(Box::new(
-                    matcher::Matcher::builder()
-                        .http(String::from(url))
-                        .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
-                ))
-            }
-            Intercept::Https(url) => {
-                maybe_has_http_auth = cache_maybe_has_http_auth(&url, &extra.auth);
-                maybe_has_http_custom_headers =
-                    cache_maybe_has_http_custom_headers(&url, &extra.misc);
-                Matcher_::Util(Box::new(
-                    matcher::Matcher::builder()
-                        .https(String::from(url))
-                        .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
-                        .build(),
-                ))
-            }
+            Intercept::All(url) => Matcher_::Util(Box::new(
+                matcher::Matcher::builder()
+                    .all(String::from(url))
+                    .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
+                    .build(),
+            )),
+            Intercept::Http(url) => Matcher_::Util(Box::new(
+                matcher::Matcher::builder()
+                    .http(String::from(url))
+                    .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
+                    .build(),
+            )),
+            Intercept::Https(url) => Matcher_::Util(Box::new(
+                matcher::Matcher::builder()
+                    .https(String::from(url))
+                    .no(no_proxy.as_ref().map(|n| n.inner.as_ref()).unwrap_or(""))
+                    .build(),
+            )),
             Intercept::Custom(mut custom) => {
-                maybe_has_http_auth = true; // never know
-                maybe_has_http_custom_headers = true;
                 custom.no_proxy = no_proxy;
                 Matcher_::Custom(custom)
             }
         };
 
-        Matcher {
-            inner,
-            extra,
-            maybe_has_http_auth,
-            maybe_has_http_custom_headers,
-        }
+        Matcher { inner, extra }
     }
-}
-
-fn cache_maybe_has_http_auth(url: &Url, extra: &Option<HeaderValue>) -> bool {
-    (url.scheme() == "http" || url.scheme() == "https")
-        && (!url.username().is_empty() || url.password().is_some() || extra.is_some())
-}
-
-fn cache_maybe_has_http_custom_headers(url: &Url, extra: &Option<HeaderMap>) -> bool {
-    (url.scheme() == "http" || url.scheme() == "https") && extra.is_some()
 }
 
 impl fmt::Debug for Proxy {
@@ -460,9 +428,6 @@ impl Matcher {
                 auth: None,
                 misc: None,
             },
-            // maybe env vars have auth!
-            maybe_has_http_auth: true,
-            maybe_has_http_custom_headers: true,
         }
     }
 
@@ -477,52 +442,6 @@ impl Matcher {
             extra: self.extra.clone(),
         }))
     }
-
-    /// Whether this matcher might provide HTTP (non-tunnel) auth — a hint to
-    /// skip the more expensive `intercept()` when forwarding never needs auth.
-    pub(crate) fn maybe_has_http_auth(&self) -> bool {
-        self.maybe_has_http_auth
-    }
-
-    #[cfg(test)]
-    pub(crate) fn http_non_tunnel_basic_auth(
-        &self,
-        dst: &Uri,
-    ) -> crate::Result<Option<HeaderValue>> {
-        match self.intercept(dst) {
-            Ok(Some(proxy)) => {
-                let scheme = proxy.uri().scheme();
-                if scheme == Some(&Scheme::HTTP) || scheme == Some(&Scheme::HTTPS) {
-                    return Ok(proxy.basic_auth().cloned());
-                }
-                Ok(None)
-            }
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub(crate) fn maybe_has_http_custom_headers(&self) -> bool {
-        self.maybe_has_http_custom_headers
-    }
-
-    #[cfg(test)]
-    pub(crate) fn http_non_tunnel_custom_headers(
-        &self,
-        dst: &Uri,
-    ) -> crate::Result<Option<HeaderMap>> {
-        match self.intercept(dst) {
-            Ok(Some(proxy)) => {
-                let scheme = proxy.uri().scheme();
-                if scheme == Some(&Scheme::HTTP) || scheme == Some(&Scheme::HTTPS) {
-                    return Ok(proxy.custom_headers().cloned());
-                }
-                Ok(None)
-            }
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
 }
 
 impl fmt::Debug for Matcher {
@@ -533,8 +452,6 @@ impl fmt::Debug for Matcher {
         };
         f.debug_struct("Matcher")
             .field("kind", &kind)
-            .field("has_auth", &self.maybe_has_http_auth)
-            .field("has_custom_headers", &self.maybe_has_http_custom_headers)
             .finish_non_exhaustive()
     }
 }
@@ -542,6 +459,26 @@ impl fmt::Debug for Matcher {
 impl Intercepted {
     pub(crate) fn uri(&self) -> &http::Uri {
         self.inner.uri()
+    }
+
+    pub(crate) fn same_route(&self, other: &Self) -> bool {
+        self.same_endpoint_and_auth(other) && self.custom_headers() == other.custom_headers()
+    }
+
+    pub(crate) fn same_auth_scope(&self, other: &Self) -> bool {
+        self.same_endpoint_and_auth(other) && self.custom_proxy_auth().eq(other.custom_proxy_auth())
+    }
+
+    fn same_endpoint_and_auth(&self, other: &Self) -> bool {
+        self.uri() == other.uri()
+            && self.basic_auth() == other.basic_auth()
+            && self.inner.raw_auth() == other.inner.raw_auth()
+    }
+
+    fn custom_proxy_auth(&self) -> impl Iterator<Item = &HeaderValue> {
+        self.custom_headers()
+            .into_iter()
+            .flat_map(|headers| headers.get_all(PROXY_AUTHORIZATION))
     }
 
     pub(crate) fn basic_auth(&self) -> Option<&HeaderValue> {
@@ -896,10 +833,6 @@ mod tests {
         let debug = format!("{:?}", m);
         assert!(debug.contains("Util"), "must show kind: {debug}");
         assert!(
-            debug.contains("has_auth"),
-            "must show auth presence: {debug}"
-        );
-        assert!(
             debug.contains("...") || debug.contains(".."),
             "must be non-exhaustive: {debug}"
         );
@@ -1045,25 +978,6 @@ mod tests {
     }
 
     #[test]
-    fn test_maybe_has_http_auth() {
-        let m = Proxy::all("https://letme:in@yo.local")
-            .unwrap()
-            .into_matcher();
-        assert!(m.maybe_has_http_auth(), "https forwards");
-
-        let m = Proxy::all("http://letme:in@yo.local")
-            .unwrap()
-            .into_matcher();
-        assert!(m.maybe_has_http_auth(), "http forwards");
-
-        let m = Proxy::all("http://:in@yo.local").unwrap().into_matcher();
-        assert!(m.maybe_has_http_auth(), "http forwards with empty username");
-
-        let m = Proxy::all("http://letme:@yo.local").unwrap().into_matcher();
-        assert!(m.maybe_has_http_auth(), "http forwards with empty password");
-    }
-
-    #[test]
     fn custom_target_parse_failure_is_builder_fail_closed() {
         // `Custom::call` Url-build at `:687` is unreachable via valid `Uri`,
         // but must stay fail-closed. Pin via the reachable closure-Err path.
@@ -1073,42 +987,8 @@ mod tests {
     }
 
     #[test]
-    fn test_custom_error_swallowed_by_non_tunnel_helpers() {
-        // A custom proxy whose closure returns an invalid proxy URL that
-        // fails IntoProxy conversion. This makes Custom::call / intercept()
-        // return Err(...), which the connector path (connect.rs:608-621)
-        // correctly propagates.
-        let p = Proxy::custom(move |_url| Some("")).into_matcher();
-
-        let uri = url("http://example.com");
-
-        // The connector path correctly propagates the intercept error.
-        let intercept_result = p.intercept(&uri);
-        assert!(
-            intercept_result.is_err(),
-            "intercept() should return Err for an invalid proxy URL"
-        );
-
-        // Fixed: http_non_tunnel_* now propagates the error instead of swallowing.
-        let auth = p.http_non_tunnel_basic_auth(&uri);
-        assert!(
-            auth.is_err(),
-            "http_non_tunnel_basic_auth should propagate intercept error"
-        );
-
-        let headers = p.http_non_tunnel_custom_headers(&uri);
-        assert!(
-            headers.is_err(),
-            "http_non_tunnel_custom_headers should propagate intercept error"
-        );
-    }
-
-    #[test]
     fn custom_catch_all_never_bypasses_http_uris() {
-        // Catch-all must route via proxy, never go direct (Ok(None)) and
-        // never abort (Err) for valid URIs. Fail-closed Err paths are
-        // covered by `test_custom_error_swallowed_by_non_tunnel_helpers`
-        // (`Some("")` invalid target -> is_err).
+        // A catch-all rule must intercept every valid URI.
         let p = Proxy::custom(|_| Some("http://proxy.example:8080/")).into_matcher();
         for uri in [
             "http://a.example/",

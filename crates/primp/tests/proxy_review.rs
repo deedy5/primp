@@ -417,6 +417,67 @@ async fn cross_host_redirect_re_attaches_proxy_auth() {
 /// Control: a same-origin redirect keeps the hop-0 header untouched, so both
 /// hops authenticate. Proves the proxy itself requires auth correctly.
 #[tokio::test]
+async fn same_endpoint_redirect_scopes_explicit_auth_to_configured_auth() {
+    use http::header::{LOCATION, PROXY_AUTHORIZATION};
+
+    for (first_auth, next_auth, in_custom_headers, expected_auth) in [
+        ("configured-a", "configured-a", false, "caller"),
+        ("configured-a", "configured-b", false, "configured-b"),
+        ("configured-a", "configured-a", true, "caller"),
+        ("configured-a", "configured-b", true, "configured-b"),
+    ] {
+        let proxy = support::server::http(move |request| async move {
+            match request.uri().path() {
+                "/start" => {
+                    assert_eq!(request.headers()["x-proxy-route"], "first");
+                    assert_eq!(request.headers()[PROXY_AUTHORIZATION], "caller");
+                    http::Response::builder()
+                        .status(302)
+                        .header(LOCATION, "/next")
+                        .body(primp::Body::default())
+                        .unwrap()
+                }
+                "/next" => {
+                    assert_eq!(request.headers()["x-proxy-route"], "second");
+                    assert_eq!(request.headers()[PROXY_AUTHORIZATION], expected_auth);
+                    http::Response::default()
+                }
+                path => panic!("unexpected proxy request path: {path}"),
+            }
+        });
+        let addr = proxy.addr();
+        let mut builder = primp::Client::builder().no_proxy();
+        for (path, route, auth) in [
+            ("/start", "first", first_auth),
+            ("/next", "second", next_auth),
+        ] {
+            let mut rule = primp::Proxy::custom(move |url| {
+                (url.path() == path).then(|| format!("http://{addr}"))
+            });
+            let mut headers = http::HeaderMap::new();
+            headers.insert("x-proxy-route", http::HeaderValue::from_static(route));
+            let auth = http::HeaderValue::from_static(auth);
+            if in_custom_headers {
+                headers.insert(PROXY_AUTHORIZATION, auth);
+            } else {
+                rule = rule.custom_http_auth(auth);
+            }
+            builder = builder.proxy(rule.headers(headers));
+        }
+        let response = builder
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .get("http://origin.test/start")
+            .header(PROXY_AUTHORIZATION, "caller")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+}
+
+#[tokio::test]
 async fn same_origin_redirect_keeps_proxy_auth() {
     let proxy_addr = spawn_auth_forward_proxy().await;
 
@@ -457,8 +518,7 @@ async fn same_origin_redirect_keeps_proxy_auth() {
                 if url.ends_with("/start") {
                     let loc = format!(
                         "HTTP/1.1 302 Found\r\nLocation: http://{}:{}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        "127.0.0.1",
-                        port
+                        "127.0.0.1", port
                     );
                     let _ = sock.write_all(loc.as_bytes()).await;
                 } else {
@@ -471,7 +531,7 @@ async fn same_origin_redirect_keeps_proxy_auth() {
         }
     });
 
-    let proxy_url = format!("http://user:pass@{}", proxy_addr);
+    let proxy_url = format!("http://{}", proxy_addr);
     let client = primp::Client::builder()
         .no_proxy()
         .proxy(primp::Proxy::http(&proxy_url).unwrap())
@@ -480,6 +540,7 @@ async fn same_origin_redirect_keeps_proxy_auth() {
 
     let resp = client
         .get(format!("http://{}/start", origin_a))
+        .header(http::header::PROXY_AUTHORIZATION, "Basic dXNlcjpwYXNz")
         .send()
         .await
         .expect("request completes");
@@ -602,8 +663,110 @@ async fn schemeless_connect_proxy_uses_resolver_port_when_default_is_omitted() {
         tokio::time::timeout(std::time::Duration::from_secs(3), server),
     );
     accepted.expect("CONNECT must reach the resolved proxy");
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("error sending request"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("error sending request")
+    );
+}
+
+#[tokio::test]
+async fn custom_proxy_matches_once_and_reuses_the_resolved_route() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let proxy = support::server::http(|_| async { http::Response::new("proxy".into()) });
+    let origin = support::server::http(|_| async { http::Response::new("origin".into()) });
+    let proxy_url = format!("http://{}", proxy.addr());
+    let matches = Arc::new(AtomicUsize::new(0));
+    let matcher_calls = matches.clone();
+    let client = primp::Client::builder()
+        .proxy(primp::Proxy::custom(move |url| {
+            matcher_calls.fetch_add(1, Ordering::Relaxed);
+            (url.path().starts_with("/proxy") && url.query() == Some("use=1"))
+                .then(|| proxy_url.clone())
+        }))
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    for (path, expected) in [
+        ("/proxy-a?use=1", "proxy"),
+        ("/proxy-a?use=0", "origin"),
+        ("/proxy-b?use=1", "proxy"),
+        ("/direct-b?use=1", "origin"),
+    ] {
+        let url = format!("http://{}{path}", origin.addr());
+        let response = client.get(url).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), expected);
+    }
+
+    assert_eq!(matches.load(Ordering::Relaxed), 4);
+    for mut server in [proxy, origin] {
+        assert_eq!(
+            server
+                .events()
+                .iter()
+                .filter(|event| matches!(event, support::server::Event::ConnectionAccepted))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn proxy_replacement_during_connect_keeps_headers_with_the_selected_route() {
+    use std::sync::{Arc, Mutex};
+
+    fn forward_proxy(expected: &'static str) -> support::server::Server {
+        support::server::http(move |request| async move {
+            assert_eq!(request.headers()["x-proxy-route"], expected);
+            assert_eq!(request.headers()[http::header::ACCEPT_ENCODING], "identity");
+            http::Response::new(expected.into())
+        })
+    }
+
+    fn route(server: &support::server::Server, tag: &'static str) -> primp::Proxy {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-proxy-route", http::HeaderValue::from_static(tag));
+        headers.insert(
+            http::header::ACCEPT_ENCODING,
+            http::HeaderValue::from_static("gzip"),
+        );
+        primp::Proxy::http(format!("http://{}", server.addr()))
+            .unwrap()
+            .headers(headers)
+    }
+
+    let original = forward_proxy("original");
+    let replacement = forward_proxy("replacement");
+    let replacement_route = route(&replacement, "replacement");
+    let update = Arc::new(Mutex::new(None::<primp::Client>));
+    let update_on_connect = update.clone();
+    let client = primp::Client::builder()
+        .http1_only()
+        .proxy(route(&original, "original"))
+        .connector_layer(tower::util::MapRequestLayer::new(move |request| {
+            if let Some(mut client) = update_on_connect.lock().unwrap().take() {
+                client.set_proxies(vec![replacement_route.clone()]);
+            }
+            request
+        }))
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+    *update.lock().unwrap() = Some(client.clone());
+
+    for expected in ["original", "replacement"] {
+        let response = client
+            .get("http://example.test/")
+            .header(http::header::RANGE, "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), expected);
+    }
 }
