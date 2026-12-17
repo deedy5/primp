@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::async_impl::body::Body;
 use crate::async_impl::client::Config;
 use crate::connect::Connector;
-use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::{Builder, Client};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 /// Subset of [`Config`] consumed by the legacy HTTP/1.1 client builder.
@@ -63,12 +63,35 @@ impl LegacyClientSettings {
     }
 }
 
-/// Build the legacy HTTP/1.1 client for non-h2 paths (plain HTTP,
-/// HTTP-over-proxy, and the `Http1`/`Http2` prefs).
-pub(crate) fn build_legacy_http1_client(
-    settings: &LegacyClientSettings,
+pub(crate) struct LegacyHttp1Client {
+    builder: Builder,
     connector: Connector,
-) -> Client<Connector, Body> {
+    pub(crate) client: Client<Connector, Body>,
+}
+
+impl LegacyHttp1Client {
+    pub(crate) fn new(settings: &LegacyClientSettings, connector: Connector) -> Self {
+        let builder = legacy_builder(settings);
+        let client = builder.build(connector.clone());
+        Self {
+            builder,
+            connector,
+            client,
+        }
+    }
+
+
+    pub(crate) fn for_proxy(&self, proxy: std::sync::Arc<crate::proxy::Intercepted>) -> Self {
+        let connector = Connector::WithProxy(Box::new(self.connector.clone()), proxy);
+        Self {
+            builder: self.builder.clone(),
+            client: self.builder.build(connector.clone()),
+            connector,
+        }
+    }
+}
+
+fn legacy_builder(settings: &LegacyClientSettings) -> Builder {
     let mut b = Client::builder(TokioExecutor::new());
     if let Some(http2_initial_stream_window_size) = settings.http2_initial_stream_window_size {
         b.http2_initial_stream_window_size(http2_initial_stream_window_size);
@@ -118,5 +141,5 @@ pub(crate) fn build_legacy_http1_client(
     b.pool_timer(TokioTimer::new());
     b.pool_idle_timeout(settings.pool_idle_timeout);
     b.pool_max_idle_per_host(settings.pool_max_idle_per_host);
-    b.build(connector)
+    b
 }

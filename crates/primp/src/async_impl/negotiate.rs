@@ -1,42 +1,253 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 
 use http_body_util::BodyExt;
+use pin_project_lite::pin_project;
 use tower_service::Service;
 
+use crate::async_impl::BoxBody;
 use crate::async_impl::body::Body;
 use crate::async_impl::client::HttpVersionPref;
-use crate::async_impl::h1_client::Http1Pool;
-use crate::async_impl::h2_client::connect::H2Connector;
-use crate::async_impl::h2_client::pool::{pool_key, ConnectOutcome, Pool, PoolClient};
+use crate::async_impl::h1_client::{Http1Pool, LegacyHttp1Client};
 use crate::async_impl::h2_client::H2NegotiationFailed;
-use crate::async_impl::BoxBody;
+use crate::async_impl::h2_client::connect::H2Connector;
+use crate::async_impl::h2_client::pool::{ConnectOutcome, Pool, PoolClient, pool_key};
+use crate::header::PROXY_AUTHORIZATION;
+use crate::proxy::{Intercepted, Matcher};
+
+struct ProxyPool {
+    key_suffix: String,
+    proxy: Arc<Intercepted>,
+    legacy: LegacyHttp1Client,
+}
+
+pub(crate) struct ConnectionPools {
+    pub(crate) proxies: RwLock<Arc<Vec<Matcher>>>,
+    h2: Pool,
+    http1: Http1Pool,
+    legacy: LegacyHttp1Client,
+    proxied: Mutex<VecDeque<Arc<ProxyPool>>>,
+    next_route_id: AtomicU64,
+}
+
+type ResolvedRoute = (Arc<ConnectionPools>, Option<Arc<ProxyPool>>);
+
+#[derive(Clone, Default)]
+pub(crate) struct ExplicitProxyAuth(Arc<Mutex<ExplicitProxyRoute>>);
+
+#[derive(Default)]
+enum ExplicitProxyRoute {
+    #[default]
+    Initial,
+    Forward(Arc<Intercepted>),
+    Stripped,
+}
+
+impl ExplicitProxyAuth {
+    fn allows(&self, proxy: Option<&Arc<Intercepted>>) -> bool {
+        let mut original = crate::util::recover_lock(&self.0);
+        if let Some(proxy) =
+            proxy.filter(|proxy| matches!(proxy.uri().scheme_str(), Some("http" | "https")))
+        {
+            match &*original {
+                ExplicitProxyRoute::Initial => {
+                    *original = ExplicitProxyRoute::Forward(proxy.clone());
+                    return true;
+                }
+                ExplicitProxyRoute::Forward(bound) if bound.same_auth_scope(proxy) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        *original = ExplicitProxyRoute::Stripped;
+        false
+    }
+}
+
+impl ConnectionPools {
+    pub(crate) fn new(
+        proxies: Vec<Matcher>,
+        h2: Pool,
+        http1: Http1Pool,
+        legacy: LegacyHttp1Client,
+    ) -> Self {
+        Self {
+            proxies: RwLock::new(Arc::new(proxies)),
+            h2,
+            http1,
+            legacy,
+            proxied: Mutex::new(VecDeque::new()),
+            next_route_id: AtomicU64::new(0),
+        }
+    }
+
+    fn resolve(
+        &self,
+        uri: &http::Uri,
+        local_transport: bool,
+    ) -> crate::Result<Option<Intercepted>> {
+        if !local_transport {
+            let proxies = self
+                .proxies
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for matcher in proxies.iter() {
+                if let Some(proxy) = matcher.intercept(uri)? {
+                    return Ok(Some(proxy));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn proxy_pool(&self, proxy: Intercepted) -> Arc<ProxyPool> {
+        // shortcut: legacy Hyper pools key by origin only. Bound the number of
+        // route partitions until the legacy connector supports custom pool keys.
+        const MAX_PROXY_ROUTES: usize = 32;
+        let mut routes = self.proxied.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = if let Some(index) = routes
+            .iter()
+            .position(|route| route.proxy.same_route(&proxy))
+        {
+            routes
+                .remove(index)
+                .expect("route index came from this queue")
+        } else {
+            let proxy = Arc::new(proxy);
+            let id = self.next_route_id.fetch_add(1, Ordering::Relaxed);
+            Arc::new(ProxyPool {
+                // An origin key never contains a fragment delimiter.
+                key_suffix: format!("#{id}"),
+                legacy: self.legacy.for_proxy(proxy.clone()),
+                proxy,
+            })
+        };
+        routes.push_front(entry.clone());
+        let retired = if routes.len() > MAX_PROXY_ROUTES {
+            routes.pop_back()
+        } else {
+            None
+        };
+        drop(routes);
+        drop(retired);
+        entry
+    }
+}
+
+fn apply_proxy_headers(req: &mut http::Request<Body>, proxy: Option<&Intercepted>) {
+    if let Some(proxy) = proxy.filter(|proxy| {
+        req.uri().scheme_str() == Some("http")
+            && matches!(proxy.uri().scheme_str(), Some("http" | "https"))
+    }) {
+        let headers = req.headers_mut();
+        let explicit_auth = headers.contains_key(PROXY_AUTHORIZATION);
+        if let Some(custom) = proxy.custom_headers() {
+            for (name, value) in custom {
+                if !explicit_auth || *name != PROXY_AUTHORIZATION {
+                    headers.insert(name, value.clone());
+                }
+            }
+        }
+        if let http::header::Entry::Vacant(entry) = headers.entry(PROXY_AUTHORIZATION) {
+            if let Some(auth) = proxy.basic_auth() {
+                entry.insert(auth.clone());
+            }
+        }
+    } else {
+        req.headers_mut().remove(PROXY_AUTHORIZATION);
+    }
+}
+
+/// Selects a route after redirect processing and before request headers are
+/// normalized. Retry clones the selected route together with the request.
+#[derive(Clone)]
+pub(crate) struct ProxyRouting<S> {
+    pub(crate) inner: S,
+    pub(crate) pools: Arc<ConnectionPools>,
+    pub(crate) local_transport: bool,
+}
+
+pin_project! {
+    #[project = ProxyRoutingFutureProj]
+    pub(crate) enum ProxyRoutingFuture<F> {
+        Routed { #[pin] future: F },
+        Failed { error: Option<crate::Error> },
+    }
+}
+
+impl<F, R> Future for ProxyRoutingFuture<F>
+where
+    F: Future<Output = Result<R, crate::Error>>,
+{
+    type Output = Result<R, crate::Error>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.project() {
+            ProxyRoutingFutureProj::Routed { future } => future.poll(cx),
+            ProxyRoutingFutureProj::Failed { error } => {
+                Poll::Ready(Err(error.take().expect("polled after completion")))
+            }
+        }
+    }
+}
+
+impl<S> Service<http::Request<Body>> for ProxyRouting<S>
+where
+    S: Service<http::Request<Body>, Error = crate::Error>,
+{
+    type Response = S::Response;
+    type Error = crate::Error;
+    type Future = ProxyRoutingFuture<S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: http::Request<Body>) -> Self::Future {
+        let pools = self.pools.clone();
+        let proxy = match pools.resolve(req.uri(), self.local_transport) {
+            Ok(proxy) => proxy,
+            Err(error) => return ProxyRoutingFuture::Failed { error: Some(error) },
+        };
+        #[cfg(feature = "http3")]
+        if req.version() == http::Version::HTTP_3 {
+            req.headers_mut().remove(PROXY_AUTHORIZATION);
+            return ProxyRoutingFuture::Routed {
+                future: self.inner.call(req),
+            };
+        }
+
+        let proxy_pool = proxy.map(|proxy| pools.proxy_pool(proxy));
+        let proxy = proxy_pool.as_ref().map(|pool| &pool.proxy);
+        if let Some(auth) = req.extensions().get::<ExplicitProxyAuth>() {
+            if req.headers().contains_key(PROXY_AUTHORIZATION) && !auth.allows(proxy) {
+                req.headers_mut().remove(PROXY_AUTHORIZATION);
+            }
+        }
+        apply_proxy_headers(&mut req, proxy.map(Arc::as_ref));
+        req.extensions_mut().insert((pools, proxy_pool));
+        ProxyRoutingFuture::Routed {
+            future: self.inner.call(req),
+        }
+    }
+}
 
 /// ALPN-negotiating connection used by the `HttpVersionPref::All` path.
 ///
 /// Reuses a pooled HTTP/1.1 connection when idle, otherwise probes h2 via
 /// ALPN. On h2 the pooled connection is used; on http/1.1 the same TLS stream
 /// is reused (falling back to the legacy client if it dies).
+#[derive(Clone)]
 pub(crate) struct NegotiatingConnection {
-    pub(crate) h2_pool: Pool,
     pub(crate) h2_connector: Arc<H2Connector>,
-    pub(crate) http1_client: hyper_util::client::legacy::Client<crate::connect::Connector, Body>,
-    pub(crate) http1_pool: Http1Pool,
     pub(crate) http_version_pref: HttpVersionPref,
-}
-
-impl Clone for NegotiatingConnection {
-    fn clone(&self) -> Self {
-        NegotiatingConnection {
-            h2_pool: self.h2_pool.clone(),
-            h2_connector: self.h2_connector.clone(),
-            http1_client: self.http1_client.clone(),
-            http1_pool: self.http1_pool.clone(),
-            http_version_pref: self.http_version_pref,
-        }
-    }
+    pub(crate) local_transport: bool,
 }
 
 impl NegotiatingConnection {
@@ -68,28 +279,43 @@ impl NegotiatingConnection {
 
     fn call_inner(
         &mut self,
-        req: http::Request<Body>,
+        mut req: http::Request<Body>,
     ) -> Pin<Box<dyn Future<Output = Result<http::Response<BoxBody>, crate::Error>> + Send>> {
-        let h2_pool = self.h2_pool.clone();
         let h2_connector = self.h2_connector.clone();
-        let http1_client = self.http1_client.clone();
-        let http1_pool = self.http1_pool.clone();
+        let local_transport = self.local_transport;
         let version_pref = self.http_version_pref;
         let uri = req.uri().clone();
 
         Box::pin(async move {
+            let (pools, proxy_pool) = req
+                .extensions_mut()
+                .remove::<ResolvedRoute>()
+                .ok_or_else(|| crate::error::request("request route was not selected"))?;
+            let proxy = proxy_pool.as_ref().map(|pool| pool.proxy.as_ref());
+            let h2_pool = &pools.h2;
+            let http1_pool = &pools.http1;
+            let http1_client = &proxy_pool
+                .as_ref()
+                .map_or(&pools.legacy, |pool| &pool.legacy)
+                .client;
+            let mut key = pool_key(&uri);
+            if let Some(pool) = &proxy_pool {
+                key.push_str(&pool.key_suffix);
+            }
             match version_pref {
                 HttpVersionPref::Http2 => {
-                    // h2 only, no fallback
                     let result = h2_pool
-                        .get_or_connect(&h2_connector, &uri)
+                        .get_or_connect(&h2_connector, &uri, key, proxy)
                         .await
                         .map_err(crate::error::request)?;
                     match result {
                         ConnectOutcome::H2(result) => {
-                            let req = Self::set_h2_version(req);
-                            let mut resp =
-                                PoolClient::send_request(result.pooled, req, &h2_pool).await?;
+                            let mut resp = PoolClient::send_request(
+                                result.pooled,
+                                Self::set_h2_version(req),
+                                h2_pool,
+                            )
+                            .await?;
                             if let Some(tls_info) = result.tls_info {
                                 resp.extensions_mut().insert(tls_info);
                             }
@@ -111,7 +337,7 @@ impl NegotiatingConnection {
                 HttpVersionPref::All => {
                     // Probe h2 ALPN on HTTPS; h2c (prior knowledge) requires
                     // explicit opt-in via Http2, so skip h2 for plain HTTP.
-                    if uri.scheme_str() != Some("https") {
+                    if uri.scheme_str() != Some("https") || local_transport {
                         let resp = http1_client
                             .request(req)
                             .await
@@ -120,7 +346,6 @@ impl NegotiatingConnection {
                     }
                     // Reuse a previously negotiated HTTP/1.1 connection for
                     // this host instead of performing another TLS handshake.
-                    let key = pool_key(&uri);
                     if let Some(mut guard) = http1_pool.get(&key) {
                         // The readiness probe in `get` filters out already-dead
                         // pooled connections, but a keep-alive connection can
@@ -152,14 +377,14 @@ impl NegotiatingConnection {
                                         Ok(resp) => {
                                             return Ok(resp.map(|body| {
                                                 body.map_err(crate::error::request).boxed()
-                                            }))
+                                            }));
                                         }
                                         // Both the pooled reuse and the legacy
                                         // fallback failed: keep the original
                                         // failure in the chain instead of
                                         // silently replacing it.
                                         Err(fb) => {
-                                            return Err(crate::error::request_with_previous(fb, e))
+                                            return Err(crate::error::request_with_previous(fb, e));
                                         }
                                     }
                                 }
@@ -167,11 +392,14 @@ impl NegotiatingConnection {
                             },
                         }
                     }
-                    match h2_pool.get_or_connect(&h2_connector, &uri).await {
+                    match h2_pool
+                        .get_or_connect(&h2_connector, &uri, key, proxy)
+                        .await
+                    {
                         Ok(ConnectOutcome::H2(result)) => {
-                            let req = Self::set_h2_version(req);
+                            let first_req = Self::set_h2_version(req);
                             let mut resp =
-                                PoolClient::send_request(result.pooled, req, &h2_pool).await?;
+                                PoolClient::send_request(result.pooled, first_req, h2_pool).await?;
                             if let Some(tls_info) = result.tls_info {
                                 resp.extensions_mut().insert(tls_info);
                             }
@@ -268,21 +496,22 @@ impl Service<http::Request<Body>> for NegotiatingConnection {
 mod tests {
     use super::*;
 
-    use crate::async_impl::h2_client::pool::{poll_ping, PingFuture};
+    use crate::async_impl::h2_client::pool::{PingFuture, poll_ping};
     use log::warn;
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use tokio::net::TcpListener;
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use tokio_rustls::rustls::ServerConfig;
     use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-    use crate::async_impl::body::Body;
     use crate::Client;
+    use crate::async_impl::body::Body;
 
     #[test]
     fn test_h2_negotiation_failed_display() {
@@ -427,7 +656,7 @@ mod tests {
             .no_proxy()
             .http2_prior_knowledge()
             .danger_accept_invalid_certs(true)
-            .timeout(std::time::Duration::from_secs(3))
+            .timeout(Duration::from_secs(3))
             .build()
             .unwrap();
         let leader = tokio::spawn(client.get(&url).send());
@@ -566,6 +795,53 @@ mod tests {
                 1_000_000,
                 "response 2 body truncated/corrupted"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_proxy_routes_each_tls_path() {
+        for (alpn, http1_only) in [("http/1.1", true), ("http/1.1", false), ("h2", false)] {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let (addr, _) = spawn_server(vec![alpn.as_bytes().to_vec()], b"direct".to_vec()).await;
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+            let connect = tokio::spawn(async move {
+                let (mut stream, _) = proxy.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(format!("CONNECT {addr} HTTP/1.1\r\n").as_bytes()));
+                stream
+                    .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+            let mut builder = Client::builder()
+                .proxy(crate::Proxy::custom(move |url| {
+                    (url.path() == "/via-proxy").then(|| proxy_url.clone())
+                }))
+                .danger_accept_invalid_certs(true)
+                .timeout(Duration::from_secs(3));
+            if http1_only {
+                builder = builder.http1_only();
+            }
+            let client = builder.build().unwrap();
+            let url = format!("https://{addr}");
+            assert_eq!(
+                client.get(&url).send().await.unwrap().text().await.unwrap(),
+                "direct"
+            );
+            client
+                .get(format!("{url}/via-proxy"))
+                .send()
+                .await
+                .unwrap_err();
+            tokio::time::timeout(Duration::from_secs(3), connect)
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 

@@ -665,9 +665,10 @@ impl Pool {
         &self,
         connector: &H2Connector,
         uri: &Uri,
+        key: String,
+        proxy: Option<&crate::proxy::Intercepted>,
     ) -> Result<ConnectOutcome, crate::error::BoxError> {
         self.spawn_idle_cleanup();
-        let key = pool_key(uri);
 
         let mut retries = 0;
         let mut loop_iterations = 0;
@@ -785,7 +786,7 @@ impl Pool {
             if retries > MAX_CONNECT_RETRIES {
                 return Err("h2 pool: max connect retries exceeded".into());
             }
-            let connect_result = connector.connect(uri).await;
+            let connect_result = connector.connect(uri, proxy).await;
 
             {
                 let mut guard = recover_lock(&self.inner);
@@ -880,11 +881,7 @@ impl Pool {
                             tls_info: h2_result.tls_info,
                         }));
                     }
-                    Ok(H2ConnectOutcome::Http1 {
-                        key: http1_key,
-                        stream,
-                        tls_info,
-                    }) => {
+                    Ok(H2ConnectOutcome::Http1 { stream, tls_info }) => {
                         // The HTTP/1.1 stream is used directly by the caller
                         // (see NegotiatingConnection); it is not pooled here.
                         // Remove the in-progress sentinel and return.
@@ -895,7 +892,7 @@ impl Pool {
                         }
                         _progress_guard.completed = true;
                         return Ok(ConnectOutcome::Http1 {
-                            key: http1_key,
+                            key,
                             stream,
                             tls_info,
                         });

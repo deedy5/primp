@@ -3,15 +3,13 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
 use std::{error::Error as StdError, sync::Arc};
 
 use crate::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, REFERER};
-use crate::proxy::Matcher as ProxyMatcher;
-use http::{uri::Scheme, HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue};
 use hyper::StatusCode;
 
-use crate::{async_impl, Url};
+use crate::{Url, async_impl};
 use tower_http::follow_redirect::policy::{
     Action as TowerAction, Attempt as TowerAttempt, Policy as TowerPolicy,
 };
@@ -261,14 +259,6 @@ pub(crate) struct TowerRedirectPolicy {
     /// Per-request override from the first `on_request` call; lives on the
     /// per-request policy clone, never on the shared client.
     override_policy: Option<crate::config::RedirectOverride>,
-    /// Set once a cross-host hop strips sensitive headers. tower-http
-    /// rebuilds later hops from the original hop-0 snapshot (which still
-    /// carries the creds), so they must be re-stripped unconditionally.
-    sensitive_stripped: bool,
-    /// Shared with `ClientInner`: per-hop `Proxy-Authorization` re-attach
-    /// reads the same matchers the connector uses, so `set_proxies` stays in
-    /// sync.
-    proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
 }
 
 impl TowerRedirectPolicy {
@@ -281,8 +271,6 @@ impl TowerRedirectPolicy {
             https_only: false,
             redirect_enabled: Arc::new(AtomicBool::new(enabled)),
             override_policy: None,
-            sensitive_stripped: false,
-            proxies: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -294,58 +282,6 @@ impl TowerRedirectPolicy {
     pub(crate) fn with_https_only(&mut self, https_only: bool) -> &mut Self {
         self.https_only = https_only;
         self
-    }
-
-    pub(crate) fn with_proxies(&mut self, proxies: Arc<RwLock<Vec<ProxyMatcher>>>) -> &mut Self {
-        self.proxies = proxies;
-        self
-    }
-
-    /// Proxy auth belongs to the proxy CONNECTION, not the destination
-    /// origin. `execute_request` attaches it for hop 0 only and the
-    /// cross-host strip removes it, so re-attach per hop when this hop is
-    /// also routed through an auth proxy (same matcher the connector uses).
-    fn reattach_proxy_auth(&self, req: &mut http::Request<async_impl::body::Body>) {
-        let scheme = req.uri().scheme();
-        // HTTP-only: for https the proxy auth belongs in the CONNECT tunnel
-        // request (see Client::proxy_auth), never in the tunneled inner
-        // request, otherwise proxy credentials leak to the origin.
-        if scheme != Some(&Scheme::HTTP) {
-            return;
-        }
-        if req.headers().contains_key(PROXY_AUTHORIZATION) {
-            return;
-        }
-        let header = {
-            let proxies = self.proxies.read().unwrap_or_else(|e| e.into_inner());
-            let mut found = None;
-            for proxy in proxies.iter() {
-                match proxy.intercept(req.uri()) {
-                    Ok(Some(intercepted)) => {
-                        if let Some(scheme) = intercepted.uri().scheme() {
-                            if scheme == &Scheme::HTTP || scheme == &Scheme::HTTPS {
-                                found = intercepted.basic_auth().cloned();
-                            }
-                        }
-                        break;
-                    }
-                    Ok(None) => continue,
-                    Err(e) => {
-                        // Hop-N can't return Err (`on_request` is void).
-                        // Skip re-attach; connector fails closed on same Err.
-                        log::warn!(
-                            "proxy intercept error in reattach_proxy_auth for {}: {e}",
-                            req.uri()
-                        );
-                        break;
-                    }
-                }
-            }
-            found
-        };
-        if let Some(header) = header {
-            req.headers_mut().insert(PROXY_AUTHORIZATION, header);
-        }
     }
 
     /// Replace the active policy and its enabled flag so the new limits take
@@ -437,11 +373,18 @@ impl TowerPolicy<async_impl::body::Body, crate::Error> for TowerRedirectPolicy {
     }
 
     fn on_request(&mut self, req: &mut http::Request<async_impl::body::Body>) {
-        // Capture the per-request override from the request extensions; the
-        // ORIGINAL request is the only one in the chain carrying them.
-        // `or()` is REQUIRED: tower-http rebuilds follow-up requests WITHOUT
-        // extensions and re-calls `on_request`, so a bare overwrite would
-        // erase the override after hop 1.
+        // Proxy-provided headers are added later, after the redirect snapshot.
+        // Bind caller-provided auth to the initial forwarding route.
+        let can_forward_proxy =
+            req.uri().scheme_str() == Some("http") && req.version() != http::Version::HTTP_3;
+        if !can_forward_proxy {
+            req.headers_mut().remove(PROXY_AUTHORIZATION);
+        } else if self.urls.is_empty() && req.headers().contains_key(PROXY_AUTHORIZATION) {
+            req.extensions_mut()
+                .insert(async_impl::negotiate::ExplicitProxyAuth::default());
+        }
+        // Capture the per-request override on the first hop and reuse it for
+        // the rest of the redirect chain.
         self.override_policy = self.override_policy.or(req
             .extensions()
             .get::<crate::config::RequestConfig<crate::config::RedirectPolicyOverride>>()
@@ -451,16 +394,11 @@ impl TowerPolicy<async_impl::body::Body, crate::Error> for TowerRedirectPolicy {
         if let Ok(next_url) = Url::parse(&req.uri().to_string()) {
             let stripped = remove_sensitive_headers(req.headers_mut(), &next_url, &self.urls);
             if stripped {
-                self.sensitive_stripped = true;
                 // One-shot cookies must not follow across hosts either. Extensions
                 // are replayed onto rebuilt hops, so removing it here keeps it
                 // off every later hop (sticky).
                 req.extensions_mut()
                     .remove::<crate::config::RequestConfig<crate::config::OneShotCookies>>();
-            } else if self.sensitive_stripped {
-                // Hop rebuilt from the hop-0 snapshot: re-strip so a later
-                // same-origin hop can't resurrect the creds.
-                strip_sensitive_headers(req.headers_mut());
             }
             if self.referer {
                 if let Some(previous_url) = self.urls.last() {
@@ -477,11 +415,9 @@ impl TowerPolicy<async_impl::body::Body, crate::Error> for TowerRedirectPolicy {
             // could leak to an attacker-controlled host via a malformed
             // `Location`.
             strip_sensitive_headers(req.headers_mut());
-            self.sensitive_stripped = true;
             req.extensions_mut()
                 .remove::<crate::config::RequestConfig<crate::config::OneShotCookies>>();
         };
-        self.reattach_proxy_auth(req);
     }
 
     // This must be implemented to make 307 and 308 redirects work.
@@ -684,7 +620,7 @@ fn test_redirect_policy_custom() {
 
 #[test]
 fn test_remove_sensitive_headers() {
-    use hyper::header::{HeaderValue, ACCEPT, AUTHORIZATION, COOKIE};
+    use hyper::header::{ACCEPT, AUTHORIZATION, COOKIE, HeaderValue};
 
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
@@ -711,7 +647,7 @@ fn test_remove_sensitive_headers() {
 /// `remove_sensitive_headers` treats a scheme change as `cross_host`.
 #[test]
 fn test_remove_sensitive_headers_strips_on_scheme_downgrade() {
-    use hyper::header::{HeaderValue, ACCEPT, AUTHORIZATION, COOKIE};
+    use hyper::header::{ACCEPT, AUTHORIZATION, COOKIE, HeaderValue};
 
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
@@ -742,7 +678,7 @@ fn test_remove_sensitive_headers_strips_on_scheme_downgrade() {
 /// credential headers so ordinary within-site redirects still authenticate.
 #[test]
 fn test_remove_sensitive_headers_keeps_on_same_origin() {
-    use hyper::header::{HeaderValue, AUTHORIZATION, COOKIE};
+    use hyper::header::{AUTHORIZATION, COOKIE, HeaderValue};
 
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, HeaderValue::from_static("secret"));
@@ -802,31 +738,37 @@ async fn clone_body_errors_for_streaming_body() {
 }
 
 #[test]
-fn reattach_proxy_auth_http_only() {
-    use std::sync::{Arc, RwLock};
+fn explicit_proxy_auth_is_stripped_on_cross_origin_hops() {
+    let mut policy = TowerRedirectPolicy::new(Policy::default());
+    let mut req = http::Request::builder()
+        .uri("http://example.com/start")
+        .header(PROXY_AUTHORIZATION, "Basic c3RhbGU6c3RhbGU=")
+        .body(crate::async_impl::body::Body::empty())
+        .unwrap();
+
+    policy.on_request(&mut req);
+    assert!(req.headers().contains_key(PROXY_AUTHORIZATION));
+    policy
+        .urls
+        .push(Url::parse("http://example.com/start").unwrap());
+    *req.uri_mut() = "http://other.example.com/target".parse().unwrap();
+    policy.on_request(&mut req);
+    assert!(!req.headers().contains_key(PROXY_AUTHORIZATION));
+}
+
+#[test]
+fn https_request_strips_explicit_proxy_auth() {
     // Regression: Proxy-Authorization must only be re-attached to plain-http
     // inner requests. For https the auth belongs in CONNECT, and inserting it
     // into the tunneled inner request leaks proxy creds to the origin.
-    let proxy = crate::proxy::Proxy::all("http://user:pass@127.0.0.1:8080").unwrap();
-    let matcher = proxy.into_matcher();
     let mut policy = TowerRedirectPolicy::new(Policy::default());
-    policy.with_proxies(Arc::new(RwLock::new(vec![matcher])));
-
-    let mut http_req = http::Request::builder()
-        .uri("http://example.com/start")
-        .body(crate::async_impl::body::Body::empty())
-        .unwrap();
-    policy.reattach_proxy_auth(&mut http_req);
-    assert!(
-        http_req.headers().contains_key(PROXY_AUTHORIZATION),
-        "http hop must re-attach proxy auth"
-    );
 
     let mut https_req = http::Request::builder()
         .uri("https://example.com/start")
+        .header(PROXY_AUTHORIZATION, "Basic c3RhbGU6c3RhbGU=")
         .body(crate::async_impl::body::Body::empty())
         .unwrap();
-    policy.reattach_proxy_auth(&mut https_req);
+    policy.on_request(&mut https_req);
     assert!(
         !https_req.headers().contains_key(PROXY_AUTHORIZATION),
         "https inner request must NOT carry Proxy-Authorization (CONNECT carries it)"

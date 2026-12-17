@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{convert::TryInto, net::SocketAddr};
@@ -12,9 +12,7 @@ use foldhash::{HashMap, HashMapExt};
 use super::Body;
 use super::request::{Request, RequestBuilder};
 use super::response::Response;
-use crate::Certificate;
-use crate::Identity;
-use crate::async_impl::h1_client::{Http1Pool, LegacyClientSettings, build_legacy_http1_client};
+use crate::async_impl::h1_client::{Http1Pool, LegacyClientSettings, LegacyHttp1Client};
 use crate::async_impl::h2_client::Pool;
 use crate::async_impl::h2_client::connect::{H2ClientConfig, H2Connector};
 use crate::async_impl::h2_client::pool::DEFAULT_H2_MAX_CONCURRENT_STREAMS;
@@ -24,7 +22,7 @@ use crate::async_impl::h3_client::H3Client;
 use crate::async_impl::h3_client::connect::{
     H3ClientConfig, H3Connector, QuinnIgnoreHostname, QuinnNoVerifier,
 };
-use crate::async_impl::negotiate::NegotiatingConnection;
+use crate::async_impl::negotiate::{ConnectionPools, NegotiatingConnection, ProxyRouting};
 use crate::async_impl::range_guard::{self, RangeGuard};
 use crate::config::{ReadTimeout, RequestConfig, TotalTimeout};
 #[cfg(unix)]
@@ -52,9 +50,8 @@ use crate::{IntoUrl, Method, Proxy, Url};
 #[cfg(feature = "http3")]
 use quinn::rustls::pki_types::CertificateDer;
 
-use http::Uri;
-use http::header::{ACCEPT, Entry, HeaderMap, HeaderValue, PROXY_AUTHORIZATION, USER_AGENT};
-use http::uri::Scheme;
+use crate::{Certificate, Identity};
+use http::header::{ACCEPT, Entry, HeaderMap, HeaderValue, USER_AGENT};
 use hyper_util::client::legacy::connect::HttpConnector;
 use pin_project_lite::pin_project;
 #[cfg(feature = "http3")]
@@ -518,7 +515,6 @@ impl ClientBuilder {
         if config.auto_sys_proxy {
             proxies.push(ProxyMatcher::system());
         }
-        let proxies = Arc::new(RwLock::new(proxies));
 
         #[allow(unused)]
         #[cfg(feature = "http3")]
@@ -873,7 +869,6 @@ impl ClientBuilder {
                             h2_cfg,
                             config.nodelay,
                             config.connect_timeout,
-                            proxies.clone(),
                             user_agent(&config.headers),
                             config.tls_info,
                             config.local_address,
@@ -896,7 +891,6 @@ impl ClientBuilder {
                     ConnectorBuilder::new_rustls_tls(
                         http,
                         main_tls,
-                        proxies.clone(),
                         user_agent(&config.headers),
                         config.local_address,
                         #[cfg(any(
@@ -1093,7 +1087,6 @@ impl ClientBuilder {
                             h2_cfg,
                             config.nodelay,
                             config.connect_timeout,
-                            proxies.clone(),
                             user_agent(&config.headers),
                             config.tls_info,
                             config.local_address,
@@ -1122,7 +1115,6 @@ impl ClientBuilder {
                     ConnectorBuilder::new_rustls_tls(
                         http,
                         main_tls,
-                        proxies.clone(),
                         user_agent(&config.headers),
                         config.local_address,
                         #[cfg(any(
@@ -1163,16 +1155,15 @@ impl ClientBuilder {
         #[cfg(target_os = "windows")]
         connector_builder.set_windows_named_pipe(config.windows_named_pipe.clone());
 
-        let proxies_maybe_http_auth = proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|p| p.maybe_has_http_auth());
-        let proxies_maybe_http_custom_headers = proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|p| p.maybe_has_http_custom_headers());
+        let local_transport = {
+            #[cfg(unix)]
+            let enabled = config.unix_socket.is_some();
+            #[cfg(target_os = "windows")]
+            let enabled = config.windows_named_pipe.is_some();
+            #[cfg(not(any(unix, target_os = "windows")))]
+            let enabled = false;
+            enabled
+        };
 
         let redirect_policy_desc = if config.redirect_policy.is_default() {
             None
@@ -1183,13 +1174,12 @@ impl ClientBuilder {
         let connector = connector_builder.build(config.connector_layers.clone());
 
         // Built before any `config` fields are partially moved below.
-        let http1_client = build_legacy_http1_client(&legacy_settings, connector.clone());
+        let http1_client = LegacyHttp1Client::new(&legacy_settings, connector);
 
         let redirect_policy = {
             let mut p = TowerRedirectPolicy::new(config.redirect_policy);
             p.with_referer(config.referer)
-                .with_https_only(config.https_only)
-                .with_proxies(proxies.clone());
+                .with_https_only(config.https_only);
             p
         };
 
@@ -1211,16 +1201,21 @@ impl ClientBuilder {
         let h2_connector =
             h2_connector.ok_or_else(|| crate::error::builder("h2 connector is required"))?;
 
-        let connection = NegotiatingConnection {
+        let http1_pool = {
+            let pool_max =
+                fallback_pool_max(config.pool_max_idle_per_host, config.pool_max_connections);
+            Http1Pool::with_idle_timeout(pool_max, config.pool_idle_timeout)
+        };
+        let pools = Arc::new(ConnectionPools::new(
+            proxies,
             h2_pool,
-            h2_connector: Arc::new(h2_connector),
-            http1_pool: {
-                let pool_max =
-                    fallback_pool_max(config.pool_max_idle_per_host, config.pool_max_connections);
-                Http1Pool::with_idle_timeout(pool_max, config.pool_idle_timeout)
-            },
+            http1_pool,
             http1_client,
+        ));
+        let connection = NegotiatingConnection {
+            h2_connector: Arc::new(h2_connector),
             http_version_pref: config.http_version_pref,
+            local_transport,
         };
 
         // Build inner service with decompression+RangeGuard INSIDE redirect,
@@ -1258,7 +1253,12 @@ impl ClientBuilder {
             feature = "deflate"
         )))]
         let base = range_guard::RangeGuard::new(base);
-        let svc = FollowRedirect::with_policy(base, redirect_policy.clone());
+        let routing = ProxyRouting {
+            inner: base,
+            pools: pools.clone(),
+            local_transport,
+        };
+        let svc = FollowRedirect::with_policy(routing, redirect_policy.clone());
 
         Ok(Client {
             inner: Arc::new(ClientRef {
@@ -1307,7 +1307,12 @@ impl ClientBuilder {
                             feature = "deflate"
                         )))]
                         let base = range_guard::RangeGuard::new(base);
-                        let svc = FollowRedirect::with_policy(base, redirect_policy.clone());
+                        let routing = ProxyRouting {
+                            inner: base,
+                            pools: pools.clone(),
+                            local_transport,
+                        };
+                        let svc = FollowRedirect::with_policy(routing, redirect_policy.clone());
                         Some(svc)
                     }
                     None => None,
@@ -1319,9 +1324,7 @@ impl ClientBuilder {
                 referer: config.referer,
                 read_timeout: RequestConfig::new(config.read_timeout),
                 total_timeout: RequestConfig::new(config.timeout),
-                proxies,
-                proxies_maybe_http_auth,
-                proxies_maybe_http_custom_headers,
+                pools,
                 https_only: config.https_only,
                 redirect_policy_desc,
                 redirect_policy,
@@ -2905,28 +2908,17 @@ impl Client {
 
     /// Set proxies for the client.
     ///
-    /// Updates the shared proxy state that both the Client (for HTTP auth
-    /// header attachment) and the ConnectorService (for connection routing)
-    /// read from. This is an in-place update — the service stack is NOT
-    /// rebuilt, but both halves see the new proxies because they share the
-    /// same `Arc<RwLock<...>>`.
+    /// Replaces the routes and connection pools shared by client clones.
+    /// In-flight hops can finish with the route they already selected.
     pub fn set_proxies(&mut self, proxies: Vec<Proxy>) {
         let proxy_matchers: Vec<ProxyMatcher> =
             proxies.into_iter().map(|p| p.into_matcher()).collect();
-        let inner = Arc::make_mut(&mut self.inner);
-        *inner.proxies.write().unwrap_or_else(|e| e.into_inner()) = proxy_matchers;
-        inner.proxies_maybe_http_auth = inner
+        *self
+            .inner
+            .pools
             .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|p| p.maybe_has_http_auth());
-        inner.proxies_maybe_http_custom_headers = inner
-            .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|p| p.maybe_has_http_custom_headers());
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::new(proxy_matchers);
     }
 
     /// Set the redirect policy for the client.
@@ -3013,13 +3005,6 @@ impl Client {
 
         let body = body.unwrap_or_else(Body::empty);
 
-        if let Err(e) = self.proxy_auth(&uri, &mut headers) {
-            return Pending::new_err(e);
-        }
-        if let Err(e) = self.proxy_custom_headers(&uri, &mut headers) {
-            return Pending::new_err(e);
-        }
-
         let builder = hyper::Request::builder()
             .method(method.clone())
             .uri(uri)
@@ -3029,7 +3014,7 @@ impl Client {
             Ok(req) => req,
             Err(e) => return Pending::new_err(crate::error::request(e.to_string())),
         };
-        *req.headers_mut() = headers.clone();
+        *req.headers_mut() = headers;
 
         // Carry the per-request redirect override onto the wire request so the
         // redirect policy can read it from the first request of the chain.
@@ -3104,83 +3089,6 @@ impl Client {
                 read_timeout: read_timeout_duration,
             })),
         }
-    }
-
-    fn proxy_auth(&self, dst: &Uri, headers: &mut HeaderMap) -> crate::Result<()> {
-        if !self.inner.proxies_maybe_http_auth {
-            return Ok(());
-        }
-
-        // Only set the header here if the destination scheme is 'http',
-        // since otherwise, the header will be included in the CONNECT tunnel
-        // request instead.
-        if dst.scheme() != Some(&Scheme::HTTP) {
-            return Ok(());
-        }
-
-        if headers.contains_key(PROXY_AUTHORIZATION) {
-            return Ok(());
-        }
-
-        for proxy in self
-            .inner
-            .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            match proxy.intercept(dst) {
-                Ok(Some(intercepted)) => {
-                    if let Some(scheme) = intercepted.uri().scheme() {
-                        if scheme == &Scheme::HTTP || scheme == &Scheme::HTTPS {
-                            if let Some(header) = intercepted.basic_auth().cloned() {
-                                headers.insert(PROXY_AUTHORIZATION, header);
-                            }
-                        }
-                    }
-                    break;
-                }
-                Ok(None) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
-    fn proxy_custom_headers(&self, dst: &Uri, headers: &mut HeaderMap) -> crate::Result<()> {
-        if !self.inner.proxies_maybe_http_custom_headers {
-            return Ok(());
-        }
-
-        if dst.scheme() != Some(&Scheme::HTTP) {
-            return Ok(());
-        }
-
-        for proxy in self
-            .inner
-            .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            match proxy.intercept(dst) {
-                Ok(Some(intercepted)) => {
-                    if let Some(scheme) = intercepted.uri().scheme() {
-                        if scheme == &Scheme::HTTP || scheme == &Scheme::HTTPS {
-                            if let Some(map) = intercepted.custom_headers() {
-                                map.iter().for_each(|(key, value)| {
-                                    headers.insert(key, value.clone());
-                                });
-                            }
-                        }
-                    }
-                    break;
-                }
-                Ok(None) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
     }
 }
 
@@ -3428,11 +3336,13 @@ type MaybeDecompression<T> = RangeGuard<T>;
 ))]
 type MaybeDecompression<T> = RangeGuard<Decompression<T>>;
 
-type LayeredService<T> = FollowRedirect<
-    MaybeDecompression<MaybeCookieService<tower::retry::Retry<crate::retry::Policy, T>>>,
-    TowerRedirectPolicy,
->;
-type LayeredFuture<T> = <LayeredService<T> as Service<http::Request<Body>>>::Future;
+type RequestService<T> =
+    MaybeDecompression<MaybeCookieService<tower::retry::Retry<crate::retry::Policy, T>>>;
+type TcpService =
+    FollowRedirect<ProxyRouting<RequestService<NegotiatingConnection>>, TowerRedirectPolicy>;
+#[cfg(feature = "http3")]
+type H3Service = FollowRedirect<ProxyRouting<RequestService<H3Client>>, TowerRedirectPolicy>;
+type LayeredFuture<S> = <S as Service<http::Request<Body>>>::Future;
 
 #[derive(Clone)]
 struct ClientRef {
@@ -3440,17 +3350,15 @@ struct ClientRef {
     #[cfg(feature = "cookies")]
     cookie_store: Option<Arc<dyn cookie::CookieStore>>,
     headers: HeaderMap,
-    service: LayeredService<NegotiatingConnection>,
+    service: TcpService,
+    pools: Arc<ConnectionPools>,
     #[cfg(feature = "http3")]
-    h3_client: Option<LayeredService<H3Client>>,
+    h3_client: Option<H3Service>,
     #[cfg(feature = "http3")]
     http_version_pref: HttpVersionPref,
     referer: bool,
     total_timeout: RequestConfig<TotalTimeout>,
     read_timeout: RequestConfig<ReadTimeout>,
-    proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
-    proxies_maybe_http_auth: bool,
-    proxies_maybe_http_custom_headers: bool,
     https_only: bool,
     redirect_policy_desc: Option<String>,
     redirect_policy: TowerRedirectPolicy,
@@ -3470,13 +3378,9 @@ impl ClientRef {
 
         f.field("accepts", &self.accepts);
 
-        if !self
-            .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-        {
-            f.field("proxies", &self.proxies);
+        let proxies = self.pools.proxies.read().unwrap_or_else(|e| e.into_inner());
+        if !proxies.is_empty() {
+            f.field("proxies", &*proxies);
         }
 
         if let Some(s) = &self.redirect_policy_desc {
@@ -3526,9 +3430,9 @@ pin_project! {
 }
 
 enum ResponseFuture {
-    Response(Pin<Box<LayeredFuture<NegotiatingConnection>>>),
+    Response(Pin<Box<LayeredFuture<TcpService>>>),
     #[cfg(feature = "http3")]
-    H3(Pin<Box<LayeredFuture<H3Client>>>),
+    H3(Pin<Box<LayeredFuture<H3Service>>>),
 }
 
 impl PendingRequest {
@@ -3659,13 +3563,12 @@ impl fmt::Debug for Pending {
 
 #[cfg(test)]
 mod tests {
-    use crate::proxy::Proxy;
 
     /// `FollowRedirect` wraps `RangeGuard` (re-applies each hop).
     /// Type-order check; E2E passes either way.
     #[test]
     fn layered_service_orders_follow_redirect_outermost() {
-        let name = std::any::type_name::<super::LayeredService<()>>();
+        let name = std::any::type_name::<super::TcpService>();
         // FollowRedirect outermost, RangeGuard inside.
         assert!(
             name.contains("FollowRedirect"),
@@ -3681,44 +3584,6 @@ mod tests {
             follow_pos < guard_pos,
             "FollowRedirect must be outermost (before RangeGuard), got {name}"
         );
-    }
-
-    /// Regression test: `set_proxies()` correctly updates the shared proxy
-    /// state for both header-attachment and connector routing.
-    ///
-    /// `proxies` is stored as `Arc<RwLock<Vec<ProxyMatcher>>>` shared between
-    /// `ClientRef` and `ConnectorService`. `set_proxies()` writes through the
-    /// RwLock so both halves see the new proxies. It also recomputes the
-    /// cached boolean hints.
-    #[test]
-    fn set_proxies_updates_shared_proxy_state() {
-        // --- 1. Build client WITHOUT auth on proxies ------------------------
-        let mut client = super::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("valid client");
-
-        // Sanity: ClientRef.proxies is empty, flags are both false.
-        assert!(client.inner.proxies.read().unwrap().is_empty());
-        assert!(!client.inner.proxies_maybe_http_auth);
-        assert!(!client.inner.proxies_maybe_http_custom_headers);
-
-        // --- 2. Add a proxy that HAS basic auth -----------------------------
-        let auth_proxy = Proxy::http("http://user:pass@my-proxy:8080").unwrap();
-        client.set_proxies(vec![auth_proxy]);
-
-        // ClientRef.proxies IS updated — read through the shared RwLock.
-        assert_eq!(client.inner.proxies.read().unwrap().len(), 1);
-
-        // The cached boolean hints ARE recomputed by set_proxies().
-        assert!(
-            client.inner.proxies_maybe_http_auth,
-            "proxies_maybe_http_auth must be recomputed after set_proxies()"
-        );
-
-        // The ConnectorService shares the same Arc<RwLock<...>>, so it also
-        // sees the new proxies. The Arc pointer is identical because we never
-        // allocate a new one (we write through the existing RwLock).
     }
 
     #[tokio::test]
