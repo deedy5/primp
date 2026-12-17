@@ -4,6 +4,7 @@
 //! for the dedicated HTTP/2 client.
 
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -77,6 +78,20 @@ pub(crate) struct H2Connector {
     pub(crate) proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
     pub(crate) user_agent: Option<http::HeaderValue>,
     pub(crate) tls_info: bool,
+    pub(crate) local_address: Option<IpAddr>,
+    #[cfg(any(
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "solaris",
+        target_os = "tvos",
+        target_os = "visionos",
+        target_os = "watchos",
+    ))]
+    pub(crate) interface: Option<String>,
 }
 
 /// Outcome of an h2 connect attempt: a negotiated HTTP/2 connection, or an
@@ -162,6 +177,100 @@ where
 }
 
 impl H2Connector {
+    async fn connect_bound(&self, addr: &SocketAddr) -> Result<TcpStream, BoxError> {
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        let has_interface = self.interface.is_some();
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        )))]
+        let has_interface = false;
+        if self.local_address.is_none() && !has_interface {
+            return Ok(TcpStream::connect(addr).await?);
+        }
+        use socket2::{Domain, Protocol, Socket, Type};
+        let domain = Domain::for_address(*addr);
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        if let Some(interface) = &self.interface {
+            #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+            socket.bind_device(Some(interface.as_bytes()))?;
+            #[cfg(any(
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            {
+                let c_interface = std::ffi::CString::new(interface.as_str()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "interface name contains NUL")
+                })?;
+                let idx = unsafe { libc::if_nametoindex(c_interface.as_ptr()) };
+                let idx = std::num::NonZeroU32::new(idx).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("interface {interface} not found"),
+                    )
+                })?;
+                match addr {
+                    SocketAddr::V4(_) => socket.bind_device_by_index_v4(Some(idx))?,
+                    SocketAddr::V6(_) => socket.bind_device_by_index_v6(Some(idx))?,
+                }
+            }
+        }
+        if let Some(local) = self.local_address {
+            let same_family = matches!(
+                (local, addr),
+                (IpAddr::V4(_), SocketAddr::V4(_)) | (IpAddr::V6(_), SocketAddr::V6(_))
+            );
+            if !same_family {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "configured local address does not match the remote address family",
+                )
+                .into());
+            }
+            socket.bind(&SocketAddr::new(local, 0).into())?;
+        }
+        let tcp_socket = tokio::net::TcpSocket::from_std_stream(socket.into());
+        let stream = with_timeout(self.connect_timeout, tcp_socket.connect(*addr)).await??;
+        Ok(stream)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         resolver: DynResolver,
@@ -173,6 +282,20 @@ impl H2Connector {
         proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
         user_agent: Option<http::HeaderValue>,
         tls_info: bool,
+        local_address: Option<IpAddr>,
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        interface: Option<String>,
     ) -> Self {
         H2Connector {
             resolver,
@@ -184,6 +307,20 @@ impl H2Connector {
             proxies,
             user_agent,
             tls_info,
+            local_address,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            interface,
         }
     }
 
@@ -257,11 +394,11 @@ impl H2Connector {
         let mut last_err: BoxError = "no proxy addresses to try".into();
         for proxy_addr in &proxy_addrs {
             // TCP connect to proxy.
-            let tcp = match with_timeout(self.connect_timeout, TcpStream::connect(proxy_addr)).await
+            let tcp = match with_timeout(self.connect_timeout, self.connect_bound(proxy_addr)).await
             {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(e)) => {
-                    last_err = Box::new(e);
+                    last_err = e;
                     continue;
                 }
                 Err(e) => {
@@ -389,6 +526,22 @@ impl H2Connector {
             crate::connect::HttpConnector::new_with_resolver(self.resolver.clone());
         http_connector.enforce_http(false);
         http_connector.set_nodelay(self.nodelay);
+        http_connector.set_local_address(self.local_address);
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        if let Some(interface) = &self.interface {
+            http_connector.set_interface(interface.clone());
+        }
 
         // SOCKS handshake: TCP to the proxy + protocol negotiation. Wrap in
         // the same connect_timeout used by the HTTP-proxy / direct paths so
@@ -719,10 +872,10 @@ impl H2Connector {
 
         let mut last_err: BoxError = "no addresses to try".into();
         for addr in &addrs {
-            let tcp = match with_timeout(self.connect_timeout, TcpStream::connect(addr)).await {
+            let tcp = match with_timeout(self.connect_timeout, self.connect_bound(addr)).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(e)) => {
-                    last_err = Box::new(e);
+                    last_err = e;
                     continue;
                 }
                 Err(e) => {
@@ -837,6 +990,20 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -877,6 +1044,20 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let result = connector
@@ -948,6 +1129,20 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -1028,6 +1223,20 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -1080,6 +1289,20 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -1166,6 +1389,20 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -1258,6 +1495,20 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -1272,5 +1523,43 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_bound_rejects_mismatched_local_family() {
+        let connector = H2Connector {
+            resolver: DynResolver::gai(),
+            tls: None,
+            tls_proxy: None,
+            config: H2ClientConfig::default(),
+            nodelay: false,
+            connect_timeout: Some(Duration::from_secs(2)),
+            proxies: Arc::new(RwLock::new(Vec::new())),
+            user_agent: None,
+            tls_info: false,
+            local_address: Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            interface: None,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err = connector
+            .connect_bound(&listener.local_addr().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
     }
 }

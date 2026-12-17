@@ -75,24 +75,32 @@ const V6_BYTES: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
 #[tokio::test]
 async fn socks_proxy_rejects_incompatible_source_family_before_dialing() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let builder = primp::Client::builder()
-        .local_address(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
-        .proxy(primp::Proxy::all(format!("socks5h://{addr}")).unwrap())
-        .timeout(std::time::Duration::from_secs(2));
-    let client = builder.http1_only().build().unwrap();
+    for http2 in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let builder = primp::Client::builder()
+            .local_address(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+            .proxy(primp::Proxy::all(format!("socks5h://{addr}")).unwrap())
+            .timeout(std::time::Duration::from_secs(2));
+        let client = if http2 {
+            builder.http2_prior_knowledge()
+        } else {
+            builder.http1_only()
+        }
+        .build()
+        .unwrap();
 
-    let err = tokio::select! {
-        biased;
-        accepted = listener.accept() => panic!("SOCKS TCP dialed despite incompatible source: {accepted:?}"),
-        result = client.get("https://target.invalid/").send() => result.unwrap_err(),
-    };
-    assert!(!err.is_timeout(), "expected immediate rejection: {err:?}");
-    assert!(
-        !err.is_dns(),
-        "SOCKS5h must not resolve the target locally: {err:?}"
-    );
+        let err = tokio::select! {
+            biased;
+            accepted = listener.accept() => panic!("SOCKS TCP dialed despite incompatible source: {accepted:?}"),
+            result = client.get("https://target.invalid/").send() => result.unwrap_err(),
+        };
+        assert!(!err.is_timeout(), "expected immediate rejection: {err:?}");
+        assert!(
+            !err.is_dns(),
+            "SOCKS5h must not resolve the target locally: {err:?}"
+        );
+    }
 }
 
 /// socks5 (LOCAL-DNS): a resolved IPv6 target must reach the proxy as a
