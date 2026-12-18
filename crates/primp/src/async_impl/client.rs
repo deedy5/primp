@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{convert::TryInto, net::SocketAddr};
@@ -1206,12 +1206,12 @@ impl ClientBuilder {
                 fallback_pool_max(config.pool_max_idle_per_host, config.pool_max_connections);
             Http1Pool::with_idle_timeout(pool_max, config.pool_idle_timeout)
         };
-        let pools = Arc::new(ConnectionPools::new(
+        let pools = Arc::new(RwLock::new(Arc::new(ConnectionPools::new(
             proxies,
             h2_pool,
             http1_pool,
             http1_client,
-        ));
+        ))));
         let connection = NegotiatingConnection {
             h2_connector: Arc::new(h2_connector),
             http_version_pref: config.http_version_pref,
@@ -2913,12 +2913,12 @@ impl Client {
     pub fn set_proxies(&mut self, proxies: Vec<Proxy>) {
         let proxy_matchers: Vec<ProxyMatcher> =
             proxies.into_iter().map(|p| p.into_matcher()).collect();
-        *self
-            .inner
-            .pools
-            .proxies
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Arc::new(proxy_matchers);
+        let retired = {
+            let mut pools = self.inner.pools.write().unwrap_or_else(|e| e.into_inner());
+            let fresh = Arc::new(pools.with_proxies(proxy_matchers));
+            std::mem::replace(&mut *pools, fresh)
+        };
+        drop(retired);
     }
 
     /// Set the redirect policy for the client.
@@ -3351,7 +3351,7 @@ struct ClientRef {
     cookie_store: Option<Arc<dyn cookie::CookieStore>>,
     headers: HeaderMap,
     service: TcpService,
-    pools: Arc<ConnectionPools>,
+    pools: Arc<RwLock<Arc<ConnectionPools>>>,
     #[cfg(feature = "http3")]
     h3_client: Option<H3Service>,
     #[cfg(feature = "http3")]
@@ -3378,9 +3378,9 @@ impl ClientRef {
 
         f.field("accepts", &self.accepts);
 
-        let proxies = self.pools.proxies.read().unwrap_or_else(|e| e.into_inner());
-        if !proxies.is_empty() {
-            f.field("proxies", &*proxies);
+        let pools = self.pools.read().unwrap_or_else(|e| e.into_inner());
+        if !pools.proxies.is_empty() {
+            f.field("proxies", &pools.proxies);
         }
 
         if let Some(s) = &self.redirect_policy_desc {

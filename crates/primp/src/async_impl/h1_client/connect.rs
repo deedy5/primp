@@ -81,6 +81,14 @@ impl LegacyHttp1Client {
     }
 
 
+    pub(crate) fn empty_like(&self) -> Self {
+        Self {
+            builder: self.builder.clone(),
+            connector: self.connector.clone(),
+            client: self.builder.build(self.connector.clone()),
+        }
+    }
+
     pub(crate) fn for_proxy(&self, proxy: std::sync::Arc<crate::proxy::Intercepted>) -> Self {
         let connector = Connector::WithProxy(Box::new(self.connector.clone()), proxy);
         Self {

@@ -23,10 +23,21 @@ struct ProxyPool {
     key_suffix: String,
     proxy: Arc<Intercepted>,
     legacy: LegacyHttp1Client,
+    h2: Pool,
+    http1: Http1Pool,
+}
+
+impl Drop for ProxyPool {
+    fn drop(&mut self) {
+        // An evicted route can still be in use by a request. Retire its keys
+        // once the last dispatcher is done so they cannot be inserted again.
+        self.h2.retire_proxy_route(&self.key_suffix);
+        self.http1.retire_proxy_route(&self.key_suffix);
+    }
 }
 
 pub(crate) struct ConnectionPools {
-    pub(crate) proxies: RwLock<Arc<Vec<Matcher>>>,
+    pub(crate) proxies: Vec<Matcher>,
     h2: Pool,
     http1: Http1Pool,
     legacy: LegacyHttp1Client,
@@ -77,7 +88,7 @@ impl ConnectionPools {
         legacy: LegacyHttp1Client,
     ) -> Self {
         Self {
-            proxies: RwLock::new(Arc::new(proxies)),
+            proxies,
             h2,
             http1,
             legacy,
@@ -86,18 +97,22 @@ impl ConnectionPools {
         }
     }
 
+    pub(crate) fn with_proxies(&self, proxies: Vec<Matcher>) -> Self {
+        Self::new(
+            proxies,
+            self.h2.empty_like(),
+            self.http1.empty_like(),
+            self.legacy.empty_like(),
+        )
+    }
+
     fn resolve(
         &self,
         uri: &http::Uri,
         local_transport: bool,
     ) -> crate::Result<Option<Intercepted>> {
         if !local_transport {
-            let proxies = self
-                .proxies
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            for matcher in proxies.iter() {
+            for matcher in &self.proxies {
                 if let Some(proxy) = matcher.intercept(uri)? {
                     return Ok(Some(proxy));
                 }
@@ -126,6 +141,8 @@ impl ConnectionPools {
                 key_suffix: format!("#{id}"),
                 legacy: self.legacy.for_proxy(proxy.clone()),
                 proxy,
+                h2: self.h2.clone(),
+                http1: self.http1.clone(),
             })
         };
         routes.push_front(entry.clone());
@@ -169,7 +186,7 @@ fn apply_proxy_headers(req: &mut http::Request<Body>, proxy: Option<&Intercepted
 #[derive(Clone)]
 pub(crate) struct ProxyRouting<S> {
     pub(crate) inner: S,
-    pub(crate) pools: Arc<ConnectionPools>,
+    pub(crate) pools: Arc<RwLock<Arc<ConnectionPools>>>,
     pub(crate) local_transport: bool,
 }
 
@@ -210,7 +227,7 @@ where
     }
 
     fn call(&mut self, mut req: http::Request<Body>) -> Self::Future {
-        let pools = self.pools.clone();
+        let pools = self.pools.read().unwrap_or_else(|e| e.into_inner()).clone();
         let proxy = match pools.resolve(req.uri(), self.local_transport) {
             Ok(proxy) => proxy,
             Err(error) => return ProxyRoutingFuture::Failed { error: Some(error) },
@@ -593,6 +610,17 @@ mod tests {
         alpn_protocols: Vec<Vec<u8>>,
         body: Vec<u8>,
     ) -> (SocketAddr, Arc<AtomicUsize>) {
+        spawn_server_with_tls_gate(alpn_protocols, body, None).await
+    }
+
+    async fn spawn_server_with_tls_gate(
+        alpn_protocols: Vec<Vec<u8>>,
+        body: Vec<u8>,
+        mut first_connect: Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    ) -> (SocketAddr, Arc<AtomicUsize>) {
         let acceptor = tls_acceptor(alpn_protocols);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -609,7 +637,12 @@ mod tests {
                 accepts2.fetch_add(1, Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 let body = body.clone();
+                let gate = first_connect.take();
                 tokio::spawn(async move {
+                    if let Some((accepted, resume)) = gate {
+                        let _ = accepted.send(());
+                        let _ = resume.await;
+                    }
                     let tls = match acceptor.accept(sock).await {
                         Ok(t) => t,
                         Err(_) => return,
@@ -845,6 +878,64 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn negotiated_http1_reuses_only_the_selected_proxy_route() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (addr, accepts) = spawn_server(vec![b"http/1.1".into()], b"hello".to_vec()).await;
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let proxy_task = tokio::spawn(async move {
+            let mut tunnels = tokio::task::JoinSet::new();
+            loop {
+                let (mut downstream, _) = proxy.accept().await.unwrap();
+                tunnels.spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(downstream.read_u8().await.unwrap());
+                    }
+                    assert!(request.starts_with(format!("CONNECT {addr} HTTP/1.1\r\n").as_bytes()));
+                    let mut upstream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    downstream
+                        .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                });
+            }
+        });
+        let route = crate::Proxy::custom(move |url| {
+            url.path()
+                .starts_with("/via-proxy")
+                .then(|| proxy_url.clone())
+        });
+        let mut client = Client::builder()
+            .proxy(route.clone())
+            .danger_accept_invalid_certs(true)
+            .pool_idle_timeout(None)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+
+        for (path, connections) in [("/via-proxy-a", 1), ("/direct", 2), ("/via-proxy-b", 2)] {
+            let response = client
+                .get(format!("https://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.text().await.unwrap(), "hello");
+            assert_eq!(accepts.load(Ordering::SeqCst), connections, "on {path}");
+        }
+        // A cold route must release waiters even when ALPN chooses HTTP/1.1.
+        client.set_proxies(vec![route]);
+        let url = format!("https://{addr}/via-proxy-concurrent");
+        let (first, second) = tokio::join!(client.get(&url).send(), client.get(&url).send());
+        for response in [first, second] {
+            assert_eq!(response.unwrap().text().await.unwrap(), "hello");
+        }
+        proxy_task.abort();
+    }
+
     /// Regression: an in-flight keep-alive PING must survive `select!` re-entries
     /// (a tick firing while a PING is outstanding). Mirrors `ensure_driver_spawned`'s
     /// loop with the real `poll_ping` helper; the old `take()`-based code dropped
@@ -999,5 +1090,60 @@ mod tests {
         );
 
         drop(server_task);
+    }
+
+    #[tokio::test]
+    async fn proxy_update_retires_alpn_connections_after_bodies_drain() {
+        for alpn in ["http/1.1", "h2"] {
+            let body = vec![b'x'; 1_000_000];
+            let (addr, accepts) = spawn_server(vec![alpn.as_bytes().to_vec()], body.clone()).await;
+            let mut client = Client::builder()
+                .no_proxy()
+                .danger_accept_invalid_certs(true)
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap();
+            let url = format!("https://{addr}/");
+            let response = client.get(&url).send().await.unwrap();
+            client.set_proxies(Vec::new());
+            assert_eq!(response.bytes().await.unwrap().as_ref(), body);
+            let next = client.get(&url).send().await.unwrap();
+            assert_eq!(next.bytes().await.unwrap().as_ref(), body);
+            assert_eq!(accepts.load(Ordering::SeqCst), 2, "{alpn}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_update_retires_pending_http2_connection() {
+        let (accepted, wait_for_accept) = tokio::sync::oneshot::channel();
+        let (resume, wait_for_resume) = tokio::sync::oneshot::channel();
+        let (addr, accepts) = spawn_server_with_tls_gate(
+            vec![b"h2".into()],
+            b"hello".to_vec(),
+            Some((accepted, wait_for_resume)),
+        )
+        .await;
+        let mut client = Client::builder()
+            .no_proxy()
+            .http2_prior_knowledge()
+            .danger_accept_invalid_certs(true)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let url = format!("https://{addr}/");
+        let clone = client.clone();
+        let first = tokio::spawn(clone.get(&url).send());
+        tokio::time::timeout(Duration::from_secs(3), wait_for_accept)
+            .await
+            .unwrap()
+            .unwrap();
+        client.set_proxies(Vec::new());
+        resume.send(()).unwrap();
+        assert_eq!(first.await.unwrap().unwrap().text().await.unwrap(), "hello");
+        assert_eq!(
+            clone.get(&url).send().await.unwrap().text().await.unwrap(),
+            "hello"
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
     }
 }
