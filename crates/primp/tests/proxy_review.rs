@@ -770,3 +770,25 @@ async fn proxy_replacement_during_connect_keeps_headers_with_the_selected_route(
         assert_eq!(response.text().await.unwrap(), expected);
     }
 }
+
+#[tokio::test]
+async fn set_proxies_replaces_warm_legacy_connections_for_client_clones() {
+    let first = support::server::http(|_| async { http::Response::new("first".into()) });
+    let second = support::server::http(|_| async { http::Response::new("second".into()) });
+    let origin = support::server::http(|_| async { http::Response::new("direct".into()) });
+    let proxy = |addr| primp::Proxy::http(format!("http://{addr}")).unwrap();
+    let mut client = primp::Client::builder()
+        .http1_only()
+        .proxy(proxy(first.addr()))
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let clone = client.clone();
+    let url = format!("http://{}/", origin.addr());
+    let request = || async { clone.get(&url).send().await.unwrap().text().await.unwrap() };
+    assert_eq!(request().await, "first");
+    client.set_proxies(vec![proxy(second.addr())]);
+    assert_eq!(request().await, "second");
+    client.set_proxies(Vec::new());
+    assert_eq!(request().await, "direct");
+}

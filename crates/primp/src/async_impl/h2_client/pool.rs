@@ -621,6 +621,26 @@ impl Drop for Pool {
 }
 
 impl Pool {
+    pub(crate) fn empty_like(&self) -> Self {
+        let inner = recover_lock(&self.inner);
+        Self::new(
+            inner.idle_timeout,
+            inner.max_connections,
+            inner.max_concurrent_streams,
+        )
+    }
+
+    pub(crate) fn retire_proxy_route(&self, key_suffix: &str) {
+        recover_lock(&self.inner).connections.retain(|key, entry| {
+            if !key.ends_with(key_suffix) {
+                return true;
+            }
+            entry.stream_completed.notify_waiters();
+            entry.detach_driver_until_idle();
+            false
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn clear(&self) {
         let mut guard = recover_lock(&self.inner);

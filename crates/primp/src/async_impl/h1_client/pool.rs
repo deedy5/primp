@@ -92,6 +92,14 @@ impl Drop for Http1Pool {
 }
 
 impl Http1Pool {
+    pub(crate) fn empty_like(&self) -> Self {
+        Self::with_idle_timeout(self.max_idle_entries, self.idle_timeout)
+    }
+
+    pub(crate) fn retire_proxy_route(&self, key_suffix: &str) {
+        recover_lock(&self.inner).retain(|key, _| !key.ends_with(key_suffix));
+    }
+
     pub(crate) fn new() -> Self {
         Self::with_max_idle_entries(MAX_IDLE_ENTRIES)
     }
