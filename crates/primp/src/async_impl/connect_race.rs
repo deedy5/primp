@@ -1,5 +1,3 @@
-#![cfg(feature = "http3")]
-
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
