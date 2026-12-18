@@ -235,9 +235,23 @@ where
         };
         #[cfg(feature = "http3")]
         if req.version() == http::Version::HTTP_3 {
-            req.headers_mut().remove(PROXY_AUTHORIZATION);
-            return ProxyRoutingFuture::Routed {
-                future: self.inner.call(req),
+            let incompatible = if self.local_transport {
+                Some("HTTP/3 is incompatible with a local transport")
+            } else if proxy.is_some() {
+                Some("HTTP/3 is incompatible with the selected proxy")
+            } else {
+                None
+            };
+            return match incompatible {
+                Some(message) => ProxyRoutingFuture::Failed {
+                    error: Some(crate::error::builder(message)),
+                },
+                None => {
+                    apply_proxy_headers(&mut req, None);
+                    ProxyRoutingFuture::Routed {
+                        future: self.inner.call(req),
+                    }
+                }
             };
         }
 
