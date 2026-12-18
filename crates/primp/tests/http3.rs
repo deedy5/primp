@@ -1416,3 +1416,78 @@ async fn http3_clean_response_eof_keeps_the_upload_deadline() {
     );
     assert!(upload_dropped.await.is_err());
 }
+
+#[tokio::test]
+async fn http3_rejects_a_matching_proxy_with_either_version_selection() {
+    use http::header::{LOCATION, PROXY_AUTHORIZATION};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let server = server::Http3::new().build(|req| async move {
+        assert!(!req.headers().contains_key(PROXY_AUTHORIZATION));
+        match req.uri().path() {
+            "/direct" => http::Response::default(),
+            "/redirect" => http::Response::builder()
+                .status(302)
+                .header(LOCATION, "/via-proxy")
+                .body(primp::Body::default())
+                .unwrap(),
+            path => panic!("unexpected direct request to {path}"),
+        }
+    });
+    let matches = Arc::new(AtomicUsize::new(0));
+    for prior_knowledge in [false, true] {
+        let matches = matches.clone();
+        let builder = primp::Client::builder().proxy(primp::Proxy::custom(move |url| {
+            matches.fetch_add(1, Ordering::SeqCst);
+            (url.path() == "/via-proxy").then_some("http://127.0.0.1:1")
+        }));
+        let builder = if prior_knowledge {
+            builder.http3_prior_knowledge()
+        } else {
+            builder
+        };
+        let client = builder
+            .danger_accept_invalid_certs(true)
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        for path in ["/direct", "/via-proxy", "/redirect"] {
+            let request = client.get(format!("https://{}{path}", server.addr()));
+            let request = if prior_knowledge {
+                request
+            } else {
+                request.version(http::Version::HTTP_3)
+            };
+            let result = request
+                .header(PROXY_AUTHORIZATION, "Basic dXNlcjpwYXNz")
+                .send()
+                .await;
+            if path == "/direct" {
+                assert_eq!(result.unwrap().version(), http::Version::HTTP_3);
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.is_builder(), "{path}: {error:?}");
+            }
+        }
+    }
+    assert_eq!(matches.load(Ordering::SeqCst), 8);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn http3_rejects_unix_socket_transport() {
+    let client = primp::Client::builder()
+        .no_proxy()
+        .unix_socket("unused.sock")
+        .timeout(std::time::Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let error = client
+        .get("https://127.0.0.1:1/")
+        .version(http::Version::HTTP_3)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(error.is_builder(), "{error:?}");
+}

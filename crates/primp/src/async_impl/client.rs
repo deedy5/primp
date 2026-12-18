@@ -3015,17 +3015,16 @@ impl Client {
 
         #[cfg(feature = "http3")]
         let in_flight = if version == http::Version::HTTP_3 {
-            if let Some(h3_client) = self.inner.h3_client.as_ref() {
-                if let Some(timeout) = &total_timeout {
-                    req.extensions_mut()
-                        .insert(super::h3_client::UploadDeadline(timeout.deadline()));
-                }
-                let mut h3 = h3_client.clone();
-                ResponseFuture::H3(Box::pin(h3.call(req)))
-            } else {
-                let mut svc = self.inner.service.clone();
-                ResponseFuture::Response(Box::pin(svc.call(req)))
+            if let Some(timeout) = &total_timeout {
+                req.extensions_mut()
+                    .insert(super::h3_client::UploadDeadline(timeout.deadline()));
             }
+            let mut h3 = self
+                .inner
+                .h3_client
+                .clone()
+                .expect("HTTP/3 connector was checked");
+            ResponseFuture::H3(Box::pin(h3.call(req)))
         } else {
             let mut svc = self.inner.service.clone();
             ResponseFuture::Response(Box::pin(svc.call(req)))
