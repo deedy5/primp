@@ -602,6 +602,7 @@ async fn test_tls_info() {
     let tls_info = resp.extensions().get::<primp::tls::TlsInfo>();
     assert!(tls_info.is_some());
     let tls_info = tls_info.unwrap();
+    assert_eq!(tls_info.version(), Some(primp::tls::Version::TLS_1_3));
     let peer_certificate = tls_info.peer_certificate();
     assert!(peer_certificate.is_some());
     let der = peer_certificate.unwrap();

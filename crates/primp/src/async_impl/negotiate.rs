@@ -13,6 +13,7 @@ use crate::async_impl::BoxBody;
 use crate::async_impl::body::Body;
 use crate::async_impl::client::HttpVersionPref;
 use crate::async_impl::h1_client::{Http1Pool, LegacyHttp1Client};
+#[cfg(test)]
 use crate::async_impl::h2_client::H2NegotiationFailed;
 use crate::async_impl::h2_client::connect::H2Connector;
 use crate::async_impl::h2_client::pool::{ConnectOutcome, Pool, PoolClient, pool_key};
@@ -469,21 +470,7 @@ impl NegotiatingConnection {
                                 },
                             }
                         }
-                        Err(e) => {
-                            // Check if the error is H2NegotiationFailed directly
-                            let is_neg_fail = e.downcast_ref::<H2NegotiationFailed>().is_some();
-                            if is_neg_fail {
-                                // Server does not support h2 (e.g. plain HTTP
-                                // over a proxy) — fall back to the legacy client.
-                                let resp = http1_client
-                                    .request(req)
-                                    .await
-                                    .map_err(crate::error::request)?;
-                                Ok(resp.map(|body| body.map_err(crate::error::request).boxed()))
-                            } else {
-                                Err(crate::error::request(e))
-                            }
-                        }
+                        Err(e) => Err(crate::error::request(e)),
                     }
                 }
                 #[cfg(feature = "http3")]
@@ -1145,5 +1132,137 @@ mod tests {
             "hello"
         );
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn impersonated_legacy_fallback_can_negotiate_http2() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut tls = tls_acceptor(vec![b"http/1.1".to_vec()])
+                .accept(socket)
+                .await
+                .unwrap();
+            tls.shutdown().await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let tls = tls_acceptor(vec![b"h2".to_vec()])
+                .accept(socket)
+                .await
+                .unwrap();
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(tls),
+                    service_fn(|_| async {
+                        Ok::<_, std::convert::Infallible>(http::Response::new(Body::from(
+                            "fallback",
+                        )))
+                    }),
+                )
+                .await
+                .unwrap();
+        });
+        let client = Client::builder()
+            .impersonate(crate::Impersonate::Chrome)
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .tls_info(true)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let response = client.get(format!("https://{addr}/")).send().await.unwrap();
+        assert_eq!(response.version(), http::Version::HTTP_2);
+        let info = response.extensions().get::<crate::tls::TlsInfo>().unwrap();
+        assert_eq!(info.version(), Some(crate::tls::Version::TLS_1_3));
+        assert_eq!(response.text().await.unwrap(), "fallback");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mixed_mode_rejects_unexpected_negotiated_alpn() {
+        let (addr, accepts) = spawn_server(vec![b"unknown".to_vec()], Vec::new()).await;
+        let settings = crate::imp::get_browser_settings(crate::Impersonate::Chrome, None);
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(crate::tls::NoVerifier))
+        .with_no_client_auth();
+        tls.browser_emulation = Some((*settings.browser_emulator).clone());
+        tls.alpn_protocols = vec![b"unknown".to_vec()];
+        let error = Client::builder()
+            .use_preconfigured_tls(tls)
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .get(format!("https://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("unexpected ALPN protocol"),
+            "{error:?}"
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_fallback_rejects_unexpected_negotiated_alpn() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut tls = tls_acceptor(vec![b"http/1.1".to_vec()])
+                .accept(socket)
+                .await
+                .unwrap();
+            tls.shutdown().await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let tls = tls_acceptor(vec![b"unknown".to_vec()])
+                .accept(socket)
+                .await
+                .unwrap();
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(tls),
+                    service_fn(|_| async {
+                        Ok::<_, std::convert::Infallible>(http::Response::new(Body::empty()))
+                    }),
+                )
+                .await;
+        });
+        let settings = crate::imp::get_browser_settings(crate::Impersonate::Chrome, None);
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(crate::tls::NoVerifier))
+        .with_no_client_auth();
+        tls.browser_emulation = Some((*settings.browser_emulator).clone());
+        tls.alpn_protocols = vec![b"http/1.1".to_vec(), b"unknown".to_vec()];
+        let error = Client::builder()
+            .use_preconfigured_tls(tls)
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .get(format!("https://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("unexpected ALPN protocol"),
+            "{error:?}"
+        );
+        server.await.unwrap();
     }
 }

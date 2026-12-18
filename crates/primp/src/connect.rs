@@ -330,9 +330,7 @@ impl ConnectorService {
             let io =
                 crate::tls_bridge::TokioTlsStream::connect(tls.clone(), server_name, conn).await?;
             return Ok(Conn {
-                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn {
-                    inner: TokioIo::new(io),
-                }),
+                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn::new(io)?),
                 is_proxy: false,
                 tls_info: self.tls_info,
             });
@@ -380,9 +378,7 @@ impl ConnectorService {
                 io.get_io_mut().set_nodelay(false)?;
             }
             Ok(Conn {
-                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn {
-                    inner: TokioIo::new(io),
-                }),
+                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn::new(io)?),
                 is_proxy,
                 tls_info: self.tls_info,
             })
@@ -452,9 +448,7 @@ impl ConnectorService {
             )
             .await?;
             Ok(Conn {
-                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn {
-                    inner: TokioIo::new(io),
-                }),
+                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn::new(io)?),
                 is_proxy,
                 tls_info: self.tls_info,
             })
@@ -552,9 +546,7 @@ impl ConnectorService {
             .await?;
 
             return Ok(Conn {
-                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn {
-                    inner: TokioIo::new(io),
-                }),
+                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn::new(io)?),
                 is_proxy: false,
                 tls_info: self.tls_info,
             });
@@ -842,6 +834,20 @@ pub(crate) mod windows_named_pipe {
 
 pub(crate) type Connecting = Pin<Box<dyn Future<Output = Result<Conn, BoxError>> + Send>>;
 
+pub(crate) fn negotiated_h2(alpn: Option<&[u8]>) -> Result<bool, io::Error> {
+    match alpn {
+        Some(b"h2") => Ok(true),
+        Some(b"http/1.1") | None => Ok(false),
+        Some(alpn) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "server negotiated unexpected ALPN protocol: {:?}",
+                String::from_utf8_lossy(alpn)
+            ),
+        )),
+    }
+}
+
 mod rustls_tls_conn {
     use super::TlsInfoFactory;
     use hyper::rt::{Read, ReadBufCursor, Write};
@@ -871,7 +877,18 @@ mod rustls_tls_conn {
 
     pin_project! {
         pub(super) struct PrimpTlsConn<IO> {
-            #[pin] pub(super) inner: TokioIo<crate::tls_bridge::TokioTlsStream<IO>>,
+            #[pin] inner: TokioIo<crate::tls_bridge::TokioTlsStream<IO>>,
+            negotiated_h2: bool,
+        }
+    }
+
+    impl<IO> PrimpTlsConn<IO> {
+        pub(super) fn new(io: crate::tls_bridge::TokioTlsStream<IO>) -> io::Result<Self> {
+            let negotiated_h2 = super::negotiated_h2(io.alpn_protocol())?;
+            Ok(Self {
+                inner: TokioIo::new(io),
+                negotiated_h2,
+            })
         }
     }
 
@@ -880,7 +897,7 @@ mod rustls_tls_conn {
             let tls = self.inner.inner();
             let io = tls.get_ref();
             let base = io.has_connected();
-            if tls.alpn_protocol() == Some(b"h2") {
+            if self.negotiated_h2 {
                 base.negotiated_h2()
             } else {
                 base
@@ -943,8 +960,8 @@ mod rustls_tls_conn {
             let version = tls
                 .protocol_version()
                 .and_then(crate::tls::Version::from_rustls);
-            peer_certificate.map(|pc| crate::tls::TlsInfo {
-                peer_certificate: Some(pc),
+            Some(crate::tls::TlsInfo {
+                peer_certificate,
                 version,
             })
         }

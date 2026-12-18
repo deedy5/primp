@@ -815,21 +815,12 @@ impl ClientBuilder {
                     }
 
                     let mut main_tls = (*conn).clone();
-                    // Preserve ALPN from preconfigured TLS config when browser
-                    // emulation is active (impersonation). The caller sets ALPN
-                    // to ["h2", "http/1.1"] so the TLS ClientHello includes h2,
-                    // which is required for correct JA4 fingerprinting. Without
-                    // this check the override to http/1.1-only causes the server
-                    // to see h1 in the JA4 fingerprint.
-                    //
-                    // Exception: if the caller forces HTTP/1 (http1_only), the
-                    // connection is driven by the legacy h1 parser, which cannot
-                    // decode h2 frames. We must restrict ALPN to http/1.1 even
-                    // under impersonation, accepting a slightly less accurate
-                    // fingerprint, to avoid handing h2 to the h1 parser.
-                    if main_tls.browser_emulation.is_none()
-                        || matches!(config.http_version_pref, HttpVersionPref::Http1)
-                    {
+                    // Mixed-mode impersonation can fall back through the legacy
+                    // client, which also supports HTTP/2 negotiated over TLS.
+                    if should_override_impersonated_alpn(
+                        main_tls.browser_emulation.is_some(),
+                        config.http_version_pref,
+                    ) {
                         main_tls.alpn_protocols = vec!["http/1.1".into()];
                     }
 
@@ -840,11 +831,8 @@ impl ClientBuilder {
                         // browsers advertise ["h2", "http/1.1"] in the
                         // ClientHello ALPN extension, not just ["h2"].
                         //
-                        // Exception: when the caller explicitly selects
-                        // http2/http3 prior knowledge, we must restrict ALPN
-                        // to ["h2"] even under impersonation (otherwise the
-                        // server could negotiate http/1.1 violating the
-                        // prior-knowledge contract).
+                        // HTTP/2 prior knowledge must offer only h2, even under
+                        // impersonation. QUIC has a separate TLS config.
                         if should_override_impersonated_alpn(
                             h2_tls.browser_emulation.is_some(),
                             config.http_version_pref,
@@ -1046,23 +1034,6 @@ impl ClientBuilder {
                         tls.key_log = Arc::new(rustls::KeyLogFile::new());
                     }
 
-                    // ALPN protocol
-                    match config.http_version_pref {
-                        HttpVersionPref::Http1 => {
-                            tls.alpn_protocols = vec!["http/1.1".into()];
-                        }
-                        HttpVersionPref::Http2 => {
-                            tls.alpn_protocols = vec!["h2".into()];
-                        }
-                        #[cfg(feature = "http3")]
-                        HttpVersionPref::Http3 => {
-                            // h3 ALPN is not valid over TCP
-                        }
-                        HttpVersionPref::All => {
-                            tls.alpn_protocols = vec!["h2".into(), "http/1.1".into()];
-                        }
-                    }
-
                     {
                         let mut h2_tls = tls.clone();
                         // When http_version_pref is All, advertise both
@@ -1071,12 +1042,7 @@ impl ClientBuilder {
                         // returns the established stream as
                         // ConnectOutcome::Http1 and negotiate.rs runs HTTP/1.1
                         // over it without a second handshake.
-                        h2_tls.alpn_protocols = match config.http_version_pref {
-                            HttpVersionPref::All => {
-                                vec!["h2".into(), "http/1.1".into()]
-                            }
-                            _ => vec!["h2".into()],
-                        };
+                        h2_tls.alpn_protocols = h2_alpn_for_pref(config.http_version_pref);
                         // tls_proxy: no ALPN, for TLS-to-proxy connections.
                         let mut h2_tls_proxy = tls.clone();
                         h2_tls_proxy.alpn_protocols.clear();
@@ -1106,15 +1072,12 @@ impl ClientBuilder {
                         ));
                     }
 
-                    // Clone the config and force HTTP/1.1 ALPN for the main
-                    // connector, so it never negotiates h2 (which the legacy
-                    // hyper-based HTTP/1.x parser cannot handle).
-                    let mut main_tls = tls.clone();
-                    main_tls.alpn_protocols = vec!["http/1.1".into()];
+                    // Without impersonation, keep the legacy fallback on HTTP/1.1.
+                    tls.alpn_protocols = vec!["http/1.1".into()];
 
                     ConnectorBuilder::new_rustls_tls(
                         http,
-                        main_tls,
+                        tls,
                         user_agent(&config.headers),
                         config.local_address,
                         #[cfg(any(

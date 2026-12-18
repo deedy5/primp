@@ -343,7 +343,8 @@ impl H2Connector {
     /// Connect through an HTTP/HTTPS proxy via CONNECT tunneling.
     ///
     /// H2 requires TLS; plain HTTP targets through a proxy return
-    /// [`H2NegotiationFailed`] so the caller falls back to HTTP/1.1.
+    /// [`H2NegotiationFailed`] for explicit HTTP/2 requests. Mixed mode uses
+    /// the legacy HTTP/1.1 path for cleartext HTTP proxies.
     async fn connect_via_http_proxy(
         &self,
         uri: &Uri,
@@ -744,11 +745,29 @@ impl H2Connector {
             } else {
                 None
             };
-            if tls_stream.alpn_protocol() != Some(b"h2") {
-                return Ok(H2ConnectOutcome::Http1 {
-                    stream: Box::new(tls_stream),
-                    tls_info,
-                });
+            match tls_stream.alpn_protocol() {
+                Some(alpn) if alpn == b"h2" => {}
+                Some(alpn) if alpn == b"http/1.1" => {
+                    return Ok(H2ConnectOutcome::Http1 {
+                        stream: Box::new(tls_stream)
+                            as Box<dyn super::pool::AsyncStream + Unpin + Send + 'static>,
+                        tls_info,
+                    });
+                }
+                None => {
+                    return Ok(H2ConnectOutcome::Http1 {
+                        stream: Box::new(tls_stream)
+                            as Box<dyn super::pool::AsyncStream + Unpin + Send + 'static>,
+                        tls_info,
+                    });
+                }
+                Some(alpn) => {
+                    return Err(format!(
+                        "server negotiated unexpected ALPN protocol: {:?}",
+                        String::from_utf8_lossy(alpn)
+                    )
+                    .into());
+                }
             }
 
             let (sr, mut conn) = with_timeout(
