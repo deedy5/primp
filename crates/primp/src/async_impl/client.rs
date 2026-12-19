@@ -133,7 +133,7 @@ pub struct ClientBuilder {
     config: Config,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum HttpVersionPref {
     Http1,
     Http2,
@@ -1201,7 +1201,6 @@ impl ClientBuilder {
                 },
                 headers: config.headers,
                 service: svc,
-                #[cfg(feature = "http3")]
                 http_version_pref: config.http_version_pref,
                 referer: config.referer,
                 read_timeout: RequestConfig::new(config.read_timeout),
@@ -2747,6 +2746,12 @@ impl Client {
         &self.inner.headers
     }
 
+    /// The HTTP version preference this client was built with.
+    #[cfg(feature = "websocket")]
+    pub(crate) fn http_version_pref(&self) -> HttpVersionPref {
+        self.inner.http_version_pref
+    }
+
     /// Get a mutable reference to the default headers for this client.
     pub fn headers_mut(&mut self) -> &mut HeaderMap {
         &mut Arc::make_mut(&mut self.inner).headers
@@ -3301,7 +3306,6 @@ struct ClientRef {
     service: LayeredService<NegotiatingConnection>,
     #[cfg(feature = "http3")]
     h3_client: Option<LayeredService<H3Client>>,
-    #[cfg(feature = "http3")]
     http_version_pref: HttpVersionPref,
     referer: bool,
     total_timeout: RequestConfig<TotalTimeout>,
@@ -3327,6 +3331,10 @@ impl ClientRef {
         }
 
         f.field("accepts", &self.accepts);
+
+        if !matches!(self.http_version_pref, HttpVersionPref::All) {
+            f.field("http_version_pref", &self.http_version_pref);
+        }
 
         if !self
             .proxies

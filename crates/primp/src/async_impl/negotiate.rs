@@ -118,6 +118,20 @@ impl NegotiatingConnection {
                             .map_err(crate::error::request)?;
                         return Ok(resp.map(|body| body.map_err(crate::error::request).boxed()));
                     }
+                    // Requests that can only work over HTTP/1.1 (WebSocket
+                    // handshakes) must not probe h2: a 101 upgrade does not
+                    // exist on an h2 stream.
+                    if req
+                        .extensions()
+                        .get::<crate::config::ForceHttp1>()
+                        .is_some()
+                    {
+                        let resp = http1_client
+                            .request(req)
+                            .await
+                            .map_err(crate::error::request)?;
+                        return Ok(resp.map(|body| body.map_err(crate::error::request).boxed()));
+                    }
                     // Reuse a previously negotiated HTTP/1.1 connection for
                     // this host instead of performing another TLS handshake.
                     let key = pool_key(&uri);

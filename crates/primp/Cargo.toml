@@ -61,6 +61,7 @@ hickory-dns = [
     "hickory-resolver/webpki-roots",
 ]
 http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn", "dep:futures-core", "tokio/macros"]
+websocket = []
 
 [dependencies]
 base64 = "0.23"
@@ -131,3 +132,7 @@ harness = false
 [[bench]]
 name = "request_roundtrip"
 harness = false
+
+[[example]]
+name = "websocket"
+required-features = ["websocket"]

@@ -28,6 +28,33 @@ async fn main() -> Result<(), primp::Error> {
 ```
 *More examples:* see the [examples](examples/) directory.
 
+## WebSocket
+
+The `websocket` feature adds an RFC 6455 client on top of the HTTP upgrade
+path, so the handshake uses the same TLS, proxy and impersonation settings as
+regular requests:
+
+```rust,ignore
+use primp::Client;
+
+#[tokio::main]
+async fn main() -> Result<(), primp::Error> {
+    let client = Client::builder().build()?;
+    let mut ws = client.websocket("wss://echo.websocket.org").send().await?;
+
+    ws.send_text("hello").await?;
+    if let Some(message) = ws.recv().await? {
+        println!("{message:?}");
+    }
+    ws.close().await?;
+    Ok(())
+}
+```
+
+`ws://` and `wss://` URLs are accepted. Incoming pings are answered
+automatically, fragmented messages are reassembled, and `max_message_size`
+caps how much a single message may buffer (64 MiB by default).
+
 ## 🔧 Building from Source
 
 ```bash
