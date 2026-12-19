@@ -1167,3 +1167,66 @@ class TestAsyncResponseStreaming:
         async with await client.get(f"{base_url}/status/404", stream=True) as response:
             with pytest.raises(Exception):
                 response.raise_for_status()
+
+
+def test_sync_empty_stream_stays_at_eof(test_server: str) -> None:
+    response = primp.Client().head(f"{test_server}/get", stream=True)
+    assert response.next() is None
+    assert response.next() is None
+
+
+@pytest.mark.asyncio
+async def test_async_empty_stream_stays_at_eof(test_server: str) -> None:
+    response = await primp.AsyncClient().head(f"{test_server}/get", stream=True)
+    assert await response.anext() is None
+    assert await response.anext() is None
+
+
+def test_sync_body_failure_does_not_become_success_on_retry(test_server: str) -> None:
+    response = primp.Client().get(f"{test_server}/broken-chunked")
+    with pytest.raises(primp.DecodeError):
+        _ = response.content
+    with pytest.raises(primp.BodyError):
+        _ = response.content
+
+
+@pytest.mark.asyncio
+async def test_async_body_failure_does_not_become_success_on_retry(test_server: str) -> None:
+    response = await primp.AsyncClient().get(f"{test_server}/broken-chunked")
+    with pytest.raises(primp.DecodeError):
+        await response.aread()
+    with pytest.raises(primp.BodyError):
+        await response.aread()
+
+
+def test_sync_direct_and_iterator_body_failure_stays_error_on_retry(test_server: str) -> None:
+    direct = primp.Client().get(f"{test_server}/broken-chunked")
+    with pytest.raises(primp.DecodeError):
+        while direct.next() is not None:
+            pass
+    with pytest.raises(primp.BodyError):
+        direct.next()
+
+    iterator = primp.Client().get(f"{test_server}/broken-chunked").iter_bytes()
+    with pytest.raises(primp.DecodeError):
+        list(iterator)
+    with pytest.raises(primp.BodyError):
+        next(iterator)
+
+
+@pytest.mark.asyncio
+async def test_async_direct_and_iterator_body_failure_stays_error_on_retry(
+    test_server: str,
+) -> None:
+    direct = await primp.AsyncClient().get(f"{test_server}/broken-chunked")
+    with pytest.raises(primp.DecodeError):
+        while await direct.anext() is not None:
+            pass
+    with pytest.raises(primp.BodyError):
+        await direct.anext()
+
+    iterator = (await primp.AsyncClient().get(f"{test_server}/broken-chunked")).aiter_bytes()
+    with pytest.raises(primp.DecodeError):
+        [chunk async for chunk in iterator]
+    with pytest.raises(primp.BodyError):
+        await anext(iterator)

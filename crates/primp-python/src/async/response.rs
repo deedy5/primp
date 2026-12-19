@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use pyo3::{
+    PyErr,
     prelude::*,
     types::{PyBytes, PyDict, PyString},
-    PyErr,
 };
 use tokio::sync::Mutex as TMutex;
 
-use crate::client_builder::IndexMapSSR;
 use crate::r#async::bridge::BridgeTaskError;
+use crate::client_builder::IndexMapSSR;
 use crate::response_shared::{self, chars_to_byte_pos};
 use crate::traits::HeadersTraits;
 
@@ -248,7 +248,7 @@ impl AsyncResponse {
                 None => {
                     return Err(crate::error::BodyError::new_err(
                         "Response body already consumed or moved",
-                    ))
+                    ));
                 }
             };
             // Mark the response exhausted so a subsequent `anext()` returns
@@ -326,23 +326,12 @@ impl AsyncResponse {
         let future = async move {
             let mut resp_guard = resp.lock().await;
             // `Response::chunk()` already skips empty HTTP/2 DATA frames.
-            match resp_guard.as_mut() {
-                Some(r) => match r.chunk().await {
-                    Ok(Some(data)) => Ok::<Option<Vec<u8>>, BridgeTaskError>(Some(data.to_vec())),
-                    Ok(None) => Ok(None),
-                    Err(e) if e.is_stream_exhausted() => Ok(None),
-                    Err(e) => Err(BridgeTaskError::Deferred(e.into())),
-                },
-                None => Ok(None),
-            }
+            response_shared::next_body_chunk(&mut resp_guard, &exhausted)
+                .await
+                .map_err(BridgeTaskError::Ready)
+                .map(|chunk| chunk.map(|data| data.to_vec()))
         };
-        future_into_coroutine(py, async move {
-            let result = future.await;
-            if matches!(result, Ok(None)) {
-                exhausted.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            result
-        })
+        future_into_coroutine(py, future)
     }
 
     fn aclose<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -469,15 +458,11 @@ impl AsyncBytesIterator {
 
             let mut resp_guard = resp.lock().await;
             // `Response::chunk()` already skips empty HTTP/2 DATA frames.
-            let data: Option<Vec<u8>> = match resp_guard.as_mut() {
-                Some(r) => match r.chunk().await {
-                    Ok(Some(data)) => Some(data.to_vec()),
-                    Ok(None) => None,
-                    Err(e) if e.is_stream_exhausted() => None,
-                    Err(e) => return Err(BridgeTaskError::Deferred(e.into())),
-                },
-                None => None,
-            };
+            let data: Option<Vec<u8>> =
+                response_shared::next_body_chunk(&mut resp_guard, &exhausted)
+                    .await
+                    .map_err(BridgeTaskError::Ready)?
+                    .map(|data| data.to_vec());
 
             match data {
                 Some(data) => {
@@ -640,15 +625,11 @@ impl AsyncTextIterator {
 
                 let mut resp_guard = resp.lock().await;
                 // `Response::chunk()` already skips empty HTTP/2 DATA frames.
-                let data: Option<Vec<u8>> = match resp_guard.as_mut() {
-                    Some(r) => match r.chunk().await {
-                        Ok(Some(data)) => Some(data.to_vec()),
-                        Ok(None) => None,
-                        Err(e) if e.is_stream_exhausted() => None,
-                        Err(e) => return Err(BridgeTaskError::Deferred(e.into())),
-                    },
-                    None => None,
-                };
+                let data: Option<Vec<u8>> =
+                    response_shared::next_body_chunk(&mut resp_guard, &exhausted)
+                        .await
+                        .map_err(BridgeTaskError::Ready)?
+                        .map(|data| data.to_vec());
 
                 // Acquire locks in consistent order: decoded → decoder → decoded_char_count.
                 let mut buf = decoded.lock().await;
@@ -854,19 +835,13 @@ impl AsyncLinesIterator {
                 }
 
                 let mut resp_guard = resp.lock().await;
-                let mut finished = false;
-                match resp_guard.as_mut() {
-                    Some(r) => match r.chunk().await {
-                        Ok(Some(data)) => {
-                            let mut buf = buffer.lock().await;
-                            buf.extend_from_slice(&data);
-                        }
-                        Ok(None) => finished = true,
-                        Err(e) if e.is_stream_exhausted() => finished = true,
-                        Err(e) => return Err(BridgeTaskError::Deferred(e.into())),
-                    },
-                    None => finished = true,
+                let chunk = response_shared::next_body_chunk(&mut resp_guard, &exhausted)
+                    .await
+                    .map_err(BridgeTaskError::Ready)?;
+                if let Some(data) = chunk.as_ref() {
+                    buffer.lock().await.extend_from_slice(data);
                 }
+                let finished = chunk.is_none();
                 if finished {
                     // Flush incomplete multi-byte tail as U+FFFD, not dropped.
                     let mut dec = decoder.lock().await;
