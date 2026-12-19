@@ -227,6 +227,10 @@ class HttpbinRequestHandler(BaseHTTPRequestHandler):
             self._handle_cookies()
         elif path.startswith("/cookies/set"):
             self._handle_cookies_set()
+        elif path == "/opaque-cookie":
+            self.send_response(204)
+            self.send_header("Set-Cookie", "name \t=\t \xa0\xff\xa0 \t; Path=/")
+            self.end_headers()
         elif path.startswith("/stream/"):
             self._handle_stream(path)
         elif path.startswith("/status/"):
@@ -251,6 +255,8 @@ class HttpbinRequestHandler(BaseHTTPRequestHandler):
             self._handle_xml()
         elif path == "/latin1":
             self._handle_latin1()
+        elif path == "/latin1-opaque-param":
+            self._handle_latin1(opaque_param=True)
         elif path == "/upgrade":
             self._handle_upgrade()
         elif path == "/utf8-stream":
@@ -724,11 +730,18 @@ class HttpbinRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
-    def _handle_latin1(self) -> None:
+    def _handle_latin1(self, *, html: bool = False, opaque_param: bool = False) -> None:
         """Handle /latin1 endpoint - latin-1 (iso-8859-1) encoded body."""
-        response_body = "café\nnaïve line\n".encode("latin-1")
+        if html:
+            response_body = b"<p>caf\xe9</p>"
+            content_type = "text/html; charset=iso-8859-1"
+        else:
+            response_body = "café\nnaïve line\n".encode("latin-1")
+            content_type = "text/plain; charset=iso-8859-1"
+        if opaque_param:
+            content_type += '; name="\xff"'
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=iso-8859-1")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(response_body)))
         self.end_headers()
         try:

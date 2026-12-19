@@ -12,7 +12,6 @@ use tokio::sync::Mutex as TMutex;
 use crate::client_builder::IndexMapSSR;
 use crate::error::{BodyError, DecodeError, PrimpErrorEnum, primp_body_error_to_pyerr};
 use crate::traits::HeadersTraits;
-use crate::utils::extract_encoding;
 
 /// Poll under the response lock; only a clean read may record EOF.
 pub(crate) async fn next_body_chunk(
@@ -138,46 +137,17 @@ pub fn get_content<'py>(
     Ok(content)
 }
 
-/// Get character encoding from response headers or cache.
-pub fn get_encoding<'py>(
-    resp: &Arc<TMutex<Option<::primp::Response>>>,
-    encoding_cache: &mut Option<String>,
-    py: Python<'py>,
-) -> PyResult<String> {
-    if let Some(encoding) = encoding_cache.as_ref() {
-        return Ok(encoding.clone());
-    }
-
-    let r = Arc::clone(resp);
-    let runtime = crate::get_runtime(py)?;
-    let encoding: String = py.detach(|| {
-        runtime.block_on(async {
-            let guard = r.lock().await;
-            match guard.as_ref() {
-                Some(r) => Ok(extract_encoding(r.headers()).name().to_string()),
-                None => Err(BodyError::new_err(
-                    "Response body already consumed or moved",
-                )),
-            }
-        })
-    })?;
-
-    *encoding_cache = Some(encoding.clone());
-    Ok(encoding)
-}
-
 /// Get response text content.
 pub fn text<'py>(
     resp: &Arc<TMutex<Option<::primp::Response>>>,
     content_cache: &mut Option<Py<PyBytes>>,
-    encoding_cache: &mut Option<String>,
+    encoding_label: &str,
     streaming: bool,
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyString>> {
     let content = get_content(resp, content_cache, streaming, py)?;
-    let enc = get_encoding(resp, encoding_cache, py)?;
     let raw_bytes = content.as_bytes();
-    let encoding = Encoding::for_label(enc.as_bytes()).unwrap_or(UTF_8);
+    let encoding = Encoding::for_label(encoding_label.as_bytes()).unwrap_or(UTF_8);
     let (text, _, _) = encoding.decode(raw_bytes);
     text.into_pyobject_or_pyerr(py)
 }

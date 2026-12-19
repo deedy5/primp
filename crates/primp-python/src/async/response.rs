@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use pyo3::{
@@ -22,7 +23,8 @@ pub struct AsyncResponse {
     /// `Arc<Mutex<..>>` because the drain runs inside the bridge task,
     /// which cannot touch Python objects.
     _drained: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
-    _encoding: Option<String>,
+    encoding: Cow<'static, str>,
+    default_encoding: &'static str,
     _headers: Option<IndexMapSSR>,
     _cookies: Option<IndexMapSSR>,
     #[pyo3(get)]
@@ -41,14 +43,13 @@ impl AsyncResponse {
         // (same as the sync path) so property accesses don't need to re-lock.
         let headers = resp.headers().to_indexmap();
         let cookies = crate::extract_cookies_to_indexmap(resp.headers());
-        let encoding = crate::utils::extract_encoding(resp.headers())
-            .name()
-            .to_string();
+        let encoding = crate::utils::extract_encoding(resp.headers()).name();
         AsyncResponse {
             resp: Arc::new(TMutex::new(Some(resp))),
             _content: None,
             _drained: Arc::new(std::sync::Mutex::new(None)),
-            _encoding: Some(encoding),
+            encoding: Cow::Borrowed(encoding),
+            default_encoding: encoding,
             _headers: Some(headers),
             _cookies: Some(cookies),
             url,
@@ -62,7 +63,7 @@ impl AsyncResponse {
         resp: ::primp::Response,
         url: String,
         status_code: u16,
-        encoding: String,
+        encoding: &'static str,
         headers: IndexMapSSR,
         cookies: IndexMapSSR,
     ) -> Self {
@@ -70,7 +71,8 @@ impl AsyncResponse {
             resp: Arc::new(TMutex::new(Some(resp))),
             _content: None,
             _drained: Arc::new(std::sync::Mutex::new(None)),
-            _encoding: Some(encoding),
+            encoding: Cow::Borrowed(encoding),
+            default_encoding: encoding,
             _headers: Some(headers),
             _cookies: Some(cookies),
             url,
@@ -111,14 +113,14 @@ impl AsyncResponse {
 
     /// Get character encoding (sync)
     #[getter]
-    fn get_encoding(&mut self, py: Python<'_>) -> PyResult<String> {
-        response_shared::get_encoding(&self.resp, &mut self._encoding, py)
+    fn get_encoding(&self) -> &str {
+        &self.encoding
     }
 
     /// Set character encoding
     #[setter]
     fn set_encoding(&mut self, encoding: Option<String>) -> PyResult<()> {
-        self._encoding = encoding;
+        self.encoding = encoding.map_or(Cow::Borrowed(self.default_encoding), Cow::Owned);
         Ok(())
     }
 
@@ -129,7 +131,7 @@ impl AsyncResponse {
         let text = response_shared::text(
             &self.resp,
             &mut self._content,
-            &mut self._encoding,
+            &self.encoding,
             self.streaming,
             py,
         )?;
@@ -281,17 +283,11 @@ impl AsyncResponse {
     }
 
     #[pyo3(signature = (chunk_size=None))]
-    fn aiter_text(&self, py: Python<'_>, chunk_size: Option<usize>) -> PyResult<AsyncTextIterator> {
+    fn aiter_text(&self, chunk_size: Option<usize>) -> PyResult<AsyncTextIterator> {
         let chunk_size = response_shared::parse_chunk_size(chunk_size)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let resp = Arc::clone(&self.resp);
-        let encoding = match &self._encoding {
-            Some(enc) => enc.clone(),
-            None => {
-                let mut enc_cache = self._encoding.clone();
-                response_shared::get_encoding(&self.resp, &mut enc_cache, py)?
-            }
-        };
+        let encoding = self.encoding.to_string();
         Ok(AsyncTextIterator::new(
             resp,
             encoding,
@@ -300,15 +296,9 @@ impl AsyncResponse {
         ))
     }
 
-    fn aiter_lines(&self, py: Python<'_>) -> PyResult<AsyncLinesIterator> {
+    fn aiter_lines(&self) -> PyResult<AsyncLinesIterator> {
         let resp = Arc::clone(&self.resp);
-        let encoding = match &self._encoding {
-            Some(enc) => enc.clone(),
-            None => {
-                let mut enc_cache = self._encoding.clone();
-                response_shared::get_encoding(&self.resp, &mut enc_cache, py)?
-            }
-        };
+        let encoding = self.encoding.to_string();
         Ok(AsyncLinesIterator::new(
             resp,
             encoding,

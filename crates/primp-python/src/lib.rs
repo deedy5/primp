@@ -11,7 +11,7 @@ use tokio::runtime::{self, Runtime};
 
 mod client_builder;
 use client_builder::{
-    build_request_cookie_header, configure_client_builder, parse_dns_resolver, IndexMapSSR,
+    IndexMapSSR, build_request_cookie_header, configure_client_builder, parse_dns_resolver,
 };
 
 mod error;
@@ -171,7 +171,7 @@ impl Client {
                 https_only,
                 http2_only,
                 dns_resolvers,
-            cookies.as_ref(),
+                cookies.as_ref(),
             )?;
 
             let client = Arc::new(RwLock::new(client_builder.build()?));
@@ -412,7 +412,7 @@ impl Client {
         if stream {
             let headers: IndexMapSSR = resp.headers().to_indexmap();
             let cookies = extract_cookies_to_indexmap(resp.headers());
-            let encoding = extract_encoding(resp.headers()).name().to_string();
+            let encoding = extract_encoding(resp.headers()).name();
 
             let response =
                 Response::new_streaming(resp, url, status_code, encoding, headers, cookies);
@@ -420,7 +420,7 @@ impl Client {
         } else {
             let headers: IndexMapSSR = resp.headers().to_indexmap();
             let cookies = extract_cookies_to_indexmap(resp.headers());
-            let encoding = extract_encoding(resp.headers()).name().to_string();
+            let encoding = extract_encoding(resp.headers()).name();
 
             let response = Response::new(resp, url, status_code, headers, cookies, encoding);
             Ok(response.into_pyobject(py)?.into_any().unbind())
