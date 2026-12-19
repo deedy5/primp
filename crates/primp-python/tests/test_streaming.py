@@ -11,6 +11,7 @@ This module tests:
 - Both sync and async streaming
 """
 
+import asyncio
 import json
 
 import pytest
@@ -773,6 +774,45 @@ class TestPreDrainIterators:
         except StopAsyncIteration:
             pass
 
+    def test_sync_external_drain_keeps_decoder_flush_bounded(self, test_server: str) -> None:
+        response = primp.Client().get(f"{test_server}/utf8-stream?text=A%1B%24B&bpc=3", stream=True)
+        response.encoding = "iso-2022-jp"
+        chunks = response.iter_text(chunk_size=1)
+        assert next(chunks) == "A"
+        assert response.content == b"B"
+        # The iterator saw ESC $ but not B, so flushing emits both � and $.
+        assert list(chunks) == ["\ufffd", "$"]
+
+
+    @pytest.mark.asyncio
+    async def test_async_external_drain_keeps_decoder_flush_bounded(self, test_server: str) -> None:
+        response = await primp.AsyncClient().get(f"{test_server}/utf8-stream?text=A%1B%24B&bpc=3", stream=True)
+        response.encoding = "iso-2022-jp"
+        chunks = response.aiter_text(chunk_size=1)
+        assert await anext(chunks) == "A"
+        assert await response.aread() == b"B"
+        assert [chunk async for chunk in chunks] == ["\ufffd", "$"]
+
+
+    @pytest.mark.parametrize("lines", [False, True])
+    def test_sync_external_drain_flushes_incomplete_character(self, test_server: str, lines: bool) -> None:
+        response = primp.Client().get(f"{test_server}/utf8-stream?text=a%0A%C3%A9&bpc=3", stream=True)
+        chunks = response.iter_lines() if lines else response.iter_text(chunk_size=2)
+        assert next(chunks) == ("a" if lines else "a\n")
+        assert response.content == b"\xa9"
+        assert list(chunks) == ["\ufffd"]
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lines", [False, True])
+    async def test_async_external_drain_flushes_incomplete_character(self, test_server: str, lines: bool) -> None:
+        response = await primp.AsyncClient().get(f"{test_server}/utf8-stream?text=a%0A%C3%A9&bpc=3", stream=True)
+        chunks = response.aiter_lines() if lines else response.aiter_text(chunk_size=2)
+        assert await anext(chunks) == ("a" if lines else "a\n")
+        assert await response.aread() == b"\xa9"
+        assert [chunk async for chunk in chunks] == ["\ufffd"]
+
+
 
 class TestAsyncStreamingContextManager:
     """Tests for streaming context manager on AsyncClient."""
@@ -1254,3 +1294,24 @@ async def test_async_reset_encoding_after_close(test_server: str, path: str) -> 
     response.encoding = None
     assert response.encoding == "windows-1252"
     assert response.text == "café\nnaïve line\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["bytes", "text", "lines"])
+async def test_cancelled_named_poll_resumes_same_iterator(test_server: str, mode: str) -> None:
+    response = await primp.AsyncClient().get(
+        f"{test_server}/stream-delay?text=abcd%0Aef&bpc=2&delay=0.5", stream=True
+    )
+    if mode == "bytes":
+        chunks = response.aiter_bytes(chunk_size=2)
+        assert await anext(chunks) == b"ab"
+        expected = [b"cd", b"\ne", b"f"]
+    elif mode == "text":
+        chunks = response.aiter_text(chunk_size=4)
+        expected = ["abcd", "\nef"]
+    else:
+        chunks = response.aiter_lines()
+        expected = ["abcd", "ef"]
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(anext(chunks), timeout=0.2)
+    assert [chunk async for chunk in chunks] == expected
