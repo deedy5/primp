@@ -259,7 +259,7 @@ async fn socks5_wrong_auth_is_rejected() {
 }
 
 /// A forward proxy that accepts absolute-form requests and requires a
-/// `Proxy-Authorization` header. Replies 407 without it; otherwise relays to
+/// `Proxy-Authorization: Basic dXNlcjpwYXNz` header. Replies 407 without it; otherwise relays to
 /// the origin and echoes the response. One request per connection.
 async fn spawn_auth_forward_proxy() -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -287,7 +287,13 @@ async fn spawn_auth_forward_proxy() -> std::net::SocketAddr {
                     }
                 }
                 let head = String::from_utf8_lossy(&buf[..total]).to_string();
-                if !head.to_ascii_lowercase().contains("proxy-authorization:") {
+                let authenticated = head.lines().any(|line| {
+                    line.split_once(':').is_some_and(|(name, value)| {
+                        name.eq_ignore_ascii_case("proxy-authorization")
+                            && value.trim() == "Basic dXNlcjpwYXNz"
+                    })
+                });
+                if !authenticated {
                     let _ = sock
                         .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await;
@@ -610,11 +616,15 @@ async fn cross_host_redirect_to_direct_host_does_not_send_proxy_auth() {
     let origin_a = spawn_origin(body_a).await;
 
     let proxy_url = format!("http://user:pass@{}", proxy_addr);
+    let mut proxy_headers = primp::header::HeaderMap::new();
+    proxy_headers.insert("x-proxy-only", "proxy-value".parse().unwrap());
+    proxy_headers.insert("x-shared", "proxy-value".parse().unwrap());
     let client = primp::Client::builder()
         .no_proxy()
         .proxy(
             primp::Proxy::all(&proxy_url)
                 .unwrap()
+                .headers(proxy_headers)
                 .no_proxy(primp::NoProxy::from_string("127.0.0.2")),
         )
         .build()
@@ -622,6 +632,7 @@ async fn cross_host_redirect_to_direct_host_does_not_send_proxy_auth() {
 
     let resp = client
         .get(format!("http://{}/start", origin_a))
+        .header("x-shared", "origin-value")
         .send()
         .await
         .expect("request completes");
@@ -635,6 +646,12 @@ async fn cross_host_redirect_to_direct_host_does_not_send_proxy_auth() {
     assert!(
         !text.to_ascii_lowercase().contains("proxy-authorization"),
         "direct hop must not carry proxy creds; origin saw:\n{text}"
+    );
+    let text = text.to_ascii_lowercase();
+    assert!(!text.contains("x-proxy-only"), "origin saw:\n{text}");
+    assert!(
+        text.contains("x-shared: origin-value"),
+        "origin saw:\n{text}"
     );
 }
 
@@ -791,4 +808,311 @@ async fn set_proxies_replaces_warm_legacy_connections_for_client_clones() {
     assert_eq!(request().await, "second");
     client.set_proxies(Vec::new());
     assert_eq!(request().await, "direct");
+}
+
+#[tokio::test]
+async fn explicit_first_hop_proxy_authorization_wins() {
+    let proxy_addr = spawn_auth_forward_proxy().await;
+    let origin =
+        spawn_origin(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec())
+            .await;
+    let proxy_url = format!("http://{proxy_addr}");
+    let mut custom = primp::header::HeaderMap::new();
+    custom.insert(
+        primp::header::PROXY_AUTHORIZATION,
+        "Basic b3RoZXI6Y3JlZGVudGlhbHM=".parse().unwrap(),
+    );
+    for proxy in [
+        primp::Proxy::http(&proxy_url).unwrap(),
+        primp::Proxy::http(format!("http://other:credentials@{proxy_addr}")).unwrap(),
+        primp::Proxy::http(&proxy_url).unwrap().headers(custom),
+    ] {
+        let client = primp::Client::builder()
+            .no_proxy()
+            .proxy(proxy)
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let response = client
+            .get(format!("http://{origin}/"))
+            .header(primp::header::PROXY_AUTHORIZATION, "Basic dXNlcjpwYXNz")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            200,
+            "proxy at {proxy_addr} rejected explicit authorization"
+        );
+    }
+}
+
+#[tokio::test]
+async fn redirected_proxy_auth_stays_out_of_tunneled_origin_requests() {
+    use http::header::{LOCATION, PROXY_AUTHORIZATION};
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::Arc;
+    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivateKeyDer};
+
+    for use_tls in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let target = if use_tls {
+            "https://127.0.0.1:443/target"
+        } else {
+            "http://127.0.0.1:80/target"
+        };
+        let first = support::server::http(move |request| async move {
+            assert_eq!(request.headers()[PROXY_AUTHORIZATION], "Basic b2xk");
+            http::Response::builder()
+                .status(302)
+                .header(LOCATION, target)
+                .body(primp::Body::default())
+                .unwrap()
+        });
+
+        let tunnel = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let origin = service_fn(|request: http::Request<hyper::body::Incoming>| async move {
+                assert_eq!(request.uri().path(), "/target");
+                assert!(!request.headers().contains_key(PROXY_AUTHORIZATION));
+                Ok::<_, std::convert::Infallible>(http::Response::new(primp::Body::from("origin")))
+            });
+            if use_tls {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                    assert!(head.len() < 4096);
+                }
+                let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                assert!(head.starts_with("connect 127.0.0.1:443 http/1.1\r\n"));
+                assert!(head.contains("\r\nproxy-authorization: basic dxnlcjpwyxnz\r\n"));
+                socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                let cert = std::fs::read("tests/support/server.cert").unwrap().into();
+                let key =
+                    PrivateKeyDer::try_from(std::fs::read("tests/support/server.key").unwrap())
+                        .unwrap();
+                let tls = ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![cert], key)
+                    .unwrap();
+                let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+                    .accept(socket)
+                    .await
+                    .unwrap();
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), origin)
+                    .await
+                    .unwrap();
+            } else {
+                let mut greeting = [0; 3];
+                socket.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                socket.write_all(&[5, 0]).await.unwrap();
+                let mut connect = [0; 10];
+                socket.read_exact(&mut connect).await.unwrap();
+                assert_eq!(connect, [5, 1, 0, 1, 127, 0, 0, 1, 0, 80]);
+                socket
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(socket), origin)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let first_proxy = format!("http://{}", first.addr());
+        let second_proxy = if use_tls {
+            format!("http://user:pass@{proxy_addr}")
+        } else {
+            format!("socks5h://{proxy_addr}")
+        };
+        let client = primp::Client::builder()
+            .proxy(primp::Proxy::custom(move |url| {
+                Some(if url.path() == "/start" {
+                    first_proxy.clone()
+                } else {
+                    second_proxy.clone()
+                })
+            }))
+            .danger_accept_invalid_certs(true)
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let response = client
+            .get("http://127.0.0.1/start")
+            .header(PROXY_AUTHORIZATION, "Basic b2xk")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), "origin");
+        tunnel.abort();
+    }
+}
+
+#[tokio::test]
+async fn explicit_proxy_auth_follows_only_the_same_forward_proxy() {
+    use http::header::{LOCATION, PROXY_AUTHORIZATION};
+
+    let first = support::server::http(|request| async move {
+        if request.headers().get(PROXY_AUTHORIZATION).is_none() {
+            return http::Response::builder()
+                .status(407)
+                .body(primp::Body::default())
+                .unwrap();
+        }
+        if request.uri().path() == "/start" {
+            return http::Response::builder()
+                .status(302)
+                .header(LOCATION, "http://origin.test/target")
+                .body(primp::Body::default())
+                .unwrap();
+        }
+        http::Response::default()
+    });
+    let second = support::server::http(|request| async move {
+        assert!(!request.headers().contains_key(PROXY_AUTHORIZATION));
+        http::Response::default()
+    });
+    for target_route in [first.addr(), second.addr()] {
+        let first_addr = first.addr();
+        let client = primp::Client::builder()
+            .no_proxy()
+            .proxy(primp::Proxy::custom(move |url| {
+                let proxy = if url.path() == "/start" {
+                    first_addr
+                } else {
+                    target_route
+                };
+                Some(format!("http://{proxy}"))
+            }))
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let response = client
+            .get("http://origin.test/start")
+            .header(PROXY_AUTHORIZATION, "Basic dXNlcjpwYXNz")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+}
+
+#[tokio::test]
+async fn redirected_forward_request_uses_the_new_proxy_headers() {
+    use http::header::LOCATION;
+
+    let first = support::server::http(|request| async move {
+        assert_eq!(request.headers()["x-proxy-route"], "first");
+        http::Response::builder()
+            .status(302)
+            .header(LOCATION, "http://next.test/target")
+            .body(primp::Body::default())
+            .unwrap()
+    });
+    let second = support::server::http(|request| async move {
+        assert_eq!(request.headers()["x-proxy-route"], "second");
+        http::Response::default()
+    });
+    let mut builder = primp::Client::builder().no_proxy();
+    for (host, addr, value) in [
+        ("origin.test", first.addr(), "first"),
+        ("next.test", second.addr(), "second"),
+    ] {
+        let mut headers = primp::header::HeaderMap::new();
+        headers.insert("x-proxy-route", http::HeaderValue::from_static(value));
+        builder = builder.proxy(
+            primp::Proxy::custom(move |url| {
+                (url.host_str() == Some(host)).then(|| format!("http://{addr}"))
+            })
+            .headers(headers),
+        );
+    }
+    let response = builder
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap()
+        .get("http://origin.test/start")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn explicit_proxy_auth_survives_eviction_of_the_same_route() {
+    use http::header::{LOCATION, PROXY_AUTHORIZATION};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let started = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let proxy = support::server::http({
+        let (started, resume) = (started.clone(), resume.clone());
+        move |request| {
+            let (started, resume) = (started.clone(), resume.clone());
+            async move {
+                match request.uri().path() {
+                    "/start" => {
+                        started.notify_one();
+                        resume.notified().await;
+                        http::Response::builder()
+                            .status(302)
+                            .header(LOCATION, "http://origin.test/target")
+                            .body(primp::Body::default())
+                            .unwrap()
+                    }
+                    "/target" => {
+                        let status = if request.headers().get(PROXY_AUTHORIZATION)
+                            == Some(&http::HeaderValue::from_static("Basic dXNlcjpwYXNz"))
+                        {
+                            200
+                        } else {
+                            407
+                        };
+                        http::Response::builder()
+                            .status(status)
+                            .body(primp::Body::default())
+                            .unwrap()
+                    }
+                    _ => http::Response::default(),
+                }
+            }
+        }
+    });
+    let addr = proxy.addr();
+    let client = primp::Client::builder()
+        .proxy(primp::Proxy::custom(move |url| {
+            Some(if url.path().starts_with("/route-") {
+                format!("http://{}:pass@{addr}", &url.path()[1..])
+            } else {
+                format!("http://{addr}")
+            })
+        }))
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let request = tokio::spawn(
+        client
+            .get("http://origin.test/start")
+            .header(PROXY_AUTHORIZATION, "Basic dXNlcjpwYXNz")
+            .send(),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    for route in 0..32 {
+        let response = client
+            .get(format!("http://origin.test/route-{route}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    resume.notify_one();
+    assert_eq!(request.await.unwrap().unwrap().status(), 200);
 }
