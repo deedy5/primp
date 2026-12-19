@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use bytes::Bytes;
-use encoding_rs::{Encoding, UTF_8};
+use bytes::{Buf, Bytes};
+use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
 use pyo3::{
     IntoPyObjectExt,
     prelude::*,
@@ -51,6 +51,157 @@ pub async fn collect_body_bytes(resp: &mut ::primp::Response) -> Result<Bytes, P
 /// so multi-byte UTF-8 is never split mid-sequence.
 pub fn chars_to_byte_pos(s: &str, n: usize) -> usize {
     s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len())
+}
+
+#[derive(Default)]
+struct DecodedText {
+    text: String,
+    consumed: usize,
+    line_scanned: usize,
+}
+
+impl DecodedText {
+    fn remaining(&self) -> &str {
+        &self.text[self.consumed..]
+    }
+
+    fn push_str(&mut self, text: &str) {
+        // Compact only when the consumed prefix pays for moving the tail.
+        if self.consumed >= self.remaining().len() {
+            self.text.drain(..self.consumed);
+            self.consumed = 0;
+        }
+        self.text.push_str(text);
+    }
+
+    fn take_chars(&mut self, count: usize) -> String {
+        let end = chars_to_byte_pos(self.remaining(), count);
+        let chunk = self.remaining()[..end].to_owned();
+        self.advance(end);
+        chunk
+    }
+
+    fn take_line(&mut self) -> Option<String> {
+        let remaining = self.remaining();
+        let Some(end) = remaining[self.line_scanned..].find('\n') else {
+            self.line_scanned = remaining.len();
+            return None;
+        };
+        let end = self.line_scanned + end;
+        let line = remaining[..end].trim_end_matches('\r').to_owned();
+        self.advance(end + 1);
+        Some(line)
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.consumed += count;
+        self.line_scanned = 0;
+        if self.consumed == self.text.len() {
+            *self = Self::default();
+        }
+    }
+
+    fn take_rest(&mut self) -> String {
+        self.text.drain(..std::mem::take(&mut self.consumed));
+        self.line_scanned = 0;
+        std::mem::take(&mut self.text)
+    }
+}
+
+pub(crate) struct TextDecoder {
+    decoder: Decoder,
+    input: Bytes,
+    decoded: DecodedText,
+    chunk_size: Option<usize>,
+    char_count: usize,
+    finished: bool,
+}
+
+impl TextDecoder {
+    pub(crate) fn new(encoding: &str, chunk_size: Option<usize>) -> Self {
+        let encoding = Encoding::for_label(encoding.as_bytes()).unwrap_or(UTF_8);
+        Self {
+            decoder: encoding.new_decoder(),
+            input: Bytes::new(),
+            decoded: DecodedText::default(),
+            chunk_size,
+            char_count: 0,
+            finished: false,
+        }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub(crate) fn set_input(&mut self, input: Option<Bytes>) {
+        debug_assert!(self.input.is_empty());
+        if let Some(data) = input {
+            self.input = data;
+        } else {
+            let mut out = [0; 64];
+            self.decode(&mut out, true);
+            self.finished = true;
+        }
+    }
+
+    pub(crate) fn next(&mut self) -> Option<String> {
+        match self.chunk_size {
+            Some(chunk_size) => self.next_text(chunk_size),
+            None => self.next_line(),
+        }
+    }
+
+    fn next_text(&mut self, chunk_size: usize) -> Option<String> {
+        while self.char_count < chunk_size && !self.input.is_empty() {
+            self.decode_next_block();
+        }
+        if self.char_count >= chunk_size {
+            self.char_count -= chunk_size;
+            return Some(self.decoded.take_chars(chunk_size));
+        }
+        if self.finished && self.char_count > 0 {
+            self.char_count = 0;
+            return Some(self.decoded.take_rest());
+        }
+        None
+    }
+
+    fn next_line(&mut self) -> Option<String> {
+        loop {
+            if let Some(line) = self.decoded.take_line() {
+                return Some(line);
+            }
+            if self.input.is_empty() {
+                return (self.finished && !self.decoded.remaining().is_empty())
+                    .then(|| self.decoded.take_rest());
+            }
+            self.decode_next_block();
+        }
+    }
+
+    fn decode_next_block(&mut self) {
+        // Both replay and live input use the same bounded scratch space.
+        let mut out = [0; 8192];
+        self.decode(&mut out, false);
+    }
+
+    fn decode(&mut self, out: &mut [u8], last: bool) {
+        let (result, read, written, _) = self.decoder.decode_to_utf8(&self.input, out, last);
+        debug_assert!(!last || result == CoderResult::InputEmpty);
+        debug_assert!(last || read > 0);
+        if read == self.input.len() {
+            self.input = Bytes::new();
+        } else {
+            self.input.advance(read);
+        }
+        // encoding_rs always emits valid UTF-8.
+        let decoded = unsafe { std::str::from_utf8_unchecked(&out[..written]) };
+        if self.chunk_size.is_some() {
+            self.char_count += decoded.chars().count();
+        }
+        self.decoded.push_str(decoded);
+    }
 }
 
 /// Upper bound for user `chunk_size` (1 GiB).

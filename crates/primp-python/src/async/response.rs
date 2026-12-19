@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyo3::{
     PyErr,
@@ -10,7 +11,7 @@ use tokio::sync::Mutex as TMutex;
 
 use crate::r#async::bridge::BridgeTaskError;
 use crate::client_builder::IndexMapSSR;
-use crate::response_shared::{self, chars_to_byte_pos};
+use crate::response_shared::{self, TextDecoder};
 use crate::traits::HeadersTraits;
 
 /// An async HTTP response, supporting buffered and streaming modes.
@@ -287,10 +288,9 @@ impl AsyncResponse {
         let chunk_size = response_shared::parse_chunk_size(chunk_size)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let resp = Arc::clone(&self.resp);
-        let encoding = self.encoding.to_string();
         Ok(AsyncTextIterator::new(
             resp,
-            encoding,
+            &self.encoding,
             chunk_size,
             Arc::clone(&self.exhausted),
         ))
@@ -298,10 +298,9 @@ impl AsyncResponse {
 
     fn aiter_lines(&self) -> PyResult<AsyncLinesIterator> {
         let resp = Arc::clone(&self.resp);
-        let encoding = self.encoding.to_string();
         Ok(AsyncLinesIterator::new(
             resp,
-            encoding,
+            &self.encoding,
             Arc::clone(&self.exhausted),
         ))
     }
@@ -509,40 +508,20 @@ impl AsyncBytesIterator {
 #[pyclass]
 pub struct AsyncTextIterator {
     resp: Arc<TMutex<Option<::primp::Response>>>,
-    chunk_size: usize,
-    /// Decoded text waiting to be returned; always complete chars (the
-    /// decoder buffers any incomplete multi-byte sequence internally).
-    decoded: Arc<TMutex<String>>,
-    /// Cached char count of `decoded`; kept in sync incrementally so the
-    /// length check in `__anext__` stays O(1) instead of O(decoded.len()).
-    decoded_char_count: Arc<TMutex<usize>>,
-    decoder: Arc<TMutex<encoding_rs::Decoder>>,
-    eof: Arc<TMutex<bool>>,
-    /// Response-level flag shared with the Response (see `AsyncBytesIterator`).
+    decoder: Arc<TMutex<TextDecoder>>,
     exhausted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AsyncTextIterator {
     fn new(
         resp: Arc<TMutex<Option<::primp::Response>>>,
-        encoding: String,
+        encoding: &str,
         chunk_size: usize,
         exhausted: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
-        let encoding =
-            encoding_rs::Encoding::for_label(encoding.as_bytes()).unwrap_or(encoding_rs::UTF_8);
         AsyncTextIterator {
             resp,
-            chunk_size,
-            decoded: Arc::new(TMutex::new(String::new())),
-            decoded_char_count: Arc::new(TMutex::new(0)),
-            decoder: Arc::new(TMutex::new(encoding.new_decoder())),
-            // An iterator created after a full-body drain must raise
-            // StopAsyncIteration on the first `__anext__`, not re-poll the
-            // exhausted core.
-            eof: Arc::new(TMutex::new(
-                exhausted.load(std::sync::atomic::Ordering::Relaxed),
-            )),
+            decoder: Arc::new(TMutex::new(TextDecoder::new(encoding, Some(chunk_size)))),
             exhausted,
         }
     }
@@ -558,119 +537,12 @@ impl AsyncTextIterator {
         use crate::r#async::bridge::future_into_coroutine;
 
         let resp = Arc::clone(&self.resp);
-        let chunk_size = self.chunk_size;
-        let decoded = Arc::clone(&self.decoded);
-        let decoded_char_count = Arc::clone(&self.decoded_char_count);
         let decoder = Arc::clone(&self.decoder);
-        let eof = Arc::clone(&self.eof);
         let exhausted = Arc::clone(&self.exhausted);
 
-        let future = async move {
-            loop {
-                // Lock ordering rules for this loop:
-                //   * `eof` is always acquired in isolation — never held with
-                //     any other lock — to keep it on a single-lock critical
-                //     section and avoid cross-task deadlock.
-                //   * `decoded` is always acquired before `decoder` and
-                //     `decoded_char_count`, so the two ordering paths below
-                //     are compatible:
-                //       - count check: decoded → decoded_char_count
-                //       - decode:      decoded → decoder → decoded_char_count
-
-                // Check if we already have enough decoded chars.
-                {
-                    let mut buf = decoded.lock().await;
-                    let mut count = decoded_char_count.lock().await;
-                    if *count >= chunk_size {
-                        let end = chars_to_byte_pos(&buf, chunk_size);
-                        let chunk: String = buf.drain(..end).collect();
-                        // `drain(..end)` removes exactly `chunk_size` chars;
-                        // the O(1) update keeps the cached counter accurate.
-                        *count -= chunk_size;
-                        return Ok::<String, BridgeTaskError>(chunk);
-                    }
-                }
-
-                // A drain by another consumer since creation must stop us quietly, not re-poll.
-                if exhausted.load(std::sync::atomic::Ordering::Relaxed) {
-                    *eof.lock().await = true;
-                }
-                // Check EOF without holding other locks.
-                let is_eof = *eof.lock().await;
-                if is_eof {
-                    let mut buf = decoded.lock().await;
-                    if !buf.is_empty() {
-                        let chunk = std::mem::take(&mut *buf);
-                        let mut count = decoded_char_count.lock().await;
-                        *count = 0;
-                        return Ok(chunk);
-                    }
-                    return Err(BridgeTaskError::Ready(PyErr::new::<
-                        pyo3::exceptions::PyStopAsyncIteration,
-                        _,
-                    >(
-                        "Stream exhausted"
-                    )));
-                }
-
-                let mut resp_guard = resp.lock().await;
-                // `Response::chunk()` already skips empty HTTP/2 DATA frames.
-                let data: Option<Vec<u8>> =
-                    response_shared::next_body_chunk(&mut resp_guard, &exhausted)
-                        .await
-                        .map_err(BridgeTaskError::Ready)?
-                        .map(|data| data.to_vec());
-
-                // Acquire locks in consistent order: decoded → decoder → decoded_char_count.
-                let mut buf = decoded.lock().await;
-                let mut dec = decoder.lock().await;
-                let mut count = decoded_char_count.lock().await;
-                match data {
-                    Some(data) => {
-                        // Stateful decode: incomplete sequences stay in `dec`.
-                        let mut out = vec![0u8; data.len() * 4 + 16].into_boxed_slice();
-                        let (_result, _read, written, _replaced) =
-                            dec.decode_to_utf8(&data, &mut out, false);
-                        // SAFETY: encoding_rs always emits valid UTF-8 (replaces
-                        // malformed sequences with U+FFFD).
-                        debug_assert!(
-                            std::str::from_utf8(&out[..written]).is_ok(),
-                            "encoding_rs produced invalid UTF-8"
-                        );
-                        let s = unsafe { std::str::from_utf8_unchecked(&out[..written]) };
-                        *count += s.chars().count();
-                        buf.push_str(s);
-                    }
-                    None => {
-                        // EOF: flush the decoder's state (U+FFFD for truncated).
-                        // 64 bytes is defensive headroom; encoding_rs bounds
-                        // per-call output to one U+FFFD per truncated input
-                        // sequence (≤4 bytes for any supported encoding).
-                        let mut out = [0u8; 64];
-                        let (_result, _read, written, _replaced) =
-                            dec.decode_to_utf8(&[], &mut out, true);
-                        debug_assert!(written <= out.len(), "decoder wrote past EOF buffer");
-                        // SAFETY: same as above.
-                        debug_assert!(
-                            std::str::from_utf8(&out[..written]).is_ok(),
-                            "encoding_rs produced invalid UTF-8 at EOF"
-                        );
-                        let s = unsafe { std::str::from_utf8_unchecked(&out[..written]) };
-                        *count += s.chars().count();
-                        buf.push_str(s);
-                        // Release buf/dec/count before acquiring eof lock to
-                        // maintain consistent lock ordering.
-                        drop(count);
-                        drop(dec);
-                        drop(buf);
-                        *eof.lock().await = true;
-                        exhausted.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
-        };
-
-        future_into_coroutine(py, future)
+        future_into_coroutine(py, async move {
+            next_decoded(&decoder, &resp, &exhausted).await
+        })
     }
 }
 
@@ -678,34 +550,19 @@ impl AsyncTextIterator {
 #[pyclass]
 pub struct AsyncLinesIterator {
     resp: Arc<TMutex<Option<::primp::Response>>>,
-    buffer: Arc<TMutex<Vec<u8>>>,
-    decoder: Arc<TMutex<encoding_rs::Decoder>>,
-    /// Accumulated decoded text carried across `__anext__` calls.
-    decoded: Arc<TMutex<String>>,
-    done: Arc<TMutex<bool>>,
-    /// Response-level flag shared with the Response (see `AsyncBytesIterator`).
+    decoder: Arc<TMutex<TextDecoder>>,
     exhausted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AsyncLinesIterator {
     fn new(
         resp: Arc<TMutex<Option<::primp::Response>>>,
-        encoding: String,
+        encoding: &str,
         exhausted: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
-        let encoding =
-            encoding_rs::Encoding::for_label(encoding.as_bytes()).unwrap_or(encoding_rs::UTF_8);
         AsyncLinesIterator {
             resp,
-            buffer: Arc::new(TMutex::new(Vec::with_capacity(8192))),
-            decoder: Arc::new(TMutex::new(encoding.new_decoder())),
-            decoded: Arc::new(TMutex::new(String::new())),
-            // An iterator created after a full-body drain must raise
-            // StopAsyncIteration on the first `__anext__`, not re-poll the
-            // exhausted core.
-            done: Arc::new(TMutex::new(
-                exhausted.load(std::sync::atomic::Ordering::Relaxed),
-            )),
+            decoder: Arc::new(TMutex::new(TextDecoder::new(encoding, None))),
             exhausted,
         }
     }
@@ -720,141 +577,39 @@ impl AsyncLinesIterator {
     fn __anext__<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         use crate::r#async::bridge::future_into_coroutine;
 
-        // Lock acquisition: there are two paths below, but they run
-        // sequentially within a single __anext__ call and their guards
-        // do not overlap:
-        //   Path A (newline check): decoded only
-        //   Path B (decode buffer):  buffer → decoder → decoded
-        // Path A returns (guard dropped) before Path B starts, so no
-        // deadlock is possible under Python's sequential iteration.
-
         let resp = Arc::clone(&self.resp);
-        let buffer = Arc::clone(&self.buffer);
         let decoder = Arc::clone(&self.decoder);
-        let decoded = Arc::clone(&self.decoded);
-        let done = Arc::clone(&self.done);
         let exhausted = Arc::clone(&self.exhausted);
 
-        let future = async move {
-            loop {
-                // Check for a newline in already-decoded text from a
-                // previous iteration before decoding more from the buffer.
-                {
-                    let mut dec_text = decoded.lock().await;
-                    if let Some(newline_pos) = dec_text.find('\n') {
-                        let line = &dec_text[..=newline_pos];
-                        let line = line
-                            .trim_end_matches('\n')
-                            .trim_end_matches('\r')
-                            .to_owned();
-                        // Keep the rest in `decoded` (not the raw buffer) to
-                        // avoid round-tripping through UTF-8 bytes, which
-                        // corrupts non-UTF-8 encodings and can orphan
-                        // incomplete multi-byte decoder state.
-                        dec_text.drain(..=newline_pos);
-                        return Ok::<String, BridgeTaskError>(line);
-                    }
-                }
+        future_into_coroutine(py, async move {
+            next_decoded(&decoder, &resp, &exhausted).await
+        })
+    }
+}
 
-                // Decode buffered bytes, preserving incomplete multi-byte
-                // sequences across chunk boundaries.
-                {
-                    let mut buf = buffer.lock().await;
-                    let mut dec = decoder.lock().await;
-                    let mut input_pos = 0usize;
-                    loop {
-                        let remaining = &buf[input_pos..];
-                        if remaining.is_empty() {
-                            break;
-                        }
-                        let buf_size = remaining.len().max(64);
-                        let mut out = vec![0u8; buf_size];
-                        let (_result, read, written, _) =
-                            dec.decode_to_utf8(remaining, &mut out, false);
-                        if written > 0 {
-                            // SAFETY: encoding_rs always emits valid UTF-8.
-                            debug_assert!(
-                                std::str::from_utf8(&out[..written]).is_ok(),
-                                "encoding_rs produced invalid UTF-8 in AsyncLinesIterator"
-                            );
-                            let s = unsafe { std::str::from_utf8_unchecked(&out[..written]) };
-                            let mut dec_text = decoded.lock().await;
-                            dec_text.push_str(s);
-                        }
-                        input_pos += read;
-                        if read == 0 {
-                            break;
-                        }
-                    }
-                    buf.drain(..input_pos);
-                }
-
-                // Check again after decoding new bytes.
-                {
-                    let mut dec_text = decoded.lock().await;
-                    if let Some(newline_pos) = dec_text.find('\n') {
-                        let line = &dec_text[..=newline_pos];
-                        let line = line
-                            .trim_end_matches('\n')
-                            .trim_end_matches('\r')
-                            .to_owned();
-                        dec_text.drain(..=newline_pos);
-                        return Ok::<String, BridgeTaskError>(line);
-                    }
-                }
-
-                {
-                    // A drain by another consumer since creation must stop us quietly, not re-poll.
-                    if exhausted.load(std::sync::atomic::Ordering::Relaxed) {
-                        *done.lock().await = true;
-                    }
-                    let is_done = *done.lock().await;
-                    if is_done {
-                        let mut dec_text = decoded.lock().await;
-                        if !dec_text.is_empty() {
-                            let remaining = std::mem::take(&mut *dec_text);
-                            return Ok(remaining);
-                        }
-                        return Err(BridgeTaskError::Ready(PyErr::new::<
-                            pyo3::exceptions::PyStopAsyncIteration,
-                            _,
-                        >(
-                            "Stream exhausted"
-                        )));
-                    }
-                }
-
-                let mut resp_guard = resp.lock().await;
-                let chunk = response_shared::next_body_chunk(&mut resp_guard, &exhausted)
-                    .await
-                    .map_err(BridgeTaskError::Ready)?;
-                if let Some(data) = chunk.as_ref() {
-                    buffer.lock().await.extend_from_slice(data);
-                }
-                let finished = chunk.is_none();
-                if finished {
-                    // Flush incomplete multi-byte tail as U+FFFD, not dropped.
-                    let mut dec = decoder.lock().await;
-                    let mut out = [0u8; 64];
-                    let (_result, _read, written, _replaced) =
-                        dec.decode_to_utf8(&[], &mut out, true);
-                    if written > 0 {
-                        debug_assert!(
-                            std::str::from_utf8(&out[..written]).is_ok(),
-                            "encoding_rs produced invalid UTF-8 at EOF in AsyncLinesIterator"
-                        );
-                        let s = unsafe { std::str::from_utf8_unchecked(&out[..written]) };
-                        let mut dec_text = decoded.lock().await;
-                        dec_text.push_str(s);
-                    }
-                    drop(dec);
-                    let mut is_done = done.lock().await;
-                    *is_done = true;
-                    exhausted.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
+async fn next_decoded(
+    decoder: &TMutex<TextDecoder>,
+    resp: &TMutex<Option<::primp::Response>>,
+    exhausted: &AtomicBool,
+) -> Result<String, BridgeTaskError> {
+    let mut decoder = decoder.lock().await;
+    loop {
+        if let Some(text) = decoder.next() {
+            return Ok(text);
+        }
+        if decoder.is_finished() {
+            return Err(BridgeTaskError::Ready(
+                pyo3::exceptions::PyStopAsyncIteration::new_err("Stream exhausted"),
+            ));
+        }
+        let input = if exhausted.load(Ordering::Relaxed) {
+            None
+        } else {
+            let mut resp = resp.lock().await;
+            response_shared::next_body_chunk(&mut resp, exhausted)
+                .await
+                .map_err(BridgeTaskError::Ready)?
         };
-
-        future_into_coroutine(py, future)
+        decoder.set_input(input);
     }
 }
