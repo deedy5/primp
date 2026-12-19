@@ -1,16 +1,15 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use encoding_rs::{Decoder, Encoding, UTF_8};
 use pyo3::{
+    IntoPyObjectExt,
     prelude::*,
     types::{PyBytes, PyDict, PyString},
-    IntoPyObjectExt,
 };
 use tokio::sync::Mutex as TMutex;
 
 use crate::client_builder::IndexMapSSR;
-use crate::error::primp_error_to_pyerr;
 use crate::response_shared::{self, chars_to_byte_pos};
 
 /// An HTTP response, supporting buffered (body cached after first read) and
@@ -80,15 +79,9 @@ impl Response {
         let resp = Arc::clone(&self.resp);
         let mut resp_guard = resp.lock().await;
         // `Response::chunk()` already skips empty HTTP/2 DATA frames.
-        match resp_guard.as_mut() {
-            Some(r) => match r.chunk().await {
-                Ok(Some(data)) => Ok(Some(data.to_vec())),
-                Ok(None) => Ok(None),
-                Err(e) if e.is_stream_exhausted() => Ok(None),
-                Err(e) => Err(primp_error_to_pyerr(e)),
-            },
-            None => Ok(None),
-        }
+        response_shared::next_body_chunk(&mut resp_guard, &self.exhausted)
+            .await
+            .map(|chunk| chunk.map(|data| data.to_vec()))
     }
 }
 
@@ -233,18 +226,9 @@ impl Response {
     }
 
     fn next<'rs>(&mut self, py: Python<'rs>) -> PyResult<Option<Bound<'rs, PyBytes>>> {
-        if self.exhausted.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
         let runtime = crate::get_runtime(py)?;
         let chunk = py.detach(|| runtime.block_on(self.next_chunk()))?;
-        match chunk {
-            Some(data) => Ok(Some(PyBytes::new(py, &data))),
-            None => {
-                self.exhausted.store(true, Ordering::Relaxed);
-                Ok(None)
-            }
-        }
+        Ok(chunk.map(|data| PyBytes::new(py, &data)))
     }
 
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -344,15 +328,9 @@ impl BytesIterator {
         let chunk: Option<Vec<u8>> = py.detach(|| {
             runtime.block_on(async {
                 let mut resp_guard = resp.lock().await;
-                match resp_guard.as_mut() {
-                    Some(r) => match r.chunk().await {
-                        Ok(Some(data)) => Ok::<Option<Vec<u8>>, PyErr>(Some(data.to_vec())),
-                        Ok(None) => Ok(None),
-                        Err(e) if e.is_stream_exhausted() => Ok(None),
-                        Err(e) => Err(primp_error_to_pyerr(e)),
-                    },
-                    None => Ok(None),
-                }
+                response_shared::next_body_chunk(&mut resp_guard, &self.exhausted)
+                    .await
+                    .map(|chunk| chunk.map(|data| data.to_vec()))
             })
         })?;
 
@@ -473,15 +451,9 @@ impl TextIterator {
             let chunk: Option<Vec<u8>> = py.detach(|| {
                 runtime.block_on(async {
                     let mut resp_guard = resp.lock().await;
-                    match resp_guard.as_mut() {
-                        Some(r) => match r.chunk().await {
-                            Ok(Some(data)) => Ok::<Option<Vec<u8>>, PyErr>(Some(data.to_vec())),
-                            Ok(None) => Ok(None),
-                            Err(e) if e.is_stream_exhausted() => Ok(None),
-                            Err(e) => Err(primp_error_to_pyerr(e)),
-                        },
-                        None => Ok(None),
-                    }
+                    response_shared::next_body_chunk(&mut resp_guard, &self.exhausted)
+                        .await
+                        .map(|chunk| chunk.map(|data| data.to_vec()))
                 })
             })?;
 
@@ -645,15 +617,9 @@ impl LinesIterator {
             let chunk = py.detach(|| {
                 runtime.block_on(async {
                     let mut resp_guard = resp.lock().await;
-                    match resp_guard.as_mut() {
-                        Some(r) => match r.chunk().await {
-                            Ok(Some(data)) => Ok::<Option<Vec<u8>>, PyErr>(Some(data.to_vec())),
-                            Ok(None) => Ok(None),
-                            Err(e) if e.is_stream_exhausted() => Ok(None),
-                            Err(e) => Err(primp_error_to_pyerr(e)),
-                        },
-                        None => Ok(None),
-                    }
+                    response_shared::next_body_chunk(&mut resp_guard, &self.exhausted)
+                        .await
+                        .map(|chunk| chunk.map(|data| data.to_vec()))
                 })
             })?;
 

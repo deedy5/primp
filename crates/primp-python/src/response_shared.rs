@@ -3,16 +3,36 @@ use std::sync::Arc;
 use bytes::Bytes;
 use encoding_rs::{Encoding, UTF_8};
 use pyo3::{
+    IntoPyObjectExt,
     prelude::*,
     types::{PyBytes, PyDict, PyString},
-    IntoPyObjectExt,
 };
 use tokio::sync::Mutex as TMutex;
 
 use crate::client_builder::IndexMapSSR;
-use crate::error::{primp_body_error_to_pyerr, BodyError, DecodeError, PrimpErrorEnum};
+use crate::error::{BodyError, DecodeError, PrimpErrorEnum, primp_body_error_to_pyerr};
 use crate::traits::HeadersTraits;
 use crate::utils::extract_encoding;
+
+/// Poll under the response lock; only a clean read may record EOF.
+pub(crate) async fn next_body_chunk(
+    response: &mut Option<::primp::Response>,
+    exhausted: &std::sync::atomic::AtomicBool,
+) -> PyResult<Option<Bytes>> {
+    use std::sync::atomic::Ordering;
+
+    let Some(response) = response.as_mut() else {
+        return Ok(None);
+    };
+    if exhausted.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let chunk = response.chunk().await.map_err(primp_body_error_to_pyerr)?;
+    if chunk.is_none() {
+        exhausted.store(true, Ordering::Release);
+    }
+    Ok(chunk)
+}
 
 /// Collect body bytes from a response using a pre-allocated buffer.
 pub async fn collect_body_bytes(resp: &mut ::primp::Response) -> Result<Bytes, PyErr> {
@@ -307,7 +327,7 @@ pub fn text_rich<'py>(
 
 #[cfg(test)]
 mod tests {
-    use super::{chars_to_byte_pos, parse_chunk_size, MAX_CHUNK_SIZE};
+    use super::{MAX_CHUNK_SIZE, chars_to_byte_pos, parse_chunk_size};
 
     #[test]
     fn n_zero_is_zero() {
