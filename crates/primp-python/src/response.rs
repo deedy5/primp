@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,7 +19,8 @@ use crate::response_shared::{self, chars_to_byte_pos};
 pub struct Response {
     resp: Arc<TMutex<Option<::primp::Response>>>,
     _content: Option<Py<PyBytes>>,
-    _encoding: Option<String>,
+    encoding: Cow<'static, str>,
+    default_encoding: &'static str,
     _headers: Option<IndexMapSSR>,
     _cookies: Option<IndexMapSSR>,
     #[pyo3(get)]
@@ -39,12 +41,13 @@ impl Response {
         status_code: u16,
         headers: IndexMapSSR,
         cookies: IndexMapSSR,
-        encoding: String,
+        encoding: &'static str,
     ) -> Self {
         Response {
             resp: Arc::new(TMutex::new(Some(resp))),
             _content: None,
-            _encoding: Some(encoding),
+            encoding: Cow::Borrowed(encoding),
+            default_encoding: encoding,
             _headers: Some(headers),
             _cookies: Some(cookies),
             url,
@@ -58,14 +61,15 @@ impl Response {
         resp: ::primp::Response,
         url: String,
         status_code: u16,
-        encoding: String,
+        encoding: &'static str,
         headers: IndexMapSSR,
         cookies: IndexMapSSR,
     ) -> Self {
         Response {
             resp: Arc::new(TMutex::new(Some(resp))),
             _content: None,
-            _encoding: Some(encoding),
+            encoding: Cow::Borrowed(encoding),
+            default_encoding: encoding,
             _headers: Some(headers),
             _cookies: Some(cookies),
             url,
@@ -96,18 +100,18 @@ impl Response {
     }
 
     #[getter]
-    fn get_encoding(&mut self, py: Python<'_>) -> PyResult<String> {
-        response_shared::get_encoding(&self.resp, &mut self._encoding, py)
+    fn get_encoding(&self) -> &str {
+        &self.encoding
     }
 
     #[setter]
     fn set_encoding(&mut self, encoding: Option<String>) -> PyResult<()> {
         // Raw bytes are cached; decoded text is not — `text()` re-decodes
-        // on every call using the current `_encoding`. Setting this
+        // on every call using the current encoding. Setting this
         // between two `text` calls re-decodes the same bytes with the new
         // encoding, matching the Python `requests` library. `None` falls
         // back to the `Content-Type` encoding on the next read.
-        self._encoding = encoding;
+        self.encoding = encoding.map_or(Cow::Borrowed(self.default_encoding), Cow::Owned);
         Ok(())
     }
 
@@ -116,7 +120,7 @@ impl Response {
         let text = response_shared::text(
             &self.resp,
             &mut self._content,
-            &mut self._encoding,
+            &self.encoding,
             self.streaming,
             py,
         )?;
@@ -192,16 +196,10 @@ impl Response {
     }
 
     #[pyo3(signature = (chunk_size=None))]
-    fn iter_text(&self, py: Python<'_>, chunk_size: Option<usize>) -> PyResult<TextIterator> {
+    fn iter_text(&self, chunk_size: Option<usize>) -> PyResult<TextIterator> {
         let chunk_size = response_shared::parse_chunk_size(chunk_size)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        let encoding = match &self._encoding {
-            Some(enc) => enc.clone(),
-            None => {
-                let mut enc_cache = self._encoding.clone();
-                response_shared::get_encoding(&self.resp, &mut enc_cache, py)?
-            }
-        };
+        let encoding = self.encoding.to_string();
         Ok(TextIterator::new(
             Arc::clone(&self.resp),
             encoding,
@@ -210,14 +208,8 @@ impl Response {
         ))
     }
 
-    fn iter_lines(&self, py: Python<'_>) -> PyResult<LinesIterator> {
-        let encoding = match &self._encoding {
-            Some(enc) => enc.clone(),
-            None => {
-                let mut enc_cache = self._encoding.clone();
-                response_shared::get_encoding(&self.resp, &mut enc_cache, py)?
-            }
-        };
+    fn iter_lines(&self) -> PyResult<LinesIterator> {
+        let encoding = self.encoding.to_string();
         Ok(LinesIterator::new(
             Arc::clone(&self.resp),
             encoding,

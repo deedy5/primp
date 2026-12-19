@@ -1230,3 +1230,27 @@ async def test_async_direct_and_iterator_body_failure_stays_error_on_retry(
         [chunk async for chunk in iterator]
     with pytest.raises(primp.BodyError):
         await anext(iterator)
+
+
+@pytest.mark.parametrize("path", ["latin1", "latin1-opaque-param"])
+def test_sync_reset_encoding_after_close(test_server: str, path: str) -> None:
+    response = primp.Client().get(f"{test_server}/{path}")
+    assert response.text == "café\nnaïve line\n"
+    response.encoding = "utf-8"
+    response.close()
+    response.encoding = None
+    assert response.encoding == "windows-1252"
+    assert response.text == "café\nnaïve line\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["latin1", "latin1-opaque-param"])
+async def test_async_reset_encoding_after_close(test_server: str, path: str) -> None:
+    response = await primp.AsyncClient().get(f"{test_server}/{path}")
+    await response.aread()
+    assert response.text == "café\nnaïve line\n"
+    response.encoding = "utf-8"
+    await response.aclose()
+    response.encoding = None
+    assert response.encoding == "windows-1252"
+    assert response.text == "café\nnaïve line\n"
