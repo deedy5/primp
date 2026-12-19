@@ -230,9 +230,6 @@ impl WebSocket {
     /// Fails if the reason is longer than 123 bytes or the code is one a
     /// client must never send (e.g. 1005, 1006, 1015).
     pub async fn close_with(&mut self, frame: CloseFrame) -> crate::Result<()> {
-        if self.close_sent {
-            return Ok(());
-        }
         if !valid_close_code_to_send(frame.code) {
             return Err(crate::error::request(format!(
                 "close code {} must not be sent by a client",
@@ -243,6 +240,9 @@ impl WebSocket {
             return Err(crate::error::request(
                 "close reason must be at most 123 bytes",
             ));
+        }
+        if self.close_sent {
+            return Ok(());
         }
         let mut payload = Vec::with_capacity(2 + frame.reason.len());
         payload.extend_from_slice(&frame.code.to_be_bytes());
@@ -381,6 +381,31 @@ impl WebSocketRequestBuilder {
     /// Sets the cap on a single incoming message (default 64 MiB).
     pub fn max_message_size(mut self, max: usize) -> WebSocketRequestBuilder {
         self.max_message_size = max;
+        self
+    }
+
+    /// Enables HTTP basic authentication on the handshake request.
+    pub fn basic_auth<U, P>(mut self, username: U, password: Option<P>) -> WebSocketRequestBuilder
+    where
+        U: fmt::Display,
+        P: fmt::Display,
+    {
+        self.request = match self.request {
+            Ok(builder) => Ok(builder.basic_auth(username, password)),
+            Err(err) => Err(err),
+        };
+        self
+    }
+
+    /// Enables bearer authentication on the handshake request.
+    pub fn bearer_auth<T>(mut self, token: T) -> WebSocketRequestBuilder
+    where
+        T: fmt::Display,
+    {
+        self.request = match self.request {
+            Ok(builder) => Ok(builder.bearer_auth(token)),
+            Err(err) => Err(err),
+        };
         self
     }
 
