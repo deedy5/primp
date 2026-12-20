@@ -103,8 +103,10 @@ class DNSTimeoutError(DNSError, TimeoutError):
 class StatusError(PrimpError):
     """HTTP status error (4xx/5xx)."""
 
-    status_code: int
-    url: str | None
+    @property
+    def status_code(self) -> int | None: ...
+    @property
+    def url(self) -> str | None: ...
 
 class RedirectError(PrimpError):
     """Error during redirect handling."""
