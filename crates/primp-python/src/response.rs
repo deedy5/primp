@@ -10,7 +10,7 @@ use pyo3::{
 use tokio::sync::Mutex as TMutex;
 
 use crate::client_builder::IndexMapSSR;
-use crate::response_shared::{self, TextDecoder};
+use crate::response_shared::{self, BodyCapture, TextDecoder};
 
 /// An HTTP response, supporting buffered (body cached after first read) and
 /// streaming (consumed per read, iterable) modes.
@@ -22,14 +22,12 @@ pub struct Response {
     default_encoding: &'static str,
     _headers: Option<IndexMapSSR>,
     _cookies: Option<IndexMapSSR>,
+    captured: Arc<std::sync::Mutex<BodyCapture>>,
     #[pyo3(get)]
     url: String,
     #[pyo3(get)]
     status_code: u16,
     streaming: bool,
-    /// Set once the body is fully consumed (by any drain), so further calls
-    /// return `None` instead of re-polling the exhausted stream. Shared with
-    /// the iterators so new iterators also end quietly.
     exhausted: Arc<AtomicBool>,
 }
 
@@ -49,6 +47,7 @@ impl Response {
             default_encoding: encoding,
             _headers: Some(headers),
             _cookies: Some(cookies),
+            captured: Arc::default(),
             url,
             status_code,
             streaming: false,
@@ -71,6 +70,7 @@ impl Response {
             default_encoding: encoding,
             _headers: Some(headers),
             _cookies: Some(cookies),
+            captured: Arc::default(),
             url,
             status_code,
             streaming: true,
@@ -78,13 +78,16 @@ impl Response {
         }
     }
 
-    async fn next_chunk(&self) -> Result<Option<Vec<u8>>, PyErr> {
+    async fn next_chunk(&self) -> Result<Option<bytes::Bytes>, PyErr> {
         let resp = Arc::clone(&self.resp);
         let mut resp_guard = resp.lock().await;
         // `Response::chunk()` already skips empty HTTP/2 DATA frames.
-        response_shared::next_body_chunk(&mut resp_guard, &self.exhausted)
-            .await
-            .map(|chunk| chunk.map(|data| data.to_vec()))
+        response_shared::next_body_chunk(
+            &mut resp_guard,
+            (!self.streaming).then_some(self.captured.as_ref()),
+            &self.exhausted,
+        )
+        .await
     }
 }
 
@@ -92,10 +95,14 @@ impl Response {
 impl Response {
     #[getter]
     fn get_content<'rs>(&mut self, py: Python<'rs>) -> PyResult<Bound<'rs, PyBytes>> {
-        let content =
-            response_shared::get_content(&self.resp, &mut self._content, self.streaming, py)?;
-        self.exhausted.store(true, Ordering::Relaxed);
-        Ok(content)
+        response_shared::get_content(
+            &self.resp,
+            &mut self._content,
+            &self.captured,
+            &self.exhausted,
+            self.streaming,
+            py,
+        )
     }
 
     #[getter]
@@ -116,15 +123,15 @@ impl Response {
 
     #[getter]
     fn text<'rs>(&mut self, py: Python<'rs>) -> PyResult<Bound<'rs, PyString>> {
-        let text = response_shared::text(
+        response_shared::text(
             &self.resp,
             &mut self._content,
             &self.encoding,
+            &self.captured,
+            &self.exhausted,
             self.streaming,
             py,
-        )?;
-        self.exhausted.store(true, Ordering::Relaxed);
-        Ok(text)
+        )
     }
 
     fn json<'rs>(&mut self, py: Python<'rs>) -> PyResult<Bound<'rs, PyAny>> {
@@ -144,24 +151,38 @@ impl Response {
 
     #[getter]
     fn text_markdown(&mut self, py: Python<'_>) -> PyResult<String> {
-        let text =
-            response_shared::text_markdown(&self.resp, &mut self._content, self.streaming, py)?;
-        self.exhausted.store(true, Ordering::Relaxed);
-        Ok(text)
+        response_shared::text_markdown(
+            &self.resp,
+            &mut self._content,
+            &self.captured,
+            &self.exhausted,
+            self.streaming,
+            py,
+        )
     }
 
     #[getter]
     fn text_plain(&mut self, py: Python<'_>) -> PyResult<String> {
-        let text = response_shared::text_plain(&self.resp, &mut self._content, self.streaming, py)?;
-        self.exhausted.store(true, Ordering::Relaxed);
-        Ok(text)
+        response_shared::text_plain(
+            &self.resp,
+            &mut self._content,
+            &self.captured,
+            &self.exhausted,
+            self.streaming,
+            py,
+        )
     }
 
     #[getter]
     fn text_rich(&mut self, py: Python<'_>) -> PyResult<String> {
-        let text = response_shared::text_rich(&self.resp, &mut self._content, self.streaming, py)?;
-        self.exhausted.store(true, Ordering::Relaxed);
-        Ok(text)
+        response_shared::text_rich(
+            &self.resp,
+            &mut self._content,
+            &self.captured,
+            &self.exhausted,
+            self.streaming,
+            py,
+        )
     }
 
     fn raise_for_status(&self) -> PyResult<()> {
@@ -169,14 +190,7 @@ impl Response {
     }
 
     fn read<'rs>(&mut self, py: Python<'rs>) -> PyResult<Bound<'rs, PyBytes>> {
-        let content =
-            response_shared::get_content(&self.resp, &mut self._content, self.streaming, py)?;
-        // `get_content` drains the underlying stream; mark the response
-        // exhausted so a subsequent `next()` returns `None` instead of
-        // re-polling the exhausted core (which would surface
-        // `stream_exhausted` -> `PrimpError`).
-        self.exhausted.store(true, Ordering::Relaxed);
-        Ok(content)
+        self.get_content(py)
     }
 
     #[pyo3(signature = (chunk_size=None))]
@@ -187,6 +201,11 @@ impl Response {
             Arc::clone(&self.resp),
             chunk_size,
             Arc::clone(&self.exhausted),
+            if self.streaming {
+                None
+            } else {
+                Some(Arc::clone(&self.captured))
+            },
         ))
     }
 
@@ -194,19 +213,31 @@ impl Response {
     fn iter_text(&self, chunk_size: Option<usize>) -> PyResult<TextIterator> {
         let chunk_size = response_shared::parse_chunk_size(chunk_size)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let encoding = &self.encoding;
         Ok(TextIterator::new(
             Arc::clone(&self.resp),
-            &self.encoding,
+            encoding,
             chunk_size,
             Arc::clone(&self.exhausted),
+            if self.streaming {
+                None
+            } else {
+                Some(Arc::clone(&self.captured))
+            },
         ))
     }
 
     fn iter_lines(&self) -> PyResult<LinesIterator> {
+        let encoding = &self.encoding;
         Ok(LinesIterator::new(
             Arc::clone(&self.resp),
-            &self.encoding,
+            encoding,
             Arc::clone(&self.exhausted),
+            if self.streaming {
+                None
+            } else {
+                Some(Arc::clone(&self.captured))
+            },
         ))
     }
 
@@ -217,14 +248,8 @@ impl Response {
     }
 
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
-        let resp = Arc::clone(&self.resp);
         let runtime = crate::get_runtime(py)?;
-        py.detach(|| {
-            runtime.block_on(async {
-                let mut resp_guard = resp.lock().await;
-                resp_guard.take();
-            })
-        });
+        py.detach(|| runtime.block_on(response_shared::close_body(&self.resp, &self.captured)));
         Ok(())
     }
 
@@ -250,13 +275,9 @@ pub struct BytesIterator {
     resp: Arc<TMutex<Option<::primp::Response>>>,
     chunk_size: usize,
     buffer: Vec<u8>,
-    /// Shared with the Response: set when the stream ends, so a new
-    /// iterator created after this one finished also stops quietly.
     exhausted: Arc<AtomicBool>,
-    /// Set once the stream ends and the buffer is flushed, so repeated
-    /// `__next__` calls after the end raise `StopIteration` idempotently
-    /// without re-polling the exhausted `Response`.
     done: bool,
+    captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
 }
 
 impl BytesIterator {
@@ -264,20 +285,15 @@ impl BytesIterator {
         resp: Arc<TMutex<Option<::primp::Response>>>,
         chunk_size: usize,
         exhausted: Arc<AtomicBool>,
+        captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
     ) -> Self {
         BytesIterator {
             resp,
             chunk_size,
-            // Grow lazily; a 2 GiB eager reserve could abort.
-            // Catch unwinds before FFI.
             buffer: Vec::new(),
-            // An iterator created after the response was fully drained
-            // (content/read/text/json, or a previous iterator) must raise
-            // StopIteration on the first `__next__`, not re-poll the
-            // exhausted core (which would surface `stream_exhausted` ->
-            // `PrimpError`).
-            done: exhausted.load(Ordering::Relaxed),
+            done: false,
             exhausted,
+            captured,
         }
     }
 }
@@ -289,72 +305,35 @@ impl BytesIterator {
     }
 
     fn __next__<'rs>(&mut self, py: Python<'rs>) -> PyResult<Option<Bound<'rs, PyBytes>>> {
-        // A drain by another consumer since creation must stop us quietly, not re-poll.
-        if self.exhausted.load(Ordering::Relaxed) {
+        let exhausted = self.exhausted.load(Ordering::Relaxed);
+        if self.buffer.is_empty() && !self.done && !exhausted {
+            let runtime = crate::get_runtime(py)?;
+            self.buffer = py
+                .detach(|| {
+                    runtime.block_on(async {
+                        let mut resp = self.resp.lock().await;
+                        response_shared::next_body_chunk(
+                            &mut resp,
+                            self.captured.as_deref(),
+                            &self.exhausted,
+                        )
+                        .await
+                    })
+                })?
+                .map_or_else(Vec::new, |bytes| bytes.to_vec());
+        }
+        if self.buffer.is_empty() {
             self.done = true;
+            return Ok(None);
         }
-        if self.done {
-            if !self.buffer.is_empty() {
-                let result: Vec<u8> = std::mem::take(&mut self.buffer);
-                return Ok(Some(PyBytes::new(py, &result)));
-            }
-            return Err(pyo3::exceptions::PyStopIteration::new_err(
-                "Stream exhausted",
-            ));
-        }
-        if self.buffer.len() >= self.chunk_size {
-            let chunk: Vec<u8> = self.buffer.drain(..self.chunk_size).collect();
-            return Ok(Some(PyBytes::new(py, &chunk)));
-        }
-
-        let resp = Arc::clone(&self.resp);
-        let runtime = crate::get_runtime(py)?;
-        // `Response::chunk()` already skips empty HTTP/2 DATA frames.
-        let chunk: Option<Vec<u8>> = py.detach(|| {
-            runtime.block_on(async {
-                let mut resp_guard = resp.lock().await;
-                response_shared::next_body_chunk(&mut resp_guard, &self.exhausted)
-                    .await
-                    .map(|chunk| chunk.map(|data| data.to_vec()))
-            })
-        })?;
-
-        match chunk {
-            Some(data) => {
-                self.buffer.extend_from_slice(&data);
-                if self.buffer.len() >= self.chunk_size {
-                    let result: Vec<u8> = self.buffer.drain(..self.chunk_size).collect();
-                    Ok(Some(PyBytes::new(py, &result)))
-                } else if !self.buffer.is_empty() {
-                    let result: Vec<u8> = std::mem::take(&mut self.buffer);
-                    Ok(Some(PyBytes::new(py, &result)))
-                } else {
-                    // Empty DATA-like chunk: treat as end of stream. Use the
-                    // same guard as the EOF branch so a fresh iterator also
-                    // stops quietly instead of re-polling the stream.
-                    self.done = true;
-                    self.exhausted.store(true, Ordering::Relaxed);
-                    Err(pyo3::exceptions::PyStopIteration::new_err(
-                        "Stream exhausted",
-                    ))
-                }
-            }
-            None => {
-                // EOF: flush the partial buffer, then set the
-                // per-iterator guard AND the shared Response flag so any
-                // later iterator also stops quietly.
-                self.done = true;
-                self.exhausted.store(true, Ordering::Relaxed);
-                if !self.buffer.is_empty() {
-                    let result: Vec<u8> = std::mem::take(&mut self.buffer);
-                    Ok(Some(PyBytes::new(py, &result)))
-                } else {
-                    Err(pyo3::exceptions::PyStopIteration::new_err(
-                        "Stream exhausted",
-                    ))
-                }
-            }
-        }
+        let chunk: Vec<_> = if exhausted {
+            std::mem::take(&mut self.buffer)
+        } else {
+            self.buffer
+                .drain(..self.buffer.len().min(self.chunk_size))
+                .collect()
+        };
+        Ok(Some(PyBytes::new(py, &chunk)))
     }
 }
 
@@ -364,6 +343,7 @@ pub struct TextIterator {
     resp: Arc<TMutex<Option<::primp::Response>>>,
     decoder: TextDecoder,
     exhausted: Arc<AtomicBool>,
+    captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
 }
 
 impl TextIterator {
@@ -372,11 +352,13 @@ impl TextIterator {
         encoding: &str,
         chunk_size: usize,
         exhausted: Arc<AtomicBool>,
+        captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
     ) -> Self {
         TextIterator {
             resp,
             decoder: TextDecoder::new(encoding, Some(chunk_size)),
             exhausted,
+            captured,
         }
     }
 }
@@ -388,7 +370,13 @@ impl TextIterator {
     }
 
     fn __next__<'rs>(&mut self, py: Python<'rs>) -> PyResult<Option<Bound<'rs, PyString>>> {
-        next_decoded(&mut self.decoder, &self.resp, &self.exhausted, py)
+        next_decoded(
+            &mut self.decoder,
+            &self.resp,
+            self.captured.as_deref(),
+            &self.exhausted,
+            py,
+        )
     }
 }
 
@@ -398,6 +386,7 @@ pub struct LinesIterator {
     resp: Arc<TMutex<Option<::primp::Response>>>,
     decoder: TextDecoder,
     exhausted: Arc<AtomicBool>,
+    captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
 }
 
 impl LinesIterator {
@@ -405,11 +394,13 @@ impl LinesIterator {
         resp: Arc<TMutex<Option<::primp::Response>>>,
         encoding: &str,
         exhausted: Arc<AtomicBool>,
+        captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
     ) -> Self {
         LinesIterator {
             resp,
             decoder: TextDecoder::new(encoding, None),
             exhausted,
+            captured,
         }
     }
 }
@@ -421,13 +412,20 @@ impl LinesIterator {
     }
 
     fn __next__<'rs>(&mut self, py: Python<'rs>) -> PyResult<Option<Bound<'rs, PyString>>> {
-        next_decoded(&mut self.decoder, &self.resp, &self.exhausted, py)
+        next_decoded(
+            &mut self.decoder,
+            &self.resp,
+            self.captured.as_deref(),
+            &self.exhausted,
+            py,
+        )
     }
 }
 
 fn next_decoded<'py>(
     decoder: &mut TextDecoder,
     resp: &TMutex<Option<::primp::Response>>,
+    captured: Option<&std::sync::Mutex<BodyCapture>>,
     exhausted: &AtomicBool,
     py: Python<'py>,
 ) -> PyResult<Option<Bound<'py, PyString>>> {
@@ -447,7 +445,7 @@ fn next_decoded<'py>(
             py.detach(|| {
                 runtime.block_on(async {
                     let mut resp = resp.lock().await;
-                    response_shared::next_body_chunk(&mut resp, exhausted).await
+                    response_shared::next_body_chunk(&mut resp, captured, exhausted).await
                 })
             })?
         };
@@ -465,7 +463,7 @@ mod tests {
         use super::BytesIterator;
         let resp = std::sync::Arc::new(tokio::sync::Mutex::new(None::<::primp::Response>));
         let exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let it = BytesIterator::new(resp, 1 << 30, exhausted);
+        let it = BytesIterator::new(resp, 1 << 30, exhausted, None);
         assert!(it.buffer.is_empty());
     }
 
