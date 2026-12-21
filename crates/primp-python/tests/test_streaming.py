@@ -13,6 +13,7 @@ This module tests:
 
 import asyncio
 import json
+from urllib.parse import urlencode
 
 import pytest
 
@@ -673,6 +674,39 @@ class TestPostDrainIterators:
         assert [l async for l in response.aiter_lines()] == []
 
 
+@pytest.mark.parametrize("kind, expected", [
+    ("bytes", [b"caf\xe9\n", b"na\xefve", b" line", b"\n"]),
+    ("text", ["café\n", "naïve", " line", "\n"]),
+    ("lines", ["café", "naïve line"]),
+])
+@pytest.mark.parametrize("partial", [False, True])
+def test_sync_buffered_iterator_capture(test_server: str, kind: str, expected: list, partial: bool) -> None:
+    response = primp.Client().get(f"{test_server}/latin1")
+    args = () if kind == "lines" else (5,)
+    chunks = getattr(response, f"iter_{kind}")(*args)
+    assert [next(chunks)] == expected[:1]
+    if not partial:
+        assert list(chunks) == expected[1:]
+    assert response.content == b"caf\xe9\nna\xefve line\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind, expected", [
+    ("bytes", [b"caf\xe9\n", b"na\xefve", b" line", b"\n"]),
+    ("text", ["café\n", "naïve", " line", "\n"]),
+    ("lines", ["café", "naïve line"]),
+])
+@pytest.mark.parametrize("partial", [False, True])
+async def test_async_buffered_iterator_capture(test_server: str, kind: str, expected: list, partial: bool) -> None:
+    response = await primp.AsyncClient().get(f"{test_server}/latin1")
+    args = () if kind == "lines" else (5,)
+    chunks = getattr(response, f"aiter_{kind}")(*args)
+    assert [await anext(chunks)] == expected[:1]
+    if not partial:
+        assert [chunk async for chunk in chunks] == expected[1:]
+    assert await response.aread() == b"caf\xe9\nna\xefve line\n"
+
+
 class TestPreDrainIterators:
     """Iterators created BEFORE a drain must raise Stop* when used AFTER the
     drain by another consumer, never re-poll the exhausted core into a
@@ -812,6 +846,14 @@ class TestPreDrainIterators:
         assert await response.aread() == b"\xa9"
         assert [chunk async for chunk in chunks] == ["\ufffd"]
 
+    @pytest.mark.asyncio
+    async def test_read_ahead_stays_with_original_iterator(self, test_server: str) -> None:
+        response = await primp.AsyncClient().get(f"{test_server}/utf8-stream?text=abcdef&bpc=3")
+        first = response.aiter_bytes(chunk_size=2)
+        assert await anext(first) == b"ab"
+        assert b"".join([chunk async for chunk in response.aiter_bytes()]) == b"def"
+        assert await anext(first) == b"c"
+        assert await response.aread() == b"abcdef"
 
 
 class TestAsyncStreamingContextManager:
@@ -1315,3 +1357,119 @@ async def test_cancelled_named_poll_resumes_same_iterator(test_server: str, mode
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(anext(chunks), timeout=0.2)
     assert [chunk async for chunk in chunks] == expected
+
+
+@pytest.mark.parametrize("body", [b'{"count":2}', b'{"count":'])
+def test_sync_json_after_partial_iteration(test_server: str, body: bytes) -> None:
+    query = urlencode({"text": body, "bpc": 2, "delay": 0})
+    response = primp.Client().get(f"{test_server}/stream-delay?{query}")
+    assert next(response.iter_bytes(chunk_size=2)) == body[:2]
+    if body.endswith(b"}"):
+        assert response.json() == {"count": 2}
+    else:
+        with pytest.raises(primp.JSONDecodeError):
+            response.json()
+    assert response.content == body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [b'{"count":2}', b'{"count":'])
+async def test_async_json_after_partial_iteration(test_server: str, body: bytes) -> None:
+    query = urlencode({"text": body, "bpc": 2, "delay": 0})
+    response = await primp.AsyncClient().get(f"{test_server}/stream-delay?{query}")
+    assert await anext(response.aiter_bytes(chunk_size=2)) == body[:2]
+    if body.endswith(b"}"):
+        assert response.json() == {"count": 2}
+    else:
+        with pytest.raises(primp.JSONDecodeError):
+            response.json()
+    assert response.content == body
+
+
+def test_sync_direct_live_eof_stays_at_eof(test_server: str) -> None:
+    response = primp.Client().get(f"{test_server}/latin1")
+    received = bytearray()
+    while (chunk := response.next()) is not None:
+        received.extend(chunk)
+    assert received == b"caf\xe9\nna\xefve line\n"
+    assert response.next() is None
+    assert response.content == received
+    assert response.next() is None
+    assert list(response.iter_bytes()) == []
+
+
+def test_sync_direct_reader_does_not_restart_after_drain(test_server: str) -> None:
+    response = primp.Client().get(f"{test_server}/stream-delay?text=abcdef")
+    assert response.next() == b"ab"
+    assert response.read() == b"abcdef"
+    assert response.next() is None
+    assert list(response.iter_bytes()) == []
+
+
+@pytest.mark.asyncio
+async def test_async_direct_reader_does_not_restart_after_drain(test_server: str) -> None:
+    response = await primp.AsyncClient().get(f"{test_server}/stream-delay?text=abcdef")
+    assert await response.anext() == b"ab"
+    assert await response.aread() == b"abcdef"
+    assert await response.anext() is None
+    assert [chunk async for chunk in response.aiter_bytes()] == []
+
+
+@pytest.mark.asyncio
+async def test_async_direct_live_eof_stays_at_eof(test_server: str) -> None:
+    response = await primp.AsyncClient().get(f"{test_server}/latin1")
+    received = bytearray()
+    while (chunk := await response.anext()) is not None:
+        received.extend(chunk)
+    assert received == b"caf\xe9\nna\xefve line\n"
+    assert await response.anext() is None
+    assert response.content == received
+    assert await response.anext() is None
+    assert [chunk async for chunk in response.aiter_bytes()] == []
+
+
+def test_sync_content_after_empty_live_eof(test_server: str) -> None:
+    response = primp.Client().head(f"{test_server}/get")
+    assert response.next() is None
+    assert response.content == b""
+
+
+@pytest.mark.asyncio
+async def test_async_content_after_empty_live_eof(test_server: str) -> None:
+    response = await primp.AsyncClient().head(f"{test_server}/get")
+    assert await response.anext() is None
+    assert response.content == b""
+
+
+@pytest.mark.parametrize("kind", ["bytes", "text", "lines"])
+def test_sync_content_after_empty_iterator(test_server: str, kind: str) -> None:
+    response = primp.Client().head(f"{test_server}/get")
+    assert list(getattr(response, f"iter_{kind}")()) == []
+    assert response.content == b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["bytes", "text", "lines"])
+async def test_async_content_after_empty_iterator(test_server: str, kind: str) -> None:
+    response = await primp.AsyncClient().head(f"{test_server}/get")
+    assert [chunk async for chunk in getattr(response, f"aiter_{kind}")()] == []
+    assert response.content == b""
+
+
+def test_sync_next_after_partial_close_does_not_cache_prefix(test_server: str) -> None:
+    response = primp.Client().get(f"{test_server}/stream-delay?text=abcdef&bpc=2&delay=0.3")
+    assert response.next() == b"ab"
+    response.close()
+    assert response.next() is None
+    with pytest.raises(primp.BodyError):
+        _ = response.content
+
+
+@pytest.mark.asyncio
+async def test_async_next_after_partial_close_does_not_cache_prefix(test_server: str) -> None:
+    response = await primp.AsyncClient().get(f"{test_server}/stream-delay?text=abcdef&bpc=2&delay=0.3")
+    assert await response.anext() == b"ab"
+    await response.aclose()
+    assert await response.anext() is None
+    with pytest.raises(primp.BodyError):
+        _ = response.content

@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::{Buf, Bytes};
 use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
@@ -13,35 +14,78 @@ use crate::client_builder::IndexMapSSR;
 use crate::error::{BodyError, DecodeError, PrimpErrorEnum, primp_body_error_to_pyerr};
 use crate::traits::HeadersTraits;
 
-/// Poll under the response lock; only a clean read may record EOF.
+#[derive(Default)]
+pub(crate) struct BodyCapture {
+    partial: Vec<u8>,
+    completed: Option<Bytes>,
+}
+
+pub(crate) fn completed_body(capture: &Mutex<BodyCapture>) -> Option<Bytes> {
+    capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .completed
+        .clone()
+}
+
+pub(crate) async fn close_body(
+    resp: &TMutex<Option<::primp::Response>>,
+    captured: &Mutex<BodyCapture>,
+) {
+    let mut response = resp.lock().await;
+    response.take();
+    clear_partial(captured);
+}
+
+fn clear_partial(captured: &Mutex<BodyCapture>) {
+    captured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .partial = Vec::new();
+}
+
+/// Poll and capture under the caller's response lock. A removed response is not EOF.
 pub(crate) async fn next_body_chunk(
     response: &mut Option<::primp::Response>,
-    exhausted: &std::sync::atomic::AtomicBool,
+    captured: Option<&Mutex<BodyCapture>>,
+    exhausted: &AtomicBool,
 ) -> PyResult<Option<Bytes>> {
-    use std::sync::atomic::Ordering;
-
     let Some(response) = response.as_mut() else {
         return Ok(None);
     };
     if exhausted.load(Ordering::Acquire) {
         return Ok(None);
     }
-    let chunk = response.chunk().await.map_err(primp_body_error_to_pyerr)?;
-    if chunk.is_none() {
-        exhausted.store(true, Ordering::Release);
-    }
+    let chunk = match response.chunk().await {
+        Ok(chunk) => chunk,
+        Err(error) => {
+            if let Some(captured) = captured {
+                clear_partial(captured);
+            }
+            return Err(primp_body_error_to_pyerr(error));
+        }
+    };
+    capture_chunk(captured, exhausted, chunk.as_deref());
     Ok(chunk)
 }
 
-/// Collect body bytes from a response using a pre-allocated buffer.
-pub async fn collect_body_bytes(resp: &mut ::primp::Response) -> Result<Bytes, PyErr> {
-    let mut buf = Vec::with_capacity(8 * 1024);
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
-            Ok(None) => break Ok(Bytes::from(buf)),
-            Err(e) => return Err(primp_body_error_to_pyerr(e)),
+fn capture_chunk(
+    captured: Option<&Mutex<BodyCapture>>,
+    exhausted: &AtomicBool,
+    chunk: Option<&[u8]>,
+) {
+    if let Some(captured) = captured {
+        let mut captured = captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(chunk) = chunk {
+            captured.partial.extend_from_slice(chunk);
+        } else {
+            captured.completed = Some(Bytes::from(std::mem::take(&mut captured.partial)));
         }
+    }
+    if chunk.is_none() {
+        exhausted.store(true, Ordering::Release);
     }
 }
 
@@ -181,7 +225,6 @@ impl TextDecoder {
     }
 
     fn decode_next_block(&mut self) {
-        // Both replay and live input use the same bounded scratch space.
         let mut out = [0; 8192];
         self.decode(&mut out, false);
     }
@@ -247,29 +290,65 @@ pub fn raise_for_status(status_code: u16, url: &str) -> PyResult<()> {
 }
 
 /// Read response body bytes, blocking on the Tokio runtime.
-pub fn read_body_bytes<'py>(
+fn read_body_bytes<'py>(
     resp: &Arc<TMutex<Option<::primp::Response>>>,
+    captured: &Mutex<BodyCapture>,
+    streaming: bool,
+    exhausted: &AtomicBool,
     py: Python<'py>,
 ) -> PyResult<Bytes> {
-    let r = Arc::clone(resp);
     let runtime = crate::get_runtime(py)?;
-    py.detach(|| {
-        runtime.block_on(async {
-            let mut guard = r.lock().await;
-            match guard.as_mut() {
-                Some(r) => collect_body_bytes(r).await,
-                None => Err(BodyError::new_err(
-                    "Response body already consumed or moved",
-                )),
+    py.detach(|| runtime.block_on(drain_body(resp, captured, streaming, exhausted)))
+}
+
+pub(crate) async fn drain_body(
+    resp: &TMutex<Option<::primp::Response>>,
+    captured: &Mutex<BodyCapture>,
+    streaming: bool,
+    exhausted: &AtomicBool,
+) -> PyResult<Bytes> {
+    let mut response = resp.lock().await;
+    if exhausted.load(Ordering::Acquire) {
+        return if streaming {
+            Err(body_unavailable())
+        } else {
+            completed_body(captured).ok_or_else(body_unavailable)
+        };
+    }
+    let body = response.as_mut().ok_or_else(body_unavailable)?;
+    if streaming {
+        let mut bytes = Vec::new();
+        loop {
+            match body.chunk().await.map_err(primp_body_error_to_pyerr)? {
+                Some(chunk) => bytes.extend_from_slice(&chunk),
+                None => {
+                    exhausted.store(true, Ordering::Release);
+                    return Ok(bytes.into());
+                }
             }
-        })
-    })
+        }
+    }
+    loop {
+        if next_body_chunk(&mut response, Some(captured), exhausted)
+            .await?
+            .is_none()
+        {
+            break;
+        }
+    }
+    completed_body(captured).ok_or_else(body_unavailable)
+}
+
+fn body_unavailable() -> PyErr {
+    BodyError::new_err("Response body already consumed or moved")
 }
 
 /// Get response content as bytes, using cache for non-streaming.
 pub fn get_content<'py>(
     resp: &Arc<TMutex<Option<::primp::Response>>>,
     content_cache: &mut Option<Py<PyBytes>>,
+    captured: &Mutex<BodyCapture>,
+    exhausted: &AtomicBool,
     streaming: bool,
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyBytes>> {
@@ -278,8 +357,7 @@ pub fn get_content<'py>(
             return Ok(content.clone_ref(py).into_bound(py));
         }
     }
-
-    let bytes: Bytes = read_body_bytes(resp, py)?;
+    let bytes = read_body_bytes(resp, captured, streaming, exhausted, py)?;
     let content = PyBytes::new(py, &bytes);
 
     if !streaming {
@@ -293,10 +371,12 @@ pub fn text<'py>(
     resp: &Arc<TMutex<Option<::primp::Response>>>,
     content_cache: &mut Option<Py<PyBytes>>,
     encoding_label: &str,
+    drained: &Mutex<BodyCapture>,
+    exhausted: &AtomicBool,
     streaming: bool,
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyString>> {
-    let content = get_content(resp, content_cache, streaming, py)?;
+    let content = get_content(resp, content_cache, drained, exhausted, streaming, py)?;
     let raw_bytes = content.as_bytes();
     let encoding = Encoding::for_label(encoding_label.as_bytes()).unwrap_or(UTF_8);
     let (text, _, _) = encoding.decode(raw_bytes);
@@ -393,10 +473,12 @@ pub fn get_cookies<'py>(
 pub fn text_markdown<'py>(
     resp: &Arc<TMutex<Option<::primp::Response>>>,
     content_cache: &mut Option<Py<PyBytes>>,
+    drained: &Mutex<BodyCapture>,
+    exhausted: &AtomicBool,
     streaming: bool,
     py: Python<'py>,
 ) -> PyResult<String> {
-    let content = get_content(resp, content_cache, streaming, py)?;
+    let content = get_content(resp, content_cache, drained, exhausted, streaming, py)?;
     let raw_bytes = content.as_bytes();
     let text = py.detach(|| {
         html2text::from_read(raw_bytes, 100)
@@ -409,11 +491,13 @@ pub fn text_markdown<'py>(
 pub fn text_plain<'py>(
     resp: &Arc<TMutex<Option<::primp::Response>>>,
     content_cache: &mut Option<Py<PyBytes>>,
+    drained: &Mutex<BodyCapture>,
+    exhausted: &AtomicBool,
     streaming: bool,
     py: Python<'py>,
 ) -> PyResult<String> {
     use html2text::{from_read_with_decorator, render::TrivialDecorator};
-    let content = get_content(resp, content_cache, streaming, py)?;
+    let content = get_content(resp, content_cache, drained, exhausted, streaming, py)?;
     let raw_bytes = content.as_bytes();
     let text = py.detach(|| {
         from_read_with_decorator(raw_bytes, 100, TrivialDecorator::new())
@@ -426,11 +510,13 @@ pub fn text_plain<'py>(
 pub fn text_rich<'py>(
     resp: &Arc<TMutex<Option<::primp::Response>>>,
     content_cache: &mut Option<Py<PyBytes>>,
+    drained: &Mutex<BodyCapture>,
+    exhausted: &AtomicBool,
     streaming: bool,
     py: Python<'py>,
 ) -> PyResult<String> {
     use html2text::{from_read_with_decorator, render::RichDecorator};
-    let content = get_content(resp, content_cache, streaming, py)?;
+    let content = get_content(resp, content_cache, drained, exhausted, streaming, py)?;
     let raw_bytes = content.as_bytes();
     let text = py.detach(|| {
         from_read_with_decorator(raw_bytes, 100, RichDecorator::new())
@@ -540,6 +626,125 @@ mod tests {
         assert_eq!(status_reason(500), "Internal Server Error");
         assert_eq!(status_reason(599), "Error");
         assert_eq!(status_reason(600), "Unknown Error");
+    }
+
+    #[test]
+    fn body_capture_completes_only_at_eof() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::{BodyCapture, capture_chunk, completed_body};
+
+        let capture = Mutex::new(BodyCapture::default());
+        let exhausted = AtomicBool::new(false);
+        capture_chunk(Some(&capture), &exhausted, Some(b"ab"));
+        assert_eq!(completed_body(&capture), None);
+        assert!(!exhausted.load(Ordering::Acquire));
+        capture_chunk(Some(&capture), &exhausted, Some(b"cd"));
+        capture_chunk(Some(&capture), &exhausted, None);
+        assert_eq!(completed_body(&capture).as_deref(), Some(&b"abcd"[..]));
+        assert!(exhausted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn decoded_text_takes_chars_lines_and_rest() {
+        use super::DecodedText;
+
+        let mut text = DecodedText::default();
+        text.push_str("h\u{e9}llo\r\nworld");
+        assert_eq!(text.take_chars(2), "h\u{e9}");
+        assert_eq!(text.take_line().as_deref(), Some("llo"));
+        assert_eq!(text.take_rest(), "world");
+    }
+
+    #[tokio::test]
+    async fn next_body_chunk_captures_until_clean_eof() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::{BodyCapture, completed_body, next_body_chunk};
+
+        let mut response = Some(::primp::Response::from(http::Response::new(
+            "hello".to_string(),
+        )));
+        let capture = Mutex::new(BodyCapture::default());
+        let exhausted = AtomicBool::new(false);
+        assert_eq!(
+            next_body_chunk(&mut response, Some(&capture), &exhausted)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert_eq!(
+            next_body_chunk(&mut response, Some(&capture), &exhausted)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(exhausted.load(Ordering::Acquire));
+        assert_eq!(completed_body(&capture).as_deref(), Some(&b"hello"[..]));
+        assert_eq!(
+            next_body_chunk(&mut response, Some(&capture), &exhausted)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn close_body_releases_incomplete_capture() {
+        use super::{BodyCapture, close_body, completed_body, next_body_chunk};
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Mutex as TMutex;
+
+        let response = TMutex::new(Some(::primp::Response::from(http::Response::new(
+            "prefix".to_string(),
+        ))));
+        let captured = Mutex::new(BodyCapture::default());
+        let exhausted = AtomicBool::new(false);
+        {
+            let mut body = response.lock().await;
+            next_body_chunk(&mut body, Some(&captured), &exhausted)
+                .await
+                .unwrap();
+        }
+        assert_eq!(captured.lock().unwrap().partial, b"prefix");
+        close_body(&response, &captured).await;
+        assert!(response.lock().await.is_none());
+        assert_eq!(captured.lock().unwrap().partial.capacity(), 0);
+        assert!(completed_body(&captured).is_none());
+    }
+
+    #[tokio::test]
+    async fn drain_body_caches_buffered_body() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+
+        use tokio::sync::Mutex as TMutex;
+
+        use super::{BodyCapture, drain_body};
+
+        let response = TMutex::new(Some(::primp::Response::from(http::Response::new(
+            "hello".to_string(),
+        ))));
+        let captured = Mutex::new(BodyCapture::default());
+        let exhausted = AtomicBool::new(false);
+        assert_eq!(
+            drain_body(&response, &captured, false, &exhausted)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"hello"
+        );
+        assert_eq!(
+            drain_body(&response, &captured, false, &exhausted)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"hello"
+        );
     }
 
     #[test]
