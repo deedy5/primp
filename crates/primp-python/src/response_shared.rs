@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use bytes::{Buf, Bytes};
 use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
@@ -16,8 +16,19 @@ use crate::traits::HeadersTraits;
 
 #[derive(Default)]
 pub(crate) struct BodyCapture {
+    streaming: bool,
     partial: Vec<u8>,
     completed: Option<Bytes>,
+    streaming_delivery: Weak<()>,
+}
+
+impl BodyCapture {
+    pub(crate) fn new(streaming: bool) -> Self {
+        Self {
+            streaming,
+            ..Self::default()
+        }
+    }
 }
 
 pub(crate) fn completed_body(capture: &Mutex<BodyCapture>) -> Option<Bytes> {
@@ -34,7 +45,13 @@ pub(crate) async fn close_body(
 ) {
     let mut response = resp.lock().await;
     response.take();
-    clear_partial(captured);
+    let mut state = captured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.partial = Vec::new();
+    if state.streaming {
+        state.completed = None;
+    }
 }
 
 fn clear_partial(captured: &Mutex<BodyCapture>) {
@@ -47,7 +64,7 @@ fn clear_partial(captured: &Mutex<BodyCapture>) {
 /// Poll and capture under the caller's response lock. A removed response is not EOF.
 pub(crate) async fn next_body_chunk(
     response: &mut Option<::primp::Response>,
-    captured: Option<&Mutex<BodyCapture>>,
+    captured: &Mutex<BodyCapture>,
     exhausted: &AtomicBool,
 ) -> PyResult<Option<Bytes>> {
     let Some(response) = response.as_mut() else {
@@ -56,32 +73,40 @@ pub(crate) async fn next_body_chunk(
     if exhausted.load(Ordering::Acquire) {
         return Ok(None);
     }
-    let chunk = match response.chunk().await {
-        Ok(chunk) => chunk,
-        Err(error) => {
-            if let Some(captured) = captured {
-                clear_partial(captured);
-            }
-            return Err(primp_body_error_to_pyerr(error));
+    {
+        let state = captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.streaming && !state.partial.is_empty() {
+            return Err(BodyError::new_err(
+                "Resume the interrupted body drain or close the response",
+            ));
         }
-    };
+    }
+    let chunk = poll_body_chunk(response, captured).await?;
     capture_chunk(captured, exhausted, chunk.as_deref());
     Ok(chunk)
 }
 
-fn capture_chunk(
-    captured: Option<&Mutex<BodyCapture>>,
-    exhausted: &AtomicBool,
-    chunk: Option<&[u8]>,
-) {
-    if let Some(captured) = captured {
-        let mut captured = captured
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+async fn poll_body_chunk(
+    response: &mut ::primp::Response,
+    captured: &Mutex<BodyCapture>,
+) -> PyResult<Option<Bytes>> {
+    response.chunk().await.map_err(|error| {
+        clear_partial(captured);
+        primp_body_error_to_pyerr(error)
+    })
+}
+
+fn capture_chunk(captured: &Mutex<BodyCapture>, exhausted: &AtomicBool, chunk: Option<&[u8]>) {
+    let mut state = captured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !state.streaming {
         if let Some(chunk) = chunk {
-            captured.partial.extend_from_slice(chunk);
+            state.partial.extend_from_slice(chunk);
         } else {
-            captured.completed = Some(Bytes::from(std::mem::take(&mut captured.partial)));
+            state.completed = Some(Bytes::from(std::mem::take(&mut state.partial)));
         }
     }
     if chunk.is_none() {
@@ -307,29 +332,16 @@ pub(crate) async fn drain_body(
     streaming: bool,
     exhausted: &AtomicBool,
 ) -> PyResult<Bytes> {
+    if streaming {
+        let mut state = prepare_streaming_drain(resp, captured, exhausted).await?;
+        return state.completed.take().ok_or_else(body_unavailable);
+    }
     let mut response = resp.lock().await;
     if exhausted.load(Ordering::Acquire) {
-        return if streaming {
-            Err(body_unavailable())
-        } else {
-            completed_body(captured).ok_or_else(body_unavailable)
-        };
-    }
-    let body = response.as_mut().ok_or_else(body_unavailable)?;
-    if streaming {
-        let mut bytes = Vec::new();
-        loop {
-            match body.chunk().await.map_err(primp_body_error_to_pyerr)? {
-                Some(chunk) => bytes.extend_from_slice(&chunk),
-                None => {
-                    exhausted.store(true, Ordering::Release);
-                    return Ok(bytes.into());
-                }
-            }
-        }
+        return completed_body(captured).ok_or_else(body_unavailable);
     }
     loop {
-        if next_body_chunk(&mut response, Some(captured), exhausted)
+        if next_body_chunk(&mut response, captured, exhausted)
             .await?
             .is_none()
         {
@@ -337,6 +349,65 @@ pub(crate) async fn drain_body(
         }
     }
     completed_body(captured).ok_or_else(body_unavailable)
+}
+
+/// Reserve the completed bytes while Python is waiting to deliver them.
+/// Only the Python continuation keeps the reservation alive.
+pub(crate) async fn reserve_streaming_drain(
+    resp: &TMutex<Option<::primp::Response>>,
+    captured: &Mutex<BodyCapture>,
+    exhausted: &AtomicBool,
+    delivery: Weak<()>,
+) -> PyResult<()> {
+    let mut state = prepare_streaming_drain(resp, captured, exhausted).await?;
+    state.streaming_delivery = delivery;
+    Ok(())
+}
+
+async fn prepare_streaming_drain<'a>(
+    resp: &TMutex<Option<::primp::Response>>,
+    captured: &'a Mutex<BodyCapture>,
+    exhausted: &AtomicBool,
+) -> PyResult<MutexGuard<'a, BodyCapture>> {
+    let mut response = resp.lock().await;
+    let body = response.as_mut().ok_or_else(body_unavailable)?;
+    if exhausted.load(Ordering::Acquire) {
+        let state = captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.completed.is_some() && state.streaming_delivery.strong_count() == 0 {
+            return Ok(state);
+        }
+        return Err(body_unavailable());
+    }
+    loop {
+        let chunk = poll_body_chunk(body, captured).await?;
+        let mut state = captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match chunk {
+            Some(chunk) => state.partial.extend_from_slice(&chunk),
+            None => {
+                state.completed = Some(std::mem::take(&mut state.partial).into());
+                exhausted.store(true, Ordering::Release);
+                return Ok(state);
+            }
+        }
+    }
+}
+
+pub(crate) fn take_streaming_drain(
+    captured: &Mutex<BodyCapture>,
+    delivery: &Arc<()>,
+) -> PyResult<Bytes> {
+    let mut state = captured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.streaming_delivery.as_ptr() != Arc::as_ptr(delivery) {
+        return Err(body_unavailable());
+    }
+    state.streaming_delivery = Weak::new();
+    state.completed.take().ok_or_else(body_unavailable)
 }
 
 fn body_unavailable() -> PyErr {
@@ -637,11 +708,11 @@ mod tests {
 
         let capture = Mutex::new(BodyCapture::default());
         let exhausted = AtomicBool::new(false);
-        capture_chunk(Some(&capture), &exhausted, Some(b"ab"));
+        capture_chunk(&capture, &exhausted, Some(b"ab"));
         assert_eq!(completed_body(&capture), None);
         assert!(!exhausted.load(Ordering::Acquire));
-        capture_chunk(Some(&capture), &exhausted, Some(b"cd"));
-        capture_chunk(Some(&capture), &exhausted, None);
+        capture_chunk(&capture, &exhausted, Some(b"cd"));
+        capture_chunk(&capture, &exhausted, None);
         assert_eq!(completed_body(&capture).as_deref(), Some(&b"abcd"[..]));
         assert!(exhausted.load(Ordering::Acquire));
     }
@@ -670,14 +741,14 @@ mod tests {
         let capture = Mutex::new(BodyCapture::default());
         let exhausted = AtomicBool::new(false);
         assert_eq!(
-            next_body_chunk(&mut response, Some(&capture), &exhausted)
+            next_body_chunk(&mut response, &capture, &exhausted)
                 .await
                 .unwrap()
                 .as_deref(),
             Some(&b"hello"[..])
         );
         assert_eq!(
-            next_body_chunk(&mut response, Some(&capture), &exhausted)
+            next_body_chunk(&mut response, &capture, &exhausted)
                 .await
                 .unwrap(),
             None
@@ -685,7 +756,7 @@ mod tests {
         assert!(exhausted.load(Ordering::Acquire));
         assert_eq!(completed_body(&capture).as_deref(), Some(&b"hello"[..]));
         assert_eq!(
-            next_body_chunk(&mut response, Some(&capture), &exhausted)
+            next_body_chunk(&mut response, &capture, &exhausted)
                 .await
                 .unwrap(),
             None
@@ -706,7 +777,7 @@ mod tests {
         let exhausted = AtomicBool::new(false);
         {
             let mut body = response.lock().await;
-            next_body_chunk(&mut body, Some(&captured), &exhausted)
+            next_body_chunk(&mut body, &captured, &exhausted)
                 .await
                 .unwrap();
         }

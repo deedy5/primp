@@ -47,7 +47,7 @@ impl Response {
             default_encoding: encoding,
             _headers: Some(headers),
             _cookies: Some(cookies),
-            captured: Arc::default(),
+            captured: Arc::new(std::sync::Mutex::new(BodyCapture::new(false))),
             url,
             status_code,
             streaming: false,
@@ -70,7 +70,7 @@ impl Response {
             default_encoding: encoding,
             _headers: Some(headers),
             _cookies: Some(cookies),
-            captured: Arc::default(),
+            captured: Arc::new(std::sync::Mutex::new(BodyCapture::new(true))),
             url,
             status_code,
             streaming: true,
@@ -82,12 +82,7 @@ impl Response {
         let resp = Arc::clone(&self.resp);
         let mut resp_guard = resp.lock().await;
         // `Response::chunk()` already skips empty HTTP/2 DATA frames.
-        response_shared::next_body_chunk(
-            &mut resp_guard,
-            (!self.streaming).then_some(self.captured.as_ref()),
-            &self.exhausted,
-        )
-        .await
+        response_shared::next_body_chunk(&mut resp_guard, &self.captured, &self.exhausted).await
     }
 }
 
@@ -201,11 +196,7 @@ impl Response {
             Arc::clone(&self.resp),
             chunk_size,
             Arc::clone(&self.exhausted),
-            if self.streaming {
-                None
-            } else {
-                Some(Arc::clone(&self.captured))
-            },
+            Arc::clone(&self.captured),
         ))
     }
 
@@ -219,11 +210,7 @@ impl Response {
             encoding,
             chunk_size,
             Arc::clone(&self.exhausted),
-            if self.streaming {
-                None
-            } else {
-                Some(Arc::clone(&self.captured))
-            },
+            Arc::clone(&self.captured),
         ))
     }
 
@@ -233,11 +220,7 @@ impl Response {
             Arc::clone(&self.resp),
             encoding,
             Arc::clone(&self.exhausted),
-            if self.streaming {
-                None
-            } else {
-                Some(Arc::clone(&self.captured))
-            },
+            Arc::clone(&self.captured),
         ))
     }
 
@@ -277,7 +260,7 @@ pub struct BytesIterator {
     buffer: Vec<u8>,
     exhausted: Arc<AtomicBool>,
     done: bool,
-    captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+    captured: Arc<std::sync::Mutex<BodyCapture>>,
 }
 
 impl BytesIterator {
@@ -285,7 +268,7 @@ impl BytesIterator {
         resp: Arc<TMutex<Option<::primp::Response>>>,
         chunk_size: usize,
         exhausted: Arc<AtomicBool>,
-        captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+        captured: Arc<std::sync::Mutex<BodyCapture>>,
     ) -> Self {
         BytesIterator {
             resp,
@@ -312,12 +295,8 @@ impl BytesIterator {
                 .detach(|| {
                     runtime.block_on(async {
                         let mut resp = self.resp.lock().await;
-                        response_shared::next_body_chunk(
-                            &mut resp,
-                            self.captured.as_deref(),
-                            &self.exhausted,
-                        )
-                        .await
+                        response_shared::next_body_chunk(&mut resp, &self.captured, &self.exhausted)
+                            .await
                     })
                 })?
                 .map_or_else(Vec::new, |bytes| bytes.to_vec());
@@ -343,7 +322,7 @@ pub struct TextIterator {
     resp: Arc<TMutex<Option<::primp::Response>>>,
     decoder: TextDecoder,
     exhausted: Arc<AtomicBool>,
-    captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+    captured: Arc<std::sync::Mutex<BodyCapture>>,
 }
 
 impl TextIterator {
@@ -352,7 +331,7 @@ impl TextIterator {
         encoding: &str,
         chunk_size: usize,
         exhausted: Arc<AtomicBool>,
-        captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+        captured: Arc<std::sync::Mutex<BodyCapture>>,
     ) -> Self {
         TextIterator {
             resp,
@@ -373,7 +352,7 @@ impl TextIterator {
         next_decoded(
             &mut self.decoder,
             &self.resp,
-            self.captured.as_deref(),
+            &self.captured,
             &self.exhausted,
             py,
         )
@@ -386,7 +365,7 @@ pub struct LinesIterator {
     resp: Arc<TMutex<Option<::primp::Response>>>,
     decoder: TextDecoder,
     exhausted: Arc<AtomicBool>,
-    captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+    captured: Arc<std::sync::Mutex<BodyCapture>>,
 }
 
 impl LinesIterator {
@@ -394,7 +373,7 @@ impl LinesIterator {
         resp: Arc<TMutex<Option<::primp::Response>>>,
         encoding: &str,
         exhausted: Arc<AtomicBool>,
-        captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+        captured: Arc<std::sync::Mutex<BodyCapture>>,
     ) -> Self {
         LinesIterator {
             resp,
@@ -415,7 +394,7 @@ impl LinesIterator {
         next_decoded(
             &mut self.decoder,
             &self.resp,
-            self.captured.as_deref(),
+            &self.captured,
             &self.exhausted,
             py,
         )
@@ -425,7 +404,7 @@ impl LinesIterator {
 fn next_decoded<'py>(
     decoder: &mut TextDecoder,
     resp: &TMutex<Option<::primp::Response>>,
-    captured: Option<&std::sync::Mutex<BodyCapture>>,
+    captured: &std::sync::Mutex<BodyCapture>,
     exhausted: &AtomicBool,
     py: Python<'py>,
 ) -> PyResult<Option<Bound<'py, PyString>>> {
@@ -463,7 +442,7 @@ mod tests {
         use super::BytesIterator;
         let resp = std::sync::Arc::new(tokio::sync::Mutex::new(None::<::primp::Response>));
         let exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let it = BytesIterator::new(resp, 1 << 30, exhausted, None);
+        let it = BytesIterator::new(resp, 1 << 30, exhausted, std::sync::Arc::default());
         assert!(it.buffer.is_empty());
     }
 
