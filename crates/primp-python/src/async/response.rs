@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyo3::{
@@ -13,6 +13,20 @@ use crate::r#async::bridge::BridgeTaskError;
 use crate::client_builder::IndexMapSSR;
 use crate::response_shared::{self, BodyCapture, TextDecoder};
 use crate::traits::HeadersTraits;
+
+#[pyclass]
+struct FinishStreamingDrain {
+    captured: Arc<Mutex<BodyCapture>>,
+    delivery: Arc<()>,
+}
+
+#[pymethods]
+impl FinishStreamingDrain {
+    fn __call__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let body = response_shared::take_streaming_drain(&self.captured, &self.delivery)?;
+        Ok(PyBytes::new(py, &body))
+    }
+}
 
 /// An async HTTP response, supporting buffered and streaming modes.
 #[pyclass]
@@ -45,7 +59,7 @@ impl AsyncResponse {
         AsyncResponse {
             resp: Arc::new(TMutex::new(Some(resp))),
             _content: None,
-            _drained: Arc::default(),
+            _drained: Arc::new(std::sync::Mutex::new(BodyCapture::new(false))),
             encoding: Cow::Borrowed(encoding),
             default_encoding: encoding,
             _headers: Some(headers),
@@ -68,7 +82,7 @@ impl AsyncResponse {
         AsyncResponse {
             resp: Arc::new(TMutex::new(Some(resp))),
             _content: None,
-            _drained: Arc::default(),
+            _drained: Arc::new(std::sync::Mutex::new(BodyCapture::new(true))),
             encoding: Cow::Borrowed(encoding),
             default_encoding: encoding,
             _headers: Some(headers),
@@ -187,13 +201,37 @@ impl AsyncResponse {
 
     /// Read remaining content into memory (async)
     fn aread<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        use crate::r#async::bridge::future_into_coroutine;
+        use crate::r#async::bridge::{future_into_coroutine, future_into_coroutine_with_finish};
         let resp = Arc::clone(&self.resp);
         let exhausted = Arc::clone(&self.exhausted);
         let drained = Arc::clone(&self._drained);
-        let streaming = self.streaming;
+        if self.streaming {
+            let delivery = Arc::new(());
+            let reservation = Arc::downgrade(&delivery);
+            let finish = Py::new(
+                py,
+                FinishStreamingDrain {
+                    captured: Arc::clone(&drained),
+                    delivery,
+                },
+            )?
+            .into_any();
+            return future_into_coroutine_with_finish(
+                py,
+                async move {
+                    response_shared::reserve_streaming_drain(
+                        &resp,
+                        &drained,
+                        &exhausted,
+                        reservation,
+                    )
+                    .await
+                },
+                Some(finish),
+            );
+        }
         future_into_coroutine(py, async move {
-            response_shared::drain_body(&resp, drained.as_ref(), streaming, &exhausted)
+            response_shared::drain_body(&resp, &drained, false, &exhausted)
                 .await
                 .map(|bytes| bytes.to_vec())
         })
@@ -208,11 +246,7 @@ impl AsyncResponse {
             resp,
             chunk_size,
             Arc::clone(&self.exhausted),
-            if self.streaming {
-                None
-            } else {
-                Some(Arc::clone(&self._drained))
-            },
+            Arc::clone(&self._drained),
         ))
     }
 
@@ -227,11 +261,7 @@ impl AsyncResponse {
             encoding,
             chunk_size,
             Arc::clone(&self.exhausted),
-            if self.streaming {
-                None
-            } else {
-                Some(Arc::clone(&self._drained))
-            },
+            Arc::clone(&self._drained),
         ))
     }
 
@@ -242,11 +272,7 @@ impl AsyncResponse {
             resp,
             encoding,
             Arc::clone(&self.exhausted),
-            if self.streaming {
-                None
-            } else {
-                Some(Arc::clone(&self._drained))
-            },
+            Arc::clone(&self._drained),
         ))
     }
 
@@ -255,16 +281,11 @@ impl AsyncResponse {
         let resp = Arc::clone(&self.resp);
         let exhausted = Arc::clone(&self.exhausted);
         let captured = Arc::clone(&self._drained);
-        let streaming = self.streaming;
         future_into_coroutine(py, async move {
             let mut response = resp.lock().await;
-            response_shared::next_body_chunk(
-                &mut response,
-                (!streaming).then_some(&*captured),
-                &exhausted,
-            )
-            .await
-            .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
+            response_shared::next_body_chunk(&mut response, &captured, &exhausted)
+                .await
+                .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
         })
     }
 
@@ -319,7 +340,7 @@ pub struct AsyncBytesIterator {
     buffer: Arc<TMutex<Vec<u8>>>,
     exhausted: Arc<std::sync::atomic::AtomicBool>,
     done: Arc<TMutex<bool>>,
-    captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+    captured: Arc<std::sync::Mutex<BodyCapture>>,
 }
 
 impl AsyncBytesIterator {
@@ -327,7 +348,7 @@ impl AsyncBytesIterator {
         resp: Arc<TMutex<Option<::primp::Response>>>,
         chunk_size: usize,
         exhausted: Arc<std::sync::atomic::AtomicBool>,
-        captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+        captured: Arc<std::sync::Mutex<BodyCapture>>,
     ) -> Self {
         AsyncBytesIterator {
             resp,
@@ -362,11 +383,10 @@ impl AsyncBytesIterator {
             let at_eof = exhausted.load(Ordering::Relaxed);
             if buffer.is_empty() && !*done && !at_eof {
                 let mut resp = resp.lock().await;
-                *buffer =
-                    response_shared::next_body_chunk(&mut resp, captured.as_deref(), &exhausted)
-                        .await
-                        .map_err(BridgeTaskError::Ready)?
-                        .map_or_else(Vec::new, |bytes| bytes.to_vec());
+                *buffer = response_shared::next_body_chunk(&mut resp, &captured, &exhausted)
+                    .await
+                    .map_err(BridgeTaskError::Ready)?
+                    .map_or_else(Vec::new, |bytes| bytes.to_vec());
             }
             if buffer.is_empty() {
                 *done = true;
@@ -394,7 +414,7 @@ pub struct AsyncTextIterator {
     resp: Arc<TMutex<Option<::primp::Response>>>,
     decoder: Arc<TMutex<TextDecoder>>,
     exhausted: Arc<std::sync::atomic::AtomicBool>,
-    captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+    captured: Arc<std::sync::Mutex<BodyCapture>>,
 }
 
 impl AsyncTextIterator {
@@ -403,7 +423,7 @@ impl AsyncTextIterator {
         encoding: &str,
         chunk_size: usize,
         exhausted: Arc<std::sync::atomic::AtomicBool>,
-        captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+        captured: Arc<std::sync::Mutex<BodyCapture>>,
     ) -> Self {
         AsyncTextIterator {
             resp,
@@ -429,7 +449,7 @@ impl AsyncTextIterator {
         let captured = self.captured.clone();
 
         future_into_coroutine(py, async move {
-            next_decoded(&decoder, &resp, captured.as_deref(), &exhausted).await
+            next_decoded(&decoder, &resp, &captured, &exhausted).await
         })
     }
 }
@@ -440,7 +460,7 @@ pub struct AsyncLinesIterator {
     resp: Arc<TMutex<Option<::primp::Response>>>,
     decoder: Arc<TMutex<TextDecoder>>,
     exhausted: Arc<std::sync::atomic::AtomicBool>,
-    captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+    captured: Arc<std::sync::Mutex<BodyCapture>>,
 }
 
 impl AsyncLinesIterator {
@@ -448,7 +468,7 @@ impl AsyncLinesIterator {
         resp: Arc<TMutex<Option<::primp::Response>>>,
         encoding: &str,
         exhausted: Arc<std::sync::atomic::AtomicBool>,
-        captured: Option<Arc<std::sync::Mutex<BodyCapture>>>,
+        captured: Arc<std::sync::Mutex<BodyCapture>>,
     ) -> Self {
         AsyncLinesIterator {
             resp,
@@ -474,7 +494,7 @@ impl AsyncLinesIterator {
         let captured = self.captured.clone();
 
         future_into_coroutine(py, async move {
-            next_decoded(&decoder, &resp, captured.as_deref(), &exhausted).await
+            next_decoded(&decoder, &resp, &captured, &exhausted).await
         })
     }
 }
@@ -482,7 +502,7 @@ impl AsyncLinesIterator {
 async fn next_decoded(
     decoder: &TMutex<TextDecoder>,
     resp: &TMutex<Option<::primp::Response>>,
-    captured: Option<&std::sync::Mutex<BodyCapture>>,
+    captured: &std::sync::Mutex<BodyCapture>,
     exhausted: &AtomicBool,
 ) -> Result<String, BridgeTaskError> {
     let mut decoder = decoder.lock().await;

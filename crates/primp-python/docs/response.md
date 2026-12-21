@@ -55,6 +55,7 @@ Once `.next()` or `.anext()` returns `None`, further direct reads return `None`.
 New byte, text, and line iterators end immediately after the body is fully consumed.
 Buffered `read()` and `aread()` return the full body, including previously iterated chunks.
 Responses requested with `stream=True` are single-use; a drain reads the remaining body.
+If a streaming `aread()` is cancelled after it has read bytes, retry `aread()` or close the response before using another reader.
 
 Always use context managers with streams to ensure cleanup:
 

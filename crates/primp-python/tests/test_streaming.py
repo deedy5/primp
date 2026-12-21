@@ -1473,3 +1473,101 @@ async def test_async_next_after_partial_close_does_not_cache_prefix(test_server:
     assert await response.anext() is None
     with pytest.raises(primp.BodyError):
         _ = response.content
+
+
+@pytest.mark.asyncio
+async def test_async_direct_eof_stays_at_eof_after_concurrent_drain(test_server: str) -> None:
+    response = await primp.AsyncClient().get(
+        f"{test_server}/stream-delay?text=abcdef&bpc=2&delay=0.3"
+    )
+    drain = asyncio.create_task(response.aread())
+    await asyncio.sleep(0.1)
+    pending_next = response.anext()
+    assert not drain.done()
+    assert await drain == b"abcdef"
+    assert await pending_next is None
+    assert await response.anext() is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_streaming_aread_preserves_pulled_bytes(test_server: str) -> None:
+    response = await primp.AsyncClient().get(
+        f"{test_server}/stream-delay?text=abcdef&bpc=2&delay=0.5", stream=True
+    )
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(response.aread(), timeout=0.2)
+    with pytest.raises(primp.BodyError, match="Resume the interrupted body drain"):
+        await response.anext()
+    for iterator in (response.aiter_bytes(), response.aiter_text(), response.aiter_lines()):
+        with pytest.raises(primp.BodyError, match="Resume the interrupted body drain"):
+            await anext(iterator)
+    assert await response.aread() == b"abcdef"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["deliver", "cancel"])
+async def test_streaming_aread_reserved_after_eof_before_delivery(
+    test_server: str, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    response = await primp.AsyncClient().get(
+        f"{test_server}/stream-delay?text=abcdef&bpc=2&delay=0.01", stream=True
+    )
+    loop = asyncio.get_running_loop()
+
+    rust_result = loop.create_future()
+
+    class DeferredResult(asyncio.Future):
+        def set_result(self, result):
+            rust_result.set_result((super().set_result, result))
+
+    # Hold Python delivery after Rust finishes so other readers can try first.
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "create_future", lambda: DeferredResult(loop=loop))
+        drain = asyncio.create_task(response.aread())
+
+    try:
+        deliver, result = await asyncio.wait_for(rust_result, timeout=5)
+        assert await response.anext() is None
+        with pytest.raises(primp.BodyError):
+            await asyncio.wait_for(response.aread(), timeout=5)
+        with pytest.raises(primp.BodyError):
+            _ = response.content
+
+        deliver(result)
+        if cancel:
+            # Cancel after the future resolves but before the coroutine resumes.
+            drain.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(drain, timeout=5)
+            assert await response.aread() == b"abcdef"
+        else:
+            assert await asyncio.wait_for(drain, timeout=5) == b"abcdef"
+    finally:
+        if not drain.done():
+            drain.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await drain
+
+    with pytest.raises(primp.BodyError):
+        await response.aread()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_buffered_aread_preserves_pulled_bytes(test_server: str) -> None:
+    response = await primp.AsyncClient().get(
+        f"{test_server}/stream-delay?text=abcdef&bpc=2&delay=0.5"
+    )
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(response.aread(), timeout=0.2)
+    assert await response.aread() == b"abcdef"
+    assert response.content == b"abcdef"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_buffered_drains_reuse_complete_body(test_server: str) -> None:
+    response = await primp.AsyncClient().get(
+        f"{test_server}/stream-delay?text=abcdef&bpc=2&delay=0.05"
+    )
+    assert await anext(response.aiter_bytes(chunk_size=2)) == b"ab"
+    assert await asyncio.gather(response.aread(), response.aread()) == [b"abcdef", b"abcdef"]
+    assert response.content == b"abcdef"
