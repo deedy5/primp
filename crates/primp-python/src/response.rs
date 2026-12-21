@@ -128,12 +128,8 @@ impl Response {
     }
 
     fn json<'rs>(&mut self, py: Python<'rs>) -> PyResult<Bound<'rs, PyAny>> {
-        // The body is fully drained by get_content before parsing, so mark
-        // exhausted even when the JSON parse fails — a later next() must not
-        // re-poll the exhausted core (which would raise stream_exhausted).
-        self.exhausted.store(true, Ordering::Relaxed);
-        let json = response_shared::json(&self.resp, &mut self._content, self.streaming, py)?;
-        Ok(json)
+        let content = self.get_content(py)?;
+        response_shared::parse_json(content.as_bytes(), py)
     }
 
     #[getter]
@@ -392,12 +388,7 @@ impl TextIterator {
     }
 
     fn __next__<'rs>(&mut self, py: Python<'rs>) -> PyResult<Option<Bound<'rs, PyString>>> {
-        next_decoded(
-            &mut self.decoder,
-            &self.resp,
-            &self.exhausted,
-            py,
-        )
+        next_decoded(&mut self.decoder, &self.resp, &self.exhausted, py)
     }
 }
 
@@ -430,12 +421,7 @@ impl LinesIterator {
     }
 
     fn __next__<'rs>(&mut self, py: Python<'rs>) -> PyResult<Option<Bound<'rs, PyString>>> {
-        next_decoded(
-            &mut self.decoder,
-            &self.resp,
-            &self.exhausted,
-            py,
-        )
+        next_decoded(&mut self.decoder, &self.resp, &self.exhausted, py)
     }
 }
 

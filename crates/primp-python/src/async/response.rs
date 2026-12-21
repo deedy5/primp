@@ -186,14 +186,8 @@ impl AsyncResponse {
 
     /// Parse response body as JSON (sync)
     fn json<'rs>(&mut self, py: Python<'rs>) -> PyResult<Bound<'rs, PyAny>> {
-        self.promote_drained(py);
-        // The body is fully drained by get_content before parsing, so mark
-        // exhausted even when the JSON parse fails — a later anext() must not
-        // re-poll the exhausted core (which would raise stream_exhausted).
-        self.exhausted
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        let json = response_shared::json(&self.resp, &mut self._content, self.streaming, py)?;
-        Ok(json)
+        let content = self.get_content(py)?;
+        response_shared::parse_json(content.as_bytes(), py)
     }
 
     /// Raise HTTPError for 4xx/5xx status codes (sync)
