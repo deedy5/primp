@@ -304,14 +304,7 @@ pub fn text<'py>(
 }
 
 /// Parse response body as JSON.
-pub fn json<'py>(
-    resp: &Arc<TMutex<Option<::primp::Response>>>,
-    content_cache: &mut Option<Py<PyBytes>>,
-    streaming: bool,
-    py: Python<'py>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let content = get_content(resp, content_cache, streaming, py)?;
-    let raw_bytes = content.as_bytes();
+pub fn parse_json<'py>(raw_bytes: &[u8], py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
     jiter::PythonParse::default()
         .python_parse(py, raw_bytes)
         .map_err(|e| {
