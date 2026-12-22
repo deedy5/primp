@@ -1,16 +1,16 @@
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use pyo3::{
-    PyErr,
     prelude::*,
     types::{PyBytes, PyDict, PyString},
+    PyErr,
 };
 use tokio::sync::Mutex as TMutex;
 
-use crate::r#async::bridge::BridgeTaskError;
 use crate::client_builder::IndexMapSSR;
+use crate::r#async::bridge::BridgeTaskError;
 use crate::response_shared::{self, BodyCapture, TextDecoder};
 use crate::traits::HeadersTraits;
 

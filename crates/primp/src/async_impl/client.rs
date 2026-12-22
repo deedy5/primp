@@ -9,19 +9,19 @@ use std::{fmt, str};
 
 use foldhash::{HashMap, HashMapExt};
 
-use super::Body;
 use super::request::{Request, RequestBuilder};
 use super::response::Response;
+use super::Body;
 use crate::async_impl::h1_client::{Http1Pool, LegacyClientSettings, LegacyHttp1Client};
-use crate::async_impl::h2_client::Pool;
 use crate::async_impl::h2_client::connect::{H2ClientConfig, H2Connector};
 use crate::async_impl::h2_client::pool::DEFAULT_H2_MAX_CONCURRENT_STREAMS;
-#[cfg(feature = "http3")]
-use crate::async_impl::h3_client::H3Client;
+use crate::async_impl::h2_client::Pool;
 #[cfg(feature = "http3")]
 use crate::async_impl::h3_client::connect::{
     H3ClientConfig, H3Connector, QuinnIgnoreHostname, QuinnNoVerifier,
 };
+#[cfg(feature = "http3")]
+use crate::async_impl::h3_client::H3Client;
 use crate::async_impl::negotiate::{ConnectionPools, NegotiatingConnection, ProxyRouting};
 use crate::async_impl::range_guard::{self, RangeGuard};
 use crate::config::{ReadTimeout, RequestConfig, TotalTimeout};
@@ -30,8 +30,8 @@ use crate::connect::uds::UnixSocketProvider;
 #[cfg(target_os = "windows")]
 use crate::connect::windows_named_pipe::WindowsNamedPipeProvider;
 use crate::connect::{
-    BoxedConnectorLayer, BoxedConnectorService, ConnectorBuilder,
     sealed::{Conn, Unnameable},
+    BoxedConnectorLayer, BoxedConnectorService, ConnectorBuilder,
 };
 #[cfg(feature = "cookies")]
 use crate::cookie;
@@ -39,7 +39,7 @@ use crate::cookie;
 use crate::cookie::service::CookieService;
 #[cfg(feature = "hickory-dns")]
 use crate::dns::hickory::HickoryDnsResolver;
-use crate::dns::{DnsResolverWithOverrides, DynResolver, Resolve, gai::GaiResolver};
+use crate::dns::{gai::GaiResolver, DnsResolverWithOverrides, DynResolver, Resolve};
 use crate::error::{self, BoxError};
 use crate::into_url::try_uri;
 use crate::proxy::Matcher as ProxyMatcher;
@@ -51,7 +51,7 @@ use crate::{IntoUrl, Method, Proxy, Url};
 use quinn::rustls::pki_types::CertificateDer;
 
 use crate::{Certificate, Identity};
-use http::header::{ACCEPT, Entry, HeaderMap, HeaderValue, USER_AGENT};
+use http::header::{Entry, HeaderMap, HeaderValue, ACCEPT, USER_AGENT};
 use hyper_util::client::legacy::connect::HttpConnector;
 use pin_project_lite::pin_project;
 #[cfg(feature = "http3")]
@@ -3796,7 +3796,7 @@ oY2cklEMr3rB2d4zBYoOXv2WkHe8yOWAcGrC1k5u+dVK96bQB9EvsTMc\n\
     }
     #[test]
     fn h2_alpn_prior_knowledge_restricts_to_h2_under_impersonation() {
-        use super::{HttpVersionPref, h2_alpn_for_pref, should_override_impersonated_alpn};
+        use super::{h2_alpn_for_pref, should_override_impersonated_alpn, HttpVersionPref};
         // Offer shapes.
         assert_eq!(
             h2_alpn_for_pref(HttpVersionPref::Http1),

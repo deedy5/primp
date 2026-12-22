@@ -11,7 +11,7 @@ use tokio::runtime::{self, Runtime};
 
 mod client_builder;
 use client_builder::{
-    IndexMapSSR, build_request_cookie_header, configure_client_builder, parse_dns_resolver,
+    build_request_cookie_header, configure_client_builder, parse_dns_resolver, IndexMapSSR,
 };
 
 mod error;

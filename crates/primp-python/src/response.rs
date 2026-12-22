@@ -1,11 +1,11 @@
 use std::borrow::Cow;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use pyo3::{
-    IntoPyObjectExt,
     prelude::*,
     types::{PyBytes, PyDict, PyString},
+    IntoPyObjectExt,
 };
 use tokio::sync::Mutex as TMutex;
 

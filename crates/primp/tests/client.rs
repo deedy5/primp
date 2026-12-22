@@ -21,8 +21,8 @@ async fn spawn_https_server() -> std::net::SocketAddr {
     use rustls::pki_types::PrivateKeyDer;
     use std::sync::Arc;
     use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
     use tokio_rustls::rustls::ServerConfig as RustlsServerConfig;
+    use tokio_rustls::TlsAcceptor;
 
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
@@ -77,36 +77,28 @@ async fn auto_headers() {
         assert_eq!(req.headers()["accept"], "*/*");
         assert_eq!(req.headers().get("user-agent"), None);
         if cfg!(feature = "gzip") {
-            assert!(
-                req.headers()["accept-encoding"]
-                    .to_str()
-                    .unwrap()
-                    .contains("gzip")
-            );
+            assert!(req.headers()["accept-encoding"]
+                .to_str()
+                .unwrap()
+                .contains("gzip"));
         }
         if cfg!(feature = "brotli") {
-            assert!(
-                req.headers()["accept-encoding"]
-                    .to_str()
-                    .unwrap()
-                    .contains("br")
-            );
+            assert!(req.headers()["accept-encoding"]
+                .to_str()
+                .unwrap()
+                .contains("br"));
         }
         if cfg!(feature = "zstd") {
-            assert!(
-                req.headers()["accept-encoding"]
-                    .to_str()
-                    .unwrap()
-                    .contains("zstd")
-            );
+            assert!(req.headers()["accept-encoding"]
+                .to_str()
+                .unwrap()
+                .contains("zstd"));
         }
         if cfg!(feature = "deflate") {
-            assert!(
-                req.headers()["accept-encoding"]
-                    .to_str()
-                    .unwrap()
-                    .contains("deflate")
-            );
+            assert!(req.headers()["accept-encoding"]
+                .to_str()
+                .unwrap()
+                .contains("deflate"));
         }
 
         http::Response::default()
@@ -423,8 +415,8 @@ async fn use_preconfigured_tls_honors_custom_root_store() {
     use rustls::pki_types::PrivateKeyDer;
     use std::sync::Arc;
     use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
     use tokio_rustls::rustls::ServerConfig as RustlsServerConfig;
+    use tokio_rustls::TlsAcceptor;
 
     fn preconfigured(roots: rustls::RootCertStore) -> rustls::ClientConfig {
         rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -637,12 +629,10 @@ async fn close_connection_after_idle_timeout() {
 
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-    assert!(
-        server
-            .events()
-            .iter()
-            .any(|e| matches!(e, server::Event::ConnectionClosed))
-    );
+    assert!(server
+        .events()
+        .iter()
+        .any(|e| matches!(e, server::Event::ConnectionClosed)));
 }
 
 #[tokio::test]
@@ -689,8 +679,8 @@ async fn error_has_url() {
 #[tokio::test]
 #[cfg(not(feature = "http3"))]
 async fn version_http3_is_clamped_to_http11_on_h1_paths() {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
 
     let saw = Arc::new(AtomicU8::new(0));
     let saw2 = saw.clone();
@@ -828,7 +818,7 @@ async fn http2_zero_idle_timeout_closes_only_after_last_response() {
             let tail = tail.clone();
             async move {
                 let body = if req.uri().path() == "/stream" {
-                    use futures_util::{StreamExt, stream};
+                    use futures_util::{stream, StreamExt};
                     primp::Body::wrap_stream(
                         stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"head"))])
                             .chain(stream::once(async move {

@@ -372,8 +372,8 @@ async fn http3_request_stream_error() {
 async fn http3_custom_ca_and_crl_control_server_verification() {
     use quinn::crypto::rustls::QuicServerConfig;
     use rcgen::{
-        BasicConstraints, CertificateParams, CertificateRevocationListParams, IsCa, Issuer,
-        KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams, SerialNumber, date_time_ymd,
+        date_time_ymd, BasicConstraints, CertificateParams, CertificateRevocationListParams, IsCa,
+        Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, RevokedCertParams, SerialNumber,
     };
     use std::sync::Arc;
 
@@ -494,13 +494,11 @@ async fn http3_requires_tls_1_3_with_either_version_selection() {
             .no_proxy()
             .max_tls_version(primp::tls::Version::TLS_1_2)
     };
-    assert!(
-        builder()
-            .http3_prior_knowledge()
-            .build()
-            .unwrap_err()
-            .is_builder()
-    );
+    assert!(builder()
+        .http3_prior_knowledge()
+        .build()
+        .unwrap_err()
+        .is_builder());
 
     let client = builder().build().unwrap();
     let server = server::http(|_| async { http::Response::new("tcp".into()) });
@@ -521,7 +519,7 @@ async fn http3_requires_tls_1_3_with_either_version_selection() {
 #[tokio::test]
 async fn http3_sends_client_identity_and_honors_sni_setting() {
     use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
-    use quinn::rustls::{RootCertStore, server::WebPkiClientVerifier};
+    use quinn::rustls::{server::WebPkiClientVerifier, RootCertStore};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use std::sync::Arc;
 
@@ -822,8 +820,8 @@ async fn http3_pending_request_reuses_connection_after_client_drop() {
 async fn http3_waiter_survives_cancelled_handshake_leaders() {
     use std::future::{self, Future};
     use std::net::SocketAddr;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::task::Context;
     use std::time::Duration;
 
@@ -885,8 +883,8 @@ async fn http3_waiter_survives_cancelled_handshake_leaders() {
 
 #[tokio::test]
 async fn http3_waiters_share_completed_connect_failure() {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     struct FailingResolver(Arc<AtomicUsize>);
@@ -914,11 +912,9 @@ async fn http3_waiters_share_completed_connect_failure() {
         client.get(url).send(),
         client.get(url).send(),
     );
-    assert!(
-        [first, second, third]
-            .into_iter()
-            .all(|r| r.unwrap_err().is_dns())
-    );
+    assert!([first, second, third]
+        .into_iter()
+        .all(|r| r.unwrap_err().is_dns()));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
@@ -1091,7 +1087,7 @@ async fn wait_for_connection_closed(server: &mut server::Server) {
 #[cfg(all(feature = "http3", feature = "stream"))]
 #[tokio::test]
 async fn http3_cancelled_upload_resets_before_and_after_headers() {
-    use futures_util::{StreamExt, stream};
+    use futures_util::{stream, StreamExt};
     use http_body_util::BodyExt;
     use std::sync::{Arc, Mutex};
     use tokio::sync::oneshot;
@@ -1293,7 +1289,7 @@ async fn http3_response_delivers_trailers_after_data() {
 #[cfg(feature = "stream")]
 #[tokio::test]
 async fn http3_clean_response_eof_does_not_cancel_upload() {
-    use futures_util::{StreamExt, stream};
+    use futures_util::{stream, StreamExt};
     use http_body_util::BodyExt;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1353,7 +1349,7 @@ async fn http3_clean_response_eof_does_not_cancel_upload() {
 #[cfg(all(feature = "http3", feature = "stream"))]
 #[tokio::test]
 async fn http3_clean_response_eof_keeps_the_upload_deadline() {
-    use futures_util::{StreamExt, stream};
+    use futures_util::{stream, StreamExt};
     use http_body_util::BodyExt;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1420,8 +1416,8 @@ async fn http3_clean_response_eof_keeps_the_upload_deadline() {
 #[tokio::test]
 async fn http3_rejects_a_matching_proxy_with_either_version_selection() {
     use http::header::{LOCATION, PROXY_AUTHORIZATION};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     let server = server::Http3::new().build(|req| async move {
         assert!(!req.headers().contains_key(PROXY_AUTHORIZATION));

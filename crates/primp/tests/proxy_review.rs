@@ -680,12 +680,10 @@ async fn schemeless_connect_proxy_uses_resolver_port_when_default_is_omitted() {
         tokio::time::timeout(std::time::Duration::from_secs(3), server),
     );
     accepted.expect("CONNECT must reach the resolved proxy");
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("error sending request")
-    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("error sending request"));
 }
 
 #[tokio::test]
@@ -853,7 +851,7 @@ async fn redirected_proxy_auth_stays_out_of_tunneled_origin_requests() {
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
     use std::sync::Arc;
-    use tokio_rustls::rustls::{ServerConfig, pki_types::PrivateKeyDer};
+    use tokio_rustls::rustls::{pki_types::PrivateKeyDer, ServerConfig};
 
     for use_tls in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

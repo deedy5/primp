@@ -276,9 +276,9 @@ mod cert_compression_tests {
     //! hashes extension *types*, not bodies, so the live JA4 tests miss a wrong
     //! algorithm list; these offline tests inspect the built `ClientConfig`.
 
-    use super::ImpersonationTls;
     use super::build_impersonate_tls_config;
-    use crate::imp::{ALL_PROFILES, Impersonate, ImpersonateOS, get_browser_settings};
+    use super::ImpersonationTls;
+    use crate::imp::{get_browser_settings, Impersonate, ImpersonateOS, ALL_PROFILES};
     use rustls::CertificateCompressionAlgorithm as Alg;
 
     fn advertised_algorithms(imp: Impersonate) -> Vec<Alg> {
@@ -694,14 +694,12 @@ mod cert_compression_tests {
             "../tests/support/crl.pem"
         ))
         .unwrap();
-        assert!(
-            crate::Client::builder()
-                .impersonate(crate::Impersonate::Chrome)
-                .tls_certs_only([cert])
-                .tls_crls_only([crl])
-                .build()
-                .is_ok()
-        );
+        assert!(crate::Client::builder()
+            .impersonate(crate::Impersonate::Chrome)
+            .tls_certs_only([cert])
+            .tls_crls_only([crl])
+            .build()
+            .is_ok());
     }
 }
 

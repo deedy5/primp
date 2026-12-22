@@ -6,7 +6,7 @@ use pythonize::depythonize;
 use serde_json::Value;
 
 use crate::client_builder::{
-    IndexMapSSR, build_request_cookie_header, configure_client_builder, parse_dns_resolver,
+    build_request_cookie_header, configure_client_builder, parse_dns_resolver, IndexMapSSR,
 };
 use crate::error::{PrimpErrorEnum, PrimpResult};
 use crate::extract_cookies_to_indexmap;
@@ -194,7 +194,7 @@ impl AsyncClient {
         follow_redirects: Option<bool>,
         stream: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        use crate::r#async::bridge::{BridgeTaskError, future_into_coroutine};
+        use crate::r#async::bridge::{future_into_coroutine, BridgeTaskError};
 
         let method = Method::from_bytes(method.as_bytes()).map_err(Into::<PrimpErrorEnum>::into)?;
 
@@ -651,7 +651,7 @@ impl AsyncClient {
 
     /// Support for async context manager protocol.
     fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-        use crate::r#async::bridge::{BridgeTaskError, future_into_coroutine};
+        use crate::r#async::bridge::{future_into_coroutine, BridgeTaskError};
         future_into_coroutine(py, async move { Ok::<_, BridgeTaskError>(slf) })
     }
 
@@ -663,7 +663,7 @@ impl AsyncClient {
         _exc_value: Option<Bound<'_, PyAny>>,
         _traceback: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        use crate::r#async::bridge::{BridgeTaskError, future_into_coroutine};
+        use crate::r#async::bridge::{future_into_coroutine, BridgeTaskError};
         future_into_coroutine(py, async move { Ok::<(), BridgeTaskError>(()) })
     }
 }

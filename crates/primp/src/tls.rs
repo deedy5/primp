@@ -699,7 +699,6 @@ mod tests {
         Identity::from_pem(b"not pem").unwrap_err();
     }
 
-
     #[test]
     fn identity_from_pem_empty_sections_rejected() {
         let empty_cert = b"-----BEGIN CERTIFICATE-----\n\

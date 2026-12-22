@@ -1531,12 +1531,10 @@ mod tests {
 
         assert!(Arc::ptr_eq(&pool1.cleanup_handle, &pool2.cleanup_handle));
         drop(pool2);
-        assert!(
-            !recover_lock(&pool1.cleanup_handle)
-                .as_ref()
-                .unwrap()
-                .is_finished()
-        );
+        assert!(!recover_lock(&pool1.cleanup_handle)
+            .as_ref()
+            .unwrap()
+            .is_finished());
     }
 
     #[test]
