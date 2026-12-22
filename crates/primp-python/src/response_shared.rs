@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -448,10 +449,12 @@ pub fn text<'py>(
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyString>> {
     let content = get_content(resp, content_cache, drained, exhausted, streaming, py)?;
-    let raw_bytes = content.as_bytes();
+    decode_text(content.as_bytes(), encoding_label).into_pyobject_or_pyerr(py)
+}
+
+fn decode_text<'a>(bytes: &'a [u8], encoding_label: &str) -> Cow<'a, str> {
     let encoding = Encoding::for_label(encoding_label.as_bytes()).unwrap_or(UTF_8);
-    let (text, _, _) = encoding.decode(raw_bytes);
-    text.into_pyobject_or_pyerr(py)
+    encoding.decode(bytes).0
 }
 
 /// Parse response body as JSON.
@@ -544,15 +547,16 @@ pub fn get_cookies<'py>(
 pub fn text_markdown<'py>(
     resp: &Arc<TMutex<Option<::primp::Response>>>,
     content_cache: &mut Option<Py<PyBytes>>,
+    encoding_label: &str,
     drained: &Mutex<BodyCapture>,
     exhausted: &AtomicBool,
     streaming: bool,
     py: Python<'py>,
 ) -> PyResult<String> {
     let content = get_content(resp, content_cache, drained, exhausted, streaming, py)?;
-    let raw_bytes = content.as_bytes();
+    let decoded = decode_text(content.as_bytes(), encoding_label);
     let text = py.detach(|| {
-        html2text::from_read(raw_bytes, 100)
+        html2text::from_read(decoded.as_bytes(), 100)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))
     })?;
     Ok(text)
@@ -562,6 +566,7 @@ pub fn text_markdown<'py>(
 pub fn text_plain<'py>(
     resp: &Arc<TMutex<Option<::primp::Response>>>,
     content_cache: &mut Option<Py<PyBytes>>,
+    encoding_label: &str,
     drained: &Mutex<BodyCapture>,
     exhausted: &AtomicBool,
     streaming: bool,
@@ -569,9 +574,9 @@ pub fn text_plain<'py>(
 ) -> PyResult<String> {
     use html2text::{from_read_with_decorator, render::TrivialDecorator};
     let content = get_content(resp, content_cache, drained, exhausted, streaming, py)?;
-    let raw_bytes = content.as_bytes();
+    let decoded = decode_text(content.as_bytes(), encoding_label);
     let text = py.detach(|| {
-        from_read_with_decorator(raw_bytes, 100, TrivialDecorator::new())
+        from_read_with_decorator(decoded.as_bytes(), 100, TrivialDecorator::new())
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))
     })?;
     Ok(text)
@@ -581,6 +586,7 @@ pub fn text_plain<'py>(
 pub fn text_rich<'py>(
     resp: &Arc<TMutex<Option<::primp::Response>>>,
     content_cache: &mut Option<Py<PyBytes>>,
+    encoding_label: &str,
     drained: &Mutex<BodyCapture>,
     exhausted: &AtomicBool,
     streaming: bool,
@@ -588,9 +594,9 @@ pub fn text_rich<'py>(
 ) -> PyResult<String> {
     use html2text::{from_read_with_decorator, render::RichDecorator};
     let content = get_content(resp, content_cache, drained, exhausted, streaming, py)?;
-    let raw_bytes = content.as_bytes();
+    let decoded = decode_text(content.as_bytes(), encoding_label);
     let text = py.detach(|| {
-        from_read_with_decorator(raw_bytes, 100, RichDecorator::new())
+        from_read_with_decorator(decoded.as_bytes(), 100, RichDecorator::new())
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))
     })?;
     Ok(text)

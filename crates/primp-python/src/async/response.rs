@@ -155,6 +155,7 @@ impl AsyncResponse {
         response_shared::text_markdown(
             &self.resp,
             &mut self._content,
+            &self.encoding,
             &self._drained,
             &self.exhausted,
             self.streaming,
@@ -168,6 +169,7 @@ impl AsyncResponse {
         response_shared::text_plain(
             &self.resp,
             &mut self._content,
+            &self.encoding,
             &self._drained,
             &self.exhausted,
             self.streaming,
@@ -181,6 +183,7 @@ impl AsyncResponse {
         response_shared::text_rich(
             &self.resp,
             &mut self._content,
+            &self.encoding,
             &self._drained,
             &self.exhausted,
             self.streaming,
