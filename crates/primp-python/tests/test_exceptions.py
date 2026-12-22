@@ -207,8 +207,9 @@ class TestTimeoutError:
 class TestDNSError:
     """Test DNSError exception with real scenarios."""
 
-    def test_nxdomain(self):
+    def test_nxdomain(self, monkeypatch):
         """Non-resolvable hostname should raise DNSError."""
+        monkeypatch.setenv("NO_PROXY", "no-such-host.invalid")
         client = primp.Client()
         with pytest.raises(DNSError):
             # .invalid is a reserved TLD (RFC 6761) guaranteed not to resolve
@@ -254,8 +255,9 @@ class TestDNSTimeoutError:
         with pytest.raises(PrimpError):
             raise DNSTimeoutError("dns lookup timed out")
 
-    def test_nxdomain_is_not_dnstimeout(self):
+    def test_nxdomain_is_not_dnstimeout(self, monkeypatch):
         """Plain NXDOMAIN should raise DNSError, not DNSTimeoutError."""
+        monkeypatch.setenv("NO_PROXY", "no-such-host.invalid")
         client = primp.Client()
         with pytest.raises(DNSError) as exc_info:
             client.get("https://no-such-host.invalid", timeout=5)
@@ -524,8 +526,9 @@ class TestAsyncExceptions:
             await client.get(f"{test_server}/delay/5", timeout=0.5)
 
     @pytest.mark.asyncio
-    async def test_dns_error_async(self):
+    async def test_dns_error_async(self, monkeypatch):
         """Non-resolvable hostname should raise DNSError with async client."""
+        monkeypatch.setenv("NO_PROXY", "no-such-host.invalid")
         client = primp.AsyncClient()
         with pytest.raises(DNSError):
             # .invalid is a reserved TLD (RFC 6761) guaranteed not to resolve
