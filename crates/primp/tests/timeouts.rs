@@ -272,6 +272,23 @@ async fn read_timeout_allows_slow_response_body() {
 }
 
 #[tokio::test]
+async fn read_timeout_ignores_time_between_reads() {
+    let server = server::http(move |_req| async { http::Response::new("Hello".into()) });
+    let client = primp::Client::builder()
+        .read_timeout(Duration::from_millis(100))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let url = format!("http://{}/pause", server.addr());
+    let mut res = client.get(&url).send().await.unwrap();
+    assert_eq!(res.chunk().await.unwrap().unwrap(), "Hello");
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(res.chunk().await.expect("read after pause").is_none());
+}
+
+#[tokio::test]
 async fn response_body_timeout_forwards_size_hint() {
     let _ = env_logger::try_init();
 
