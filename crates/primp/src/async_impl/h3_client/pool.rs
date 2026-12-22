@@ -5,15 +5,15 @@ use foldhash::{HashMap, HashMapExt};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, ready};
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use crate::Body;
 use crate::async_impl::body::ResponseBody;
 use crate::error::{BoxError, Error, Kind, SharedError};
 use crate::util::recover_lock;
+use crate::Body;
 use bytes::Buf;
 use h3::client::SendRequest;
 use h3_quinn::{Connection, OpenStreams};

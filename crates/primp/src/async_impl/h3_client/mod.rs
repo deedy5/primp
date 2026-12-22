@@ -7,7 +7,7 @@ mod pool;
 use crate::async_impl::body::ResponseBody;
 use crate::async_impl::h3_client::pool::{Key, Pool, PoolClient};
 use crate::error::{BoxError, Error, Kind};
-use crate::{Body, error};
+use crate::{error, Body};
 use connect::H3Connector;
 use http::{Request, Response};
 use log::trace;

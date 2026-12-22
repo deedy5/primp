@@ -9,14 +9,14 @@ use http_body_util::BodyExt;
 use pin_project_lite::pin_project;
 use tower_service::Service;
 
-use crate::async_impl::BoxBody;
 use crate::async_impl::body::Body;
 use crate::async_impl::client::HttpVersionPref;
 use crate::async_impl::h1_client::{Http1Pool, LegacyHttp1Client};
+use crate::async_impl::h2_client::connect::H2Connector;
+use crate::async_impl::h2_client::pool::{pool_key, ConnectOutcome, Pool, PoolClient};
 #[cfg(test)]
 use crate::async_impl::h2_client::H2NegotiationFailed;
-use crate::async_impl::h2_client::connect::H2Connector;
-use crate::async_impl::h2_client::pool::{ConnectOutcome, Pool, PoolClient, pool_key};
+use crate::async_impl::BoxBody;
 use crate::header::PROXY_AUTHORIZATION;
 use crate::proxy::{Intercepted, Matcher};
 
@@ -514,22 +514,22 @@ impl Service<http::Request<Body>> for NegotiatingConnection {
 mod tests {
     use super::*;
 
-    use crate::async_impl::h2_client::pool::{PingFuture, poll_ping};
+    use crate::async_impl::h2_client::pool::{poll_ping, PingFuture};
     use log::warn;
     use std::net::SocketAddr;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
-    use tokio_rustls::rustls::ServerConfig;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::TlsAcceptor;
 
-    use crate::Client;
     use crate::async_impl::body::Body;
+    use crate::Client;
 
     #[test]
     fn test_h2_negotiation_failed_display() {
@@ -681,7 +681,7 @@ mod tests {
 
     #[tokio::test]
     async fn h2_connect_waiter_takes_over_after_failed_tls_handshake() {
-        use std::future::{Future, poll_fn};
+        use std::future::{poll_fn, Future};
         use std::task::Poll;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

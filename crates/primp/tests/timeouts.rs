@@ -385,8 +385,8 @@ async fn ready_response_wins_over_simultaneous_timeout() {
     // Ready response must beat simultaneous timeout (polls in-flight first).
     // Manual polling, no timing flake; warmup reuses pooled connection.
     use std::future::Future;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::task::Poll;
 
     let _ = env_logger::try_init();

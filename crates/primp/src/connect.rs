@@ -1,12 +1,12 @@
-use http::Uri;
 use http::header::HeaderValue;
 use http::uri::Scheme;
+use http::Uri;
 use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::TokioIo;
 use pin_project_lite::pin_project;
 use tower::util::BoxCloneSyncServiceLayer;
-use tower::{ServiceBuilder, timeout::TimeoutLayer, util::BoxCloneSyncService};
+use tower::{timeout::TimeoutLayer, util::BoxCloneSyncService, ServiceBuilder};
 use tower_service::Service;
 
 use std::future::Future;
@@ -18,8 +18,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::dns::DynResolver;
-use crate::error::{BoxError, cast_to_internal_error};
-use crate::proxy::{Intercepted, redact_uri_userinfo};
+use crate::error::{cast_to_internal_error, BoxError};
+use crate::proxy::{redact_uri_userinfo, Intercepted};
 use crate::strip_ipv6_brackets;
 use sealed::{Conn, Unnameable};
 
@@ -971,8 +971,8 @@ mod rustls_tls_conn {
 pub(crate) mod socks {
     use std::net::IpAddr;
 
-    use http::Uri;
     use http::uri::Scheme;
+    use http::Uri;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tower_service::Service;
@@ -1611,8 +1611,8 @@ mod tests {
 
     #[test]
     fn socks_deterministic_errors_fail_fast() {
-        use super::socks::SocksProxyError;
         use super::socks::socks_error_fail_fast;
+        use super::socks::SocksProxyError;
 
         assert!(socks_error_fail_fast(&SocksProxyError::SocksInvalidAuth));
         assert!(socks_error_fail_fast(
@@ -1637,7 +1637,7 @@ mod tests {
 
     #[test]
     fn socks4_password_only_auth_rejected() {
-        use super::socks::{SocksProxyError, validate_socks_config};
+        use super::socks::{validate_socks_config, SocksProxyError};
 
         let password_only = Some((String::new(), "secret".to_string()));
         assert!(matches!(
@@ -1655,7 +1655,7 @@ mod tests {
 
     #[test]
     fn socks_auth_length_gated_to_socks5() {
-        use super::socks::{SocksProxyError, validate_socks_config};
+        use super::socks::{validate_socks_config, SocksProxyError};
 
         let long = "u".repeat(256);
         let auth = Some((long.clone(), "p".to_string()));

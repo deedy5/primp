@@ -2,8 +2,8 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 use tokio::time::Instant;
 
 use crate::error::BoxError;

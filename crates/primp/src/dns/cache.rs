@@ -389,8 +389,8 @@ mod tests {
     use super::*;
     use foldhash::{HashMap, HashMapExt};
     use std::str::FromStr;
-    use std::sync::Arc as StdArc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc as StdArc;
 
     use crate::dns::resolve::DnsResolverWithOverrides;
 

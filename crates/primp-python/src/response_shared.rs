@@ -5,14 +5,14 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use bytes::{Buf, Bytes};
 use encoding_rs::{CoderResult, Decoder, Encoding, UTF_8};
 use pyo3::{
-    IntoPyObjectExt,
     prelude::*,
     types::{PyBytes, PyDict, PyString},
+    IntoPyObjectExt,
 };
 use tokio::sync::Mutex as TMutex;
 
 use crate::client_builder::IndexMapSSR;
-use crate::error::{BodyError, DecodeError, PrimpErrorEnum, primp_body_error_to_pyerr};
+use crate::error::{primp_body_error_to_pyerr, BodyError, DecodeError, PrimpErrorEnum};
 use crate::traits::HeadersTraits;
 
 #[derive(Default)]
@@ -604,7 +604,7 @@ pub fn text_rich<'py>(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_CHUNK_SIZE, chars_to_byte_pos, parse_chunk_size};
+    use super::{chars_to_byte_pos, parse_chunk_size, MAX_CHUNK_SIZE};
 
     #[test]
     fn n_zero_is_zero() {
@@ -707,10 +707,10 @@ mod tests {
 
     #[test]
     fn body_capture_completes_only_at_eof() {
-        use std::sync::Mutex;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
 
-        use super::{BodyCapture, capture_chunk, completed_body};
+        use super::{capture_chunk, completed_body, BodyCapture};
 
         let capture = Mutex::new(BodyCapture::default());
         let exhausted = AtomicBool::new(false);
@@ -736,10 +736,10 @@ mod tests {
 
     #[tokio::test]
     async fn next_body_chunk_captures_until_clean_eof() {
-        use std::sync::Mutex;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
 
-        use super::{BodyCapture, completed_body, next_body_chunk};
+        use super::{completed_body, next_body_chunk, BodyCapture};
 
         let mut response = Some(::primp::Response::from(http::Response::new(
             "hello".to_string(),
@@ -771,9 +771,9 @@ mod tests {
 
     #[tokio::test]
     async fn close_body_releases_incomplete_capture() {
-        use super::{BodyCapture, close_body, completed_body, next_body_chunk};
-        use std::sync::Mutex;
+        use super::{close_body, completed_body, next_body_chunk, BodyCapture};
         use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
         use tokio::sync::Mutex as TMutex;
 
         let response = TMutex::new(Some(::primp::Response::from(http::Response::new(
@@ -796,12 +796,12 @@ mod tests {
 
     #[tokio::test]
     async fn drain_body_caches_buffered_body() {
-        use std::sync::Mutex;
         use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
 
         use tokio::sync::Mutex as TMutex;
 
-        use super::{BodyCapture, drain_body};
+        use super::{drain_body, BodyCapture};
 
         let response = TMutex::new(Some(::primp::Response::from(http::Response::new(
             "hello".to_string(),

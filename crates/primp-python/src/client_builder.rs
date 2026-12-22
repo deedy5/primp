@@ -6,17 +6,17 @@ use std::sync::{Arc, RwLock};
 use foldhash::fast::RandomState;
 use indexmap::IndexMap;
 use primp::{
-    Client as PrimpClient, ClientBuilder, Proxy, Url,
     dns::Resolve,
     header::{HeaderMap, HeaderValue},
     redirect::Policy,
+    Client as PrimpClient, ClientBuilder, Proxy, Url,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
 use crate::error::{PrimpErrorEnum, PrimpResult};
 use crate::impersonate::{parse_impersonate, parse_impersonate_os};
-use crate::traits::{HeadersTraits, insert_single_header};
+use crate::traits::{insert_single_header, HeadersTraits};
 use crate::utils::load_ca_certs;
 
 /// Type alias for IndexMap with String keys and values.
@@ -550,7 +550,7 @@ pub fn client_get_cookies(
     let Some(cookie) = c.get_cookies(&parsed) else {
         return Ok(IndexMapSSR::default());
     };
-    let cookie_str = std::str::from_utf8(cookie.as_bytes()).map_err(|error| builder_error_with_source(error))?;
+    let cookie_str = std::str::from_utf8(cookie.as_bytes()).map_err(builder_error_with_source)?;
     Ok(parse_cookies_from_header(cookie_str))
 }
 

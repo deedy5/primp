@@ -21,10 +21,10 @@ use http_body_util::BodyExt;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 
-use crate::async_impl::BoxBody;
 use crate::async_impl::body::Body;
 use crate::async_impl::h2_client::pool::AsyncStream;
-use crate::error::{BoxError, request};
+use crate::async_impl::BoxBody;
+use crate::error::{request, BoxError};
 use crate::tls::TlsInfo;
 use crate::util::recover_lock;
 
@@ -1048,15 +1048,14 @@ mod tests {
         guard.park();
 
         // The entry now holds an idle sender.
-        assert!(
-            pool.inner
-                .lock()
-                .unwrap()
-                .get(&key)
-                .unwrap()
-                .sender
-                .is_some()
-        );
+        assert!(pool
+            .inner
+            .lock()
+            .unwrap()
+            .get(&key)
+            .unwrap()
+            .sender
+            .is_some());
 
         // Backdate the idle timestamp beyond the timeout.
         {
@@ -1402,9 +1401,7 @@ mod tests {
         .unwrap();
         drop(pending);
 
-        let mut spare = pool
-            .get(key)
-            .expect("unused sender should still be pooled");
+        let mut spare = pool.get(key).expect("unused sender should still be pooled");
         let response = spare.send_request(request()).await.unwrap();
         assert_eq!(
             response.into_body().collect().await.unwrap().to_bytes(),

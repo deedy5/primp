@@ -425,9 +425,9 @@ PW3u
 
 #[cfg(test)]
 mod resolve_body_tests {
-    use super::ResolvedBody;
     use super::resolve_body;
-    use serde_json::{Value, json};
+    use super::ResolvedBody;
+    use serde_json::{json, Value};
 
     #[test]
     fn body_value_present_matrix() {

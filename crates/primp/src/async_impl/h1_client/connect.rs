@@ -80,7 +80,6 @@ impl LegacyHttp1Client {
         }
     }
 
-
     pub(crate) fn empty_like(&self) -> Self {
         Self {
             builder: self.builder.clone(),

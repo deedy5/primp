@@ -9,7 +9,7 @@ use crate::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, REFERER};
 use http::{HeaderMap, HeaderValue};
 use hyper::StatusCode;
 
-use crate::{Url, async_impl};
+use crate::{async_impl, Url};
 use tower_http::follow_redirect::policy::{
     Action as TowerAction, Attempt as TowerAttempt, Policy as TowerPolicy,
 };
@@ -620,7 +620,7 @@ fn test_redirect_policy_custom() {
 
 #[test]
 fn test_remove_sensitive_headers() {
-    use hyper::header::{ACCEPT, AUTHORIZATION, COOKIE, HeaderValue};
+    use hyper::header::{HeaderValue, ACCEPT, AUTHORIZATION, COOKIE};
 
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
@@ -647,7 +647,7 @@ fn test_remove_sensitive_headers() {
 /// `remove_sensitive_headers` treats a scheme change as `cross_host`.
 #[test]
 fn test_remove_sensitive_headers_strips_on_scheme_downgrade() {
-    use hyper::header::{ACCEPT, AUTHORIZATION, COOKIE, HeaderValue};
+    use hyper::header::{HeaderValue, ACCEPT, AUTHORIZATION, COOKIE};
 
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
@@ -678,7 +678,7 @@ fn test_remove_sensitive_headers_strips_on_scheme_downgrade() {
 /// credential headers so ordinary within-site redirects still authenticate.
 #[test]
 fn test_remove_sensitive_headers_keeps_on_same_origin() {
-    use hyper::header::{AUTHORIZATION, COOKIE, HeaderValue};
+    use hyper::header::{HeaderValue, AUTHORIZATION, COOKIE};
 
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, HeaderValue::from_static("secret"));
