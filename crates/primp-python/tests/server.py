@@ -257,6 +257,8 @@ class HttpbinRequestHandler(BaseHTTPRequestHandler):
             self._handle_latin1()
         elif path == "/latin1-opaque-param":
             self._handle_latin1(opaque_param=True)
+        elif path == "/latin1-html":
+            self._handle_latin1(html=True)
         elif path == "/upgrade":
             self._handle_upgrade()
         elif path == "/utf8-stream":

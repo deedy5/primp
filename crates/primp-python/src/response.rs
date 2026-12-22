@@ -149,6 +149,7 @@ impl Response {
         response_shared::text_markdown(
             &self.resp,
             &mut self._content,
+            &self.encoding,
             &self.captured,
             &self.exhausted,
             self.streaming,
@@ -161,6 +162,7 @@ impl Response {
         response_shared::text_plain(
             &self.resp,
             &mut self._content,
+            &self.encoding,
             &self.captured,
             &self.exhausted,
             self.streaming,
@@ -173,6 +175,7 @@ impl Response {
         response_shared::text_rich(
             &self.resp,
             &mut self._content,
+            &self.encoding,
             &self.captured,
             &self.exhausted,
             self.streaming,
