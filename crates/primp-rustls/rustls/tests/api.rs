@@ -16,7 +16,8 @@ use rcgen::{
     CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
 use rustls::client::{
-    ResolvesClientCert, Resumption, TicketRequest, verify_server_cert_signed_by_trust_anchor,
+    KeyShareSelection, KeyShareSelector, PostQuantumAndClassical, ResolvesClientCert, Resumption,
+    TicketRequest, verify_server_cert_signed_by_trust_anchor,
 };
 use rustls::crypto::cipher::{AeadKey, InboundOpaqueMessage, Iv};
 use rustls::crypto::tls13::{HkdfExpander, OkmBlock, expand};
@@ -4399,15 +4400,9 @@ fn negotiated_ciphersuite_server_ignoring_client_preference() {
 }
 
 fn expected_kx_for_version(version: &SupportedProtocolVersion) -> NamedGroup {
-    match (
-        version.version,
-        provider_is_aws_lc_rs(),
-        provider_is_fips(),
-        cfg!(feature = "prefer-post-quantum"),
-    ) {
-        (ProtocolVersion::TLSv1_3, true, _, true) => NamedGroup::X25519MLKEM768,
-        (_, _, true, _) => NamedGroup::secp256r1,
-        (_, _, _, _) => NamedGroup::X25519,
+    match (version.version, provider_is_aws_lc_rs()) {
+        (ProtocolVersion::TLSv1_3, true) => NamedGroup::X25519MLKEM768,
+        _ => NamedGroup::secp384r1,
     }
 }
 
@@ -5158,7 +5153,7 @@ fn tls13_stateful_resumption() {
 
     // full handshake
     let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
-    let (full_c2s, full_s2c) = do_handshake(&mut client, &mut server);
+    let (_, full_s2c) = do_handshake(&mut client, &mut server);
     assert_eq!(client.tls13_tickets_received(), 2);
     assert_eq!(storage.puts(), 2);
     assert_eq!(storage.gets(), 0);
@@ -5175,7 +5170,6 @@ fn tls13_stateful_resumption() {
     // resumed
     let (mut client, mut server) = make_pair_for_arc_configs(&client_config, &server_config);
     let (resume_c2s, resume_s2c) = do_handshake(&mut client, &mut server);
-    assert!(resume_c2s > full_c2s);
     assert!(resume_s2c < full_s2c);
     assert_eq!(storage.puts(), 4);
     assert_eq!(storage.gets(), 0);
@@ -6084,17 +6078,24 @@ mod test_quic {
     fn test_quic_server_config_check() {
         let kt = KeyType::Ed25519;
         let provider = provider::default_provider();
+        let server_config =
+            make_server_config_with_versions(kt, &[&rustls::version::TLS13], &provider);
         assert_eq!(
-            make_server_config_with_versions(kt, &[&rustls::version::TLS13], &provider)
-                .check_quic(),
-            Ok(())
+            server_config
+                .quic_initial_suite()
+                .unwrap()
+                .suite
+                .common
+                .suite,
+            CipherSuite::TLS13_AES_128_GCM_SHA256
         );
 
         #[cfg(feature = "tls12")]
         assert_eq!(
             make_server_config_with_versions(kt, &[&rustls::version::TLS12], &provider)
-                .check_quic(),
-            Err(Error::General(
+                .quic_initial_suite()
+                .err(),
+            Some(Error::General(
                 "TLS 1.3 support is required for QUIC".into()
             ))
         );
@@ -6104,9 +6105,11 @@ mod test_quic {
             ..provider::default_provider()
         };
         assert_eq!(
-            make_server_config(kt, &no_quic_provider).check_quic(),
-            Err(Error::General(
-                "at least one ciphersuite must support QUIC".into()
+            make_server_config(kt, &no_quic_provider)
+                .quic_initial_suite()
+                .err(),
+            Some(Error::General(
+                "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into()
             ))
         );
 
@@ -6115,8 +6118,10 @@ mod test_quic {
             ..provider::default_provider()
         };
         assert_eq!(
-            make_server_config(kt, &aes_256_provider).check_quic(),
-            Err(Error::General(
+            make_server_config(kt, &aes_256_provider)
+                .quic_initial_suite()
+                .err(),
+            Some(Error::General(
                 "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into()
             ))
         );
@@ -6124,9 +6129,62 @@ mod test_quic {
         let mut server_config = make_server_config(kt, &provider);
         server_config.max_early_data_size = 5;
         assert_eq!(
-            server_config.check_quic(),
-            Err(Error::General(
+            server_config.quic_initial_suite().err(),
+            Some(Error::General(
                 "QUIC sessions must set a max early data of 0 or 2^32-1".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_quic_client_config_check() {
+        let kt = KeyType::Ed25519;
+        let provider = provider::default_provider();
+        let client_config =
+            make_client_config_with_versions(kt, &[&rustls::version::TLS13], &provider);
+        assert_eq!(
+            client_config
+                .check_quic()
+                .unwrap()
+                .suite
+                .common
+                .suite,
+            CipherSuite::TLS13_AES_128_GCM_SHA256
+        );
+
+        #[cfg(feature = "tls12")]
+        assert_eq!(
+            make_client_config_with_versions(kt, &[&rustls::version::TLS12], &provider)
+                .check_quic()
+                .err(),
+            Some(Error::General(
+                "TLS 1.3 support is required for QUIC".into()
+            ))
+        );
+
+        let no_quic_provider = CryptoProvider {
+            cipher_suites: vec![TLS13_AES_128_GCM_SHA256_WITHOUT_QUIC],
+            ..provider::default_provider()
+        };
+        assert_eq!(
+            make_client_config(kt, &no_quic_provider)
+                .check_quic()
+                .err(),
+            Some(Error::General(
+                "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into()
+            ))
+        );
+
+        let aes_256_provider = CryptoProvider {
+            cipher_suites: vec![provider::cipher_suite::TLS13_AES_256_GCM_SHA384],
+            ..provider::default_provider()
+        };
+        assert_eq!(
+            make_client_config(kt, &aes_256_provider)
+                .check_quic()
+                .err(),
+            Some(Error::General(
+                "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into()
             ))
         );
     }
@@ -6311,13 +6369,13 @@ mod test_quic {
 
     #[test]
     fn client_rejects_server_choosing_non_quic_suite() {
-        // we support [TLS13_AES_128_GCM_SHA256_WITHOUT_QUIC, TLS13_AES_256_GCM_SHA384].  our
-        // offer is [TLS13_AES_256_GCM_SHA384].  The server chooses TLS13_AES_128_GCM_SHA256_WITHOUT_QUIC
+        // we support [TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384_WITHOUT_QUIC].  our
+        // offer is [TLS13_AES_128_GCM_SHA256].  The server chooses TLS13_AES_256_GCM_SHA384_WITHOUT_QUIC
         // which we should reject.
         let provider = CryptoProvider {
             cipher_suites: vec![
-                TLS13_AES_128_GCM_SHA256_WITHOUT_QUIC,
-                provider::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                provider::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                TLS13_AES_256_GCM_SHA384_WITHOUT_QUIC,
             ],
             kx_groups: vec![provider::kx_group::SECP256R1],
             ..provider::default_provider()
@@ -6336,7 +6394,7 @@ mod test_quic {
                         ProtocolVersion::TLSv1_2,
                         &[0x12; 32],
                         &[0],
-                        CipherSuite::TLS13_AES_128_GCM_SHA256,
+                        CipherSuite::TLS13_AES_256_GCM_SHA384,
                         vec![
                             encoding::Extension::new_versions_server_tls13(),
                             encoding::Extension::new_dummy_key_share_server()
@@ -6373,6 +6431,32 @@ mod test_quic {
     /// nb. `Option::unwrap` is not const until rust 1.83.
     const TLS13_AES_128_GCM_SHA256_INNER: &Tls13CipherSuite =
         match provider::cipher_suite::TLS13_AES_128_GCM_SHA256.tls13() {
+            Some(inner) => inner,
+            None => unreachable!(),
+        };
+
+    /// TLS13_AES_256_GCM_SHA384 which doesn't support QUIC.
+    const TLS13_AES_256_GCM_SHA384_WITHOUT_QUIC: SupportedCipherSuite =
+        SupportedCipherSuite::Tls13(&Tls13CipherSuite {
+            common: CipherSuiteCommon {
+                suite: TLS13_AES_256_GCM_SHA384_INNER
+                    .common
+                    .suite,
+                hash_provider: TLS13_AES_256_GCM_SHA384_INNER
+                    .common
+                    .hash_provider,
+                confidentiality_limit: TLS13_AES_256_GCM_SHA384_INNER
+                    .common
+                    .confidentiality_limit,
+            },
+            hkdf_provider: TLS13_AES_256_GCM_SHA384_INNER.hkdf_provider,
+            aead_alg: TLS13_AES_256_GCM_SHA384_INNER.aead_alg,
+            quic: None,
+        });
+
+    /// nb. `Option::unwrap` is not const until rust 1.83.
+    const TLS13_AES_256_GCM_SHA384_INNER: &Tls13CipherSuite =
+        match provider::cipher_suite::TLS13_AES_256_GCM_SHA384.tls13() {
             Some(inner) => inner,
             None => unreachable!(),
         };
@@ -6904,20 +6988,20 @@ fn test_client_sends_share_for_less_preferred_group() {
     let shared_storage = Arc::new(ClientStorage::new());
     let provider = provider::default_provider();
 
-    // first, client sends a secp384r1 share and server agrees. secp384r1 is inserted
+    // first, client sends a secp256r1 share and server agrees. secp256r1 is inserted
     //   into kx group cache.
     let mut client_config_1 = make_client_config_with_kx_groups(
         KeyType::Rsa2048,
-        vec![provider::kx_group::SECP384R1],
+        vec![provider::kx_group::SECP256R1],
         &provider,
     );
     client_config_1.resumption = Resumption::store(shared_storage.clone());
 
-    // second, client supports (x25519, secp384r1) and so kx group cache
+    // second, client supports (x25519, secp256r1) and so kx group cache
     //   contains a supported but less-preferred group.
     let mut client_config_2 = make_client_config_with_kx_groups(
         KeyType::Rsa2048,
-        vec![provider::kx_group::X25519, provider::kx_group::SECP384R1],
+        vec![provider::kx_group::X25519, provider::kx_group::SECP256R1],
         &provider,
     );
     client_config_2.resumption = Resumption::store(shared_storage.clone());
@@ -6935,7 +7019,7 @@ fn test_client_sends_share_for_less_preferred_group() {
         client_1
             .negotiated_key_exchange_group()
             .map(|kxg| kxg.name()),
-        Some(NamedGroup::secp384r1)
+        Some(NamedGroup::secp256r1)
     );
     assert_eq!(client_1.handshake_kind(), Some(HandshakeKind::Full));
 
@@ -6944,10 +7028,10 @@ fn test_client_sends_share_for_less_preferred_group() {
     assert_eq!(ops.len(), 7);
     assert!(matches!(
         ops[3],
-        ClientStorageOp::SetKxHint(_, rustls::NamedGroup::secp384r1)
+        ClientStorageOp::SetKxHint(_, rustls::NamedGroup::secp256r1)
     ));
 
-    // second handshake; HRR'd from secp384r1 to X25519
+    // second handshake; HRR'd from secp256r1 to X25519
     let (mut client_2, mut server) = make_pair_for_configs(client_config_2, server_config);
     do_handshake(&mut client_2, &mut server);
     assert_eq!(
@@ -6960,6 +7044,37 @@ fn test_client_sends_share_for_less_preferred_group() {
         client_2.handshake_kind(),
         Some(HandshakeKind::FullWithHelloRetryRequest)
     );
+}
+
+#[cfg(feature = "aws_lc_rs")]
+#[test]
+fn test_server_prefers_post_quantum_group() {
+    if !provider_is_aws_lc_rs() {
+        return;
+    }
+
+    // client prefers (and sends a share for) a classical group, but also supports a
+    // post-quantum secure group: the server should select the latter.
+    let provider = provider::default_provider();
+    let client_config = make_client_config_with_kx_groups(
+        KeyType::Rsa2048,
+        vec![
+            provider::kx_group::X25519,
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        ],
+        &provider,
+    );
+    let server_config = make_server_config(KeyType::Rsa2048, &provider);
+
+    let (mut client, mut server) = make_pair_for_configs(client_config, server_config);
+    do_handshake(&mut client, &mut server);
+    assert_eq!(
+        client
+            .negotiated_key_exchange_group()
+            .map(|kxg| kxg.name()),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
 }
 
 #[cfg(feature = "tls12")]
@@ -7954,6 +8069,7 @@ fn test_debug_server_name_from_string() {
 }
 
 #[cfg(all(feature = "ring", feature = "aws_lc_rs"))]
+#[expect(deprecated)]
 #[test]
 fn test_explicit_provider_selection() {
     let client_config = finish_client_config(
@@ -9532,16 +9648,18 @@ fn tls13_packed_handshake() {
 
     // regression test for https://github.com/rustls/rustls/issues/2040
     // (did not affect the buffered api)
-    let client_config = ClientConfig::builder_with_provider(unsafe_plaintext_crypto_provider(
-        provider::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(MockServerVerifier::rejects_certificate(
-        CertificateError::UnknownIssuer.into(),
-    )))
-    .with_no_client_auth();
+    let client_config =
+        ClientConfig::builder_with_provider(unsafe_plaintext_crypto_provider(CryptoProvider {
+            kx_groups: vec![provider::kx_group::X25519],
+            ..provider::default_provider()
+        }))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(MockServerVerifier::rejects_certificate(
+            CertificateError::UnknownIssuer.into(),
+        )))
+        .with_no_client_auth();
 
     let mut client =
         ClientConnection::new(Arc::new(client_config), server_name("localhost")).unwrap();
@@ -9598,13 +9716,462 @@ fn large_client_hello_acceptor() {
 }
 
 #[test]
+fn test_client_key_shares_with_default_provider() {
+    let client_config = make_client_config(KeyType::Rsa2048, &provider::default_provider());
+    let expected: &[NamedGroup] = match (provider_is_aws_lc_rs(), provider_is_fips()) {
+        (true, _) => &[NamedGroup::X25519MLKEM768, NamedGroup::secp384r1],
+        (false, _) => &[NamedGroup::secp384r1],
+    };
+    assert_eq!(key_shares_sent(client_config), expected);
+}
+
+#[cfg(feature = "impersonate")]
+#[test]
+fn browser_profiles_keep_their_key_shares() {
+    use rustls::client::BrowserEmulator;
+
+    if !provider_is_aws_lc_rs() || provider_is_fips() {
+        return;
+    }
+
+    let mut config = make_client_config(KeyType::Rsa2048, &provider::default_provider());
+    let mut chrome = BrowserEmulator::chrome("158").unwrap();
+    chrome.named_groups = Some(vec![
+        NamedGroup::GREASE,
+        NamedGroup::X25519MLKEM768,
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
+    ]);
+    config.browser_emulation = Some(chrome);
+    let shares = key_shares_sent(config.clone());
+    assert!(matches!(
+        shares.as_slice(),
+        [
+            NamedGroup::GREASE | NamedGroup::Unknown(_),
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+        ]
+    ));
+
+    let mut firefox = BrowserEmulator::firefox("150").unwrap();
+    firefox.named_groups = Some(vec![
+        NamedGroup::X25519MLKEM768,
+        NamedGroup::X25519,
+        NamedGroup::secp256r1,
+        NamedGroup::secp384r1,
+    ]);
+    config.browser_emulation = Some(firefox);
+    assert_eq!(
+        key_shares_sent(config),
+        [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1
+        ],
+    );
+}
+
+/// Returns the groups of the key shares in the first `ClientHello` for `client_config`.
+fn key_shares_sent(client_config: ClientConfig) -> Vec<NamedGroup> {
+    let mut client = ClientConnection::new(
+        Arc::new(client_config),
+        ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    let mut flight = Vec::new();
+    client.write_tls(&mut flight).unwrap();
+    encoding::client_hello_key_share_groups(&flight)
+}
+
+#[cfg(feature = "aws_lc_rs")]
+#[test]
+fn test_default_key_shares_are_post_quantum_and_classical() {
+    if !provider_is_aws_lc_rs() {
+        return;
+    }
+
+    check_key_shares(
+        &PostQuantumAndClassical,
+        &[
+            provider::kx_group::SECP256R1,
+            provider::kx_group::X25519,
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            rustls::crypto::aws_lc_rs::kx_group::MLKEM768,
+        ],
+        &[rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        &[NamedGroup::secp256r1, NamedGroup::X25519MLKEM768],
+        NamedGroup::X25519MLKEM768,
+        HandshakeKind::Full,
+    );
+}
+
+#[test]
+fn test_default_key_shares_without_post_quantum_groups() {
+    check_key_shares(
+        &PostQuantumAndClassical,
+        &[provider::kx_group::X25519, provider::kx_group::SECP256R1],
+        &[provider::kx_group::X25519, provider::kx_group::SECP256R1],
+        &[NamedGroup::X25519],
+        NamedGroup::X25519,
+        HandshakeKind::Full,
+    );
+}
+
+#[cfg(feature = "aws_lc_rs")]
+#[test]
+fn test_default_key_shares_with_only_post_quantum_groups() {
+    if !provider_is_aws_lc_rs() {
+        return;
+    }
+
+    check_key_shares(
+        &PostQuantumAndClassical,
+        &[
+            rustls::crypto::aws_lc_rs::kx_group::MLKEM768,
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        ],
+        &[rustls::crypto::aws_lc_rs::kx_group::MLKEM768],
+        &[NamedGroup::MLKEM768],
+        NamedGroup::MLKEM768,
+        HandshakeKind::Full,
+    );
+}
+
+#[cfg(feature = "aws_lc_rs")]
+#[test]
+fn test_default_key_shares_with_several_hybrid_groups() {
+    if !provider_is_aws_lc_rs() {
+        return;
+    }
+
+    check_key_shares(
+        &PostQuantumAndClassical,
+        &[
+            rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024,
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            provider::kx_group::SECP384R1,
+        ],
+        &[provider::kx_group::SECP384R1],
+        &[NamedGroup::secp384r1MLKEM1024, NamedGroup::secp384r1],
+        NamedGroup::secp384r1,
+        HandshakeKind::Full,
+    );
+}
+
+#[cfg(feature = "aws_lc_rs")]
+#[test]
+fn test_default_key_shares_with_classical_group_before_hybrid() {
+    if !provider_is_aws_lc_rs() {
+        return;
+    }
+
+    check_key_shares(
+        &PostQuantumAndClassical,
+        &[
+            provider::kx_group::SECP384R1,
+            rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024,
+        ],
+        &[rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024],
+        &[NamedGroup::secp384r1, NamedGroup::secp384r1MLKEM1024],
+        NamedGroup::secp384r1MLKEM1024,
+        HandshakeKind::Full,
+    );
+}
+
+#[test]
+fn test_client_sends_selected_key_shares() {
+    static KEY_SHARE_SELECTOR: MockKeyShareSelector = MockKeyShareSelector {
+        hint: None,
+        selection: KeyShareSelection::new().with(0).with(1),
+    };
+    check_key_shares(
+        &KEY_SHARE_SELECTOR,
+        &[
+            provider::kx_group::X25519,
+            provider::kx_group::SECP256R1,
+            provider::kx_group::SECP384R1,
+        ],
+        &[provider::kx_group::SECP256R1, provider::kx_group::SECP384R1],
+        &[NamedGroup::X25519, NamedGroup::secp256r1],
+        NamedGroup::secp384r1,
+        HandshakeKind::FullWithHelloRetryRequest,
+    );
+}
+
+#[test]
+fn test_client_sends_no_key_shares() {
+    static KEY_SHARE_SELECTOR: MockKeyShareSelector = MockKeyShareSelector {
+        hint: None,
+        selection: KeyShareSelection::new(),
+    };
+    check_key_shares(
+        &KEY_SHARE_SELECTOR,
+        &[
+            provider::kx_group::X25519,
+            provider::kx_group::SECP256R1,
+            provider::kx_group::SECP384R1,
+        ],
+        &[provider::kx_group::SECP384R1],
+        &[],
+        NamedGroup::secp384r1,
+        HandshakeKind::FullWithHelloRetryRequest,
+    );
+}
+
+#[cfg(feature = "aws_lc_rs")]
+#[test]
+fn test_client_selects_hybrid_and_its_component() {
+    if !provider_is_aws_lc_rs() {
+        return;
+    }
+
+    static KEY_SHARE_SELECTOR: MockKeyShareSelector = MockKeyShareSelector {
+        hint: None,
+        selection: KeyShareSelection::new().with(0).with(1),
+    };
+    check_key_shares(
+        &KEY_SHARE_SELECTOR,
+        &[
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            provider::kx_group::X25519,
+        ],
+        &[provider::kx_group::X25519],
+        &[NamedGroup::X25519MLKEM768, NamedGroup::X25519],
+        NamedGroup::X25519,
+        HandshakeKind::Full,
+    );
+}
+
+#[cfg(feature = "aws_lc_rs")]
+#[test]
+fn test_client_selects_hybrid_without_its_component() {
+    if !provider_is_aws_lc_rs() {
+        return;
+    }
+
+    static KEY_SHARE_SELECTOR: MockKeyShareSelector = MockKeyShareSelector {
+        hint: None,
+        selection: KeyShareSelection::new().with(0),
+    };
+    check_key_shares(
+        &KEY_SHARE_SELECTOR,
+        &[
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            provider::kx_group::X25519,
+        ],
+        &[provider::kx_group::X25519],
+        &[NamedGroup::X25519MLKEM768],
+        NamedGroup::X25519,
+        HandshakeKind::FullWithHelloRetryRequest,
+    );
+}
+
+#[cfg(feature = "aws_lc_rs")]
+#[test]
+fn test_client_selects_component_before_hybrid() {
+    if !provider_is_aws_lc_rs() {
+        return;
+    }
+
+    static KEY_SHARE_SELECTOR: MockKeyShareSelector = MockKeyShareSelector {
+        hint: None,
+        selection: KeyShareSelection::new().with(0).with(1),
+    };
+    check_key_shares(
+        &KEY_SHARE_SELECTOR,
+        &[
+            provider::kx_group::X25519,
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        ],
+        &[provider::kx_group::X25519],
+        &[NamedGroup::X25519, NamedGroup::X25519MLKEM768],
+        NamedGroup::X25519,
+        HandshakeKind::Full,
+    );
+}
+
+#[test]
+fn test_client_key_share_selector_receives_hint() {
+    let provider = provider::default_provider();
+    let resumption = Resumption::store(Arc::new(rustls::client::ClientSessionMemoryCache::new(32)));
+
+    let mut client_config_1 = make_client_config_with_kx_groups(
+        KeyType::Rsa2048,
+        vec![provider::kx_group::SECP384R1],
+        &provider,
+    );
+    client_config_1.resumption = resumption.clone();
+    static KEY_SHARE_SELECTOR_1: MockKeyShareSelector = MockKeyShareSelector {
+        hint: None,
+        selection: KeyShareSelection::new().with(0),
+    };
+    client_config_1.kx_selector = &KEY_SHARE_SELECTOR_1;
+
+    let mut client_config_2 = make_client_config_with_kx_groups(
+        KeyType::Rsa2048,
+        vec![provider::kx_group::X25519, provider::kx_group::SECP384R1],
+        &provider,
+    );
+    client_config_2.resumption = resumption;
+    static KEY_SHARE_SELECTOR_2: MockKeyShareSelector = MockKeyShareSelector {
+        hint: Some(1),
+        selection: KeyShareSelection::new().with(1),
+    };
+    client_config_2.kx_selector = &KEY_SHARE_SELECTOR_2;
+
+    let server_config = Arc::new(make_server_config_with_kx_groups(
+        KeyType::Rsa2048,
+        vec![provider::kx_group::SECP384R1],
+        &provider,
+    ));
+
+    for client_config in [client_config_1, client_config_2] {
+        let (mut client, mut server) =
+            make_pair_for_arc_configs(&Arc::new(client_config), &server_config);
+        do_handshake(&mut client, &mut server);
+        assert_eq!(
+            client
+                .negotiated_key_exchange_group()
+                .map(|kxg| kxg.name()),
+            Some(NamedGroup::secp384r1)
+        );
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+    }
+}
+
+#[test]
+fn test_client_rejects_hrr_for_any_offered_key_share() {
+    let provider = provider::default_provider();
+    let groups = vec![provider::kx_group::X25519, provider::kx_group::SECP256R1];
+    let mut client_config =
+        make_client_config_with_kx_groups(KeyType::Rsa2048, groups.clone(), &provider);
+    static KEY_SHARE_SELECTOR: MockKeyShareSelector = MockKeyShareSelector {
+        hint: None,
+        selection: KeyShareSelection::new().with(0).with(1),
+    };
+    client_config.kx_selector = &KEY_SHARE_SELECTOR;
+
+    // the other client sends only an X25519 share, so the server retries for secp256r1
+    assert_eq!(
+        reply_to_other_client_hello(
+            client_config,
+            make_client_config_with_kx_groups(KeyType::Rsa2048, groups, &provider),
+            make_server_config_with_kx_groups(
+                KeyType::Rsa2048,
+                vec![provider::kx_group::SECP256R1],
+                &provider,
+            ),
+        ),
+        PeerMisbehaved::IllegalHelloRetryRequestWithOfferedGroup.into()
+    );
+}
+
+#[test]
+fn test_client_rejects_server_hello_for_unoffered_key_share() {
+    let provider = provider::default_provider();
+    let groups = vec![provider::kx_group::X25519, provider::kx_group::SECP256R1];
+    let mut client_config =
+        make_client_config_with_kx_groups(KeyType::Rsa2048, groups.clone(), &provider);
+    static KEY_SHARE_SELECTOR: MockKeyShareSelector = MockKeyShareSelector {
+        hint: None,
+        selection: KeyShareSelection::new().with(1),
+    };
+    client_config.kx_selector = &KEY_SHARE_SELECTOR;
+
+    // the other client sends an X25519 share, which the server accepts
+    assert_eq!(
+        reply_to_other_client_hello(
+            client_config,
+            make_client_config_with_kx_groups(KeyType::Rsa2048, groups.clone(), &provider),
+            make_server_config_with_kx_groups(KeyType::Rsa2048, groups, &provider),
+        ),
+        PeerMisbehaved::WrongGroupForKeyShare.into()
+    );
+}
+
+/// Handshakes with `selector` on a client supporting `client_groups`, and a server
+/// supporting `server_groups`.
+///
+/// Checks the client sent key shares for `expected_shares`, then negotiated `expected_group`.
+fn check_key_shares(
+    selector: &'static dyn KeyShareSelector,
+    client_groups: &[&'static dyn SupportedKxGroup],
+    server_groups: &[&'static dyn SupportedKxGroup],
+    expected_shares: &[NamedGroup],
+    expected_group: NamedGroup,
+    expected_hs_kind: HandshakeKind,
+) {
+    let provider = provider::default_provider();
+    let mut client_config =
+        make_client_config_with_kx_groups(KeyType::Rsa2048, client_groups.to_vec(), &provider);
+    client_config.kx_selector = selector;
+    let server_config =
+        make_server_config_with_kx_groups(KeyType::Rsa2048, server_groups.to_vec(), &provider);
+    let (mut client, mut server) = make_pair_for_configs(client_config, server_config);
+
+    let mut flight = Vec::new();
+    client.write_tls(&mut flight).unwrap();
+    assert_eq!(
+        encoding::client_hello_key_share_groups(&flight),
+        expected_shares
+    );
+    server
+        .read_tls(&mut flight.as_slice())
+        .unwrap();
+    server.process_new_packets().unwrap();
+
+    do_handshake(&mut client, &mut server);
+    assert_eq!(
+        client
+            .negotiated_key_exchange_group()
+            .map(|kxg| kxg.name()),
+        Some(expected_group)
+    );
+    assert_eq!(client.handshake_kind(), Some(expected_hs_kind));
+}
+
+/// Gives `client_config`'s client the server's reply to `other_config`'s `ClientHello`.
+fn reply_to_other_client_hello(
+    client_config: ClientConfig,
+    other_config: ClientConfig,
+    server_config: ServerConfig,
+) -> Error {
+    let (mut client, mut server) = make_pair_for_configs(client_config, server_config.clone());
+    let (mut other, _) = make_pair_for_configs(other_config, server_config);
+
+    transfer(&mut other, &mut server);
+    server.process_new_packets().unwrap();
+    transfer(&mut server, &mut client);
+    client
+        .process_new_packets()
+        .unwrap_err()
+}
+
+#[derive(Debug)]
+struct MockKeyShareSelector {
+    hint: Option<usize>,
+    selection: KeyShareSelection,
+}
+
+impl KeyShareSelector for MockKeyShareSelector {
+    fn select_key_shares(
+        &self,
+        hint: Option<usize>,
+        _supported: &[&'static dyn SupportedKxGroup],
+    ) -> KeyShareSelection {
+        assert_eq!(hint, self.hint, "unexpected hint to select_key_shares()");
+        self.selection
+    }
+}
+
+#[test]
 fn hybrid_kx_component_share_offered_but_server_chooses_something_else() {
     let kt = KeyType::Rsa2048;
     let client_config = finish_client_config(
         kt,
         ClientConfig::builder_with_provider(
             CryptoProvider {
-                kx_groups: vec![&FakeHybrid, provider::kx_group::SECP384R1],
+                kx_groups: vec![&FakeHybrid, provider::kx_group::SECP256R1],
                 ..provider::default_provider()
             }
             .into(),
