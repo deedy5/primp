@@ -119,7 +119,7 @@ impl Http1Pool {
     ) -> Self {
         Http1Pool {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            max_idle_entries: max_idle_entries.max(1),
+            max_idle_entries,
             idle_timeout,
             cleanup_handle: Arc::new(Mutex::new(None)),
             is_owner: true,
@@ -127,6 +127,9 @@ impl Http1Pool {
     }
 
     fn spawn_idle_cleanup(&self) {
+        if self.max_idle_entries == 0 {
+            return;
+        }
         let Some(timeout) = self.idle_timeout.filter(|timeout| !timeout.is_zero()) else {
             return;
         };
@@ -435,7 +438,8 @@ fn host_authority(uri: &Uri) -> Option<String> {
 }
 /// Park the most recently returned sender.
 fn return_sender(pool: &Http1Pool, key: &str, sender: SendRequest, tls_info: Option<TlsInfo>) {
-    if pool.idle_timeout == Some(Duration::ZERO) {
+    if pool.max_idle_entries == 0 || pool.idle_timeout == Some(Duration::ZERO) || sender.is_closed()
+    {
         drop(sender);
         return_sender_discard(pool, key);
         return;
@@ -528,7 +532,11 @@ impl http_body::Body for PoolReturningBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let frame = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(&frame, Poll::Ready(Some(Err(_)))) && self.sender.take().is_some() {
+            return_sender_discard(&self.pool, &self.key);
+        }
+        frame
     }
 }
 
@@ -566,6 +574,23 @@ mod tests {
                     .unwrap();
             });
         (response.unwrap(), peer)
+    }
+
+    #[tokio::test]
+    async fn failed_body_does_not_replace_parked_sender() {
+        use http_body_util::BodyExt as _;
+
+        let pool = Http1Pool::new();
+        let key = "http:failed-body.example.com:80";
+        let (response, peer) = request_with_pending_body(&pool, key).await;
+        let (spare, _spare_peer) = tokio::io::duplex(4096);
+        pool.insert(key.to_owned(), Box::new(spare), None)
+            .await
+            .unwrap()
+            .park();
+        drop(peer);
+        assert!(response.into_body().collect().await.is_err());
+        assert!(pool.get(key).is_some());
     }
 
     /// Regression test for Issue 10: when `get()`'s readiness probe fails
@@ -616,6 +641,7 @@ mod tests {
             let _ = fresh_server
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
                 .await;
+            let _ = fresh_server.read(&mut buf).await;
         });
         let resp = pool
             .request(
@@ -939,6 +965,7 @@ mod tests {
             let _ = idle_server
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nidle-ok")
                 .await;
+            let _ = idle_server.read(&mut buf).await;
         });
         let idle_guard = pool
             .insert(key.clone(), Box::new(idle_client), None)

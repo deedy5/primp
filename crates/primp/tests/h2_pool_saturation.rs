@@ -1,9 +1,6 @@
 //! Sustained-concurrency behavior of the h2 pool: many concurrent requests
-//! against a single pooled connection must all eventually succeed. A waiter
-//! parked on the Busy branch loses the wake-up race once per freed slot;
-//! under heavy load that must not trip an artificial loop cap (regression:
-//! the counter used to count Busy-waiter cycles, failing requests with a bare
-//! string error after 1000 wake-up races).
+//! against a single pooled connection must all eventually succeed even when
+//! the peer has a small stream limit.
 
 use std::time::Duration;
 
@@ -12,9 +9,7 @@ use primp::Client;
 mod support;
 use support::server;
 
-/// ~1100 concurrent requests against one slow h2 connection (pool gate 2 →
-/// 1 in-flight at a time): the last winner accumulates ~1100 wake-up races,
-/// which previously tripped the 1000-iteration cap.
+/// ~1100 concurrent requests against one slow h2 connection.
 #[tokio::test]
 async fn many_concurrent_requests_all_succeed_on_one_saturated_connection() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -22,6 +17,7 @@ async fn many_concurrent_requests_all_succeed_on_one_saturated_connection() {
     let server = tokio::spawn(async move {
         let (io, _) = listener.accept().await.unwrap();
         let mut conn = h2::server::Builder::new()
+            .max_concurrent_streams(2)
             .handshake::<_, bytes::Bytes>(io)
             .await
             .unwrap();
@@ -36,7 +32,6 @@ async fn many_concurrent_requests_all_succeed_on_one_saturated_connection() {
     let client = Client::builder()
         .no_proxy()
         .http2_prior_knowledge()
-        .http2_max_concurrent_streams(2)
         .build()
         .unwrap();
 
@@ -84,6 +79,88 @@ async fn capacity_eviction_allows_an_active_response_to_finish() {
 
     drop(client);
     wait_for_disconnect(&mut second).await;
+}
+
+#[tokio::test]
+async fn retired_connection_drains_upload_after_early_response() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (io, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::Builder::new()
+                .initial_window_size(0)
+                .handshake::<_, bytes::Bytes>(io)
+                .await
+                .unwrap();
+            let (request, mut respond) = conn.accept().await.unwrap().unwrap();
+            respond
+                .send_response(http::Response::new(()), true)
+                .unwrap();
+
+            // A PONG confirms the client has processed the zero-window SETTINGS.
+            let mut ping = conn.ping_pong().unwrap();
+            tokio::select! {
+                pong = ping.ping(h2::Ping::opaque()) => { pong.unwrap(); }
+                _ = conn.accept() => panic!("expected the first connection to stay open"),
+            }
+            ready_tx.send(()).unwrap();
+            // The next request must open a new socket before this one can drain.
+            let (next_io, _) = listener.accept().await.unwrap();
+            conn.set_initial_window_size(65_535).unwrap();
+
+            let upload = async {
+                let mut body = request.into_body();
+                assert_eq!(body.data().await.unwrap().unwrap(), "upload");
+                while let Some(frame) = body.data().await {
+                    assert!(frame.unwrap().is_empty());
+                }
+                assert!(body.is_end_stream());
+            };
+            let next_request = async {
+                let mut conn = h2::server::handshake(next_io).await.unwrap();
+                let (_, mut respond) = conn.accept().await.unwrap().unwrap();
+                respond
+                    .send_response(http::Response::new(()), true)
+                    .unwrap();
+                std::future::poll_fn(|cx| conn.poll_closed(cx))
+                    .await
+                    .unwrap();
+            };
+            let ((), closed, ()) = tokio::join!(
+                upload,
+                std::future::poll_fn(|cx| conn.poll_closed(cx)),
+                next_request,
+            );
+            closed.unwrap();
+        });
+
+        let client = Client::builder()
+            .no_proxy()
+            .http2_prior_knowledge()
+            .pool_max_idle_per_host(0)
+            .http2_keep_alive_interval(Duration::from_millis(10))
+            .http2_keep_alive_while_idle(true)
+            .build()
+            .unwrap();
+        let body = http_body_util::StreamBody::new(futures_util::stream::once(async {
+            ready_rx.await.unwrap();
+            Ok::<_, std::io::Error>(http_body::Frame::data(bytes::Bytes::from_static(b"upload")))
+        }));
+        let first = client
+            .post(&url)
+            .body(primp::Body::wrap(body))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
+        server.await.unwrap();
+        // A retained completed response must not hold its socket open.
+        assert_eq!(first.status(), 200);
+    })
+    .await
+    .expect("retired connections must drain and close");
 }
 
 async fn wait_for_disconnect(server: &mut server::Server) {

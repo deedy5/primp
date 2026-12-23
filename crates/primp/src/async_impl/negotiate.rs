@@ -770,6 +770,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn tcp_idle_limit_is_per_origin_and_zero_disables_idle_reuse() {
+        for protocol in ["http/1.1", "h2"] {
+            for limit in [0, 1] {
+                let (first, accepts) =
+                    spawn_server(vec![protocol.as_bytes().into()], b"hello".to_vec()).await;
+                let (second, _) =
+                    spawn_server(vec![protocol.as_bytes().into()], b"hello".to_vec()).await;
+                let client = Client::builder()
+                    .no_proxy()
+                    .danger_accept_invalid_certs(true)
+                    .pool_max_idle_per_host(limit)
+                    .build()
+                    .unwrap();
+                for addr in [first, second, first] {
+                    let response = client.get(format!("https://{addr}/")).send().await.unwrap();
+                    assert_eq!(response.text().await.unwrap(), "hello");
+                }
+                assert_eq!(accepts.load(Ordering::SeqCst), 2 - limit, "{protocol}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_receive_stream_limit_does_not_serialize_outgoing_requests() {
+        let (addr, accepts) = spawn_server(vec![b"h2".into()], b"hello".to_vec()).await;
+        let client = Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .http2_max_concurrent_streams(1)
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let url = format!("https://{addr}/");
+        let first = client.get(&url).send().await.unwrap();
+        let second = client.get(&url).send().await.unwrap();
+        assert_eq!(first.text().await.unwrap(), "hello");
+        assert_eq!(second.text().await.unwrap(), "hello");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    }
+
     /// Server advertises both but ALPN-selects `http/1.1` first; the client must take HTTP/1.1 fallback on the *same* handshake and reuse it (exactly one handshake).
     #[tokio::test]
     async fn all_pref_http2_to_http1_single_handshake() {
