@@ -920,7 +920,7 @@ async fn http3_waiters_share_completed_connect_failure() {
 
 #[cfg(feature = "http3")]
 #[tokio::test]
-async fn http3_cross_origin_sweep_uses_time_since_last_body_finished() {
+async fn http3_idle_cleanup_closes_without_another_request() {
     use std::time::Duration;
 
     let mut first =
@@ -962,9 +962,8 @@ async fn http3_cross_origin_sweep_uses_time_since_last_body_finished() {
         1
     );
 
-    tokio::time::sleep(idle_timeout * 2).await;
-    client.get(&second_url).send().await.unwrap();
     wait_for_connection_closed(&mut first).await;
+    drop(client);
 }
 
 #[cfg(feature = "http3")]
