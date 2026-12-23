@@ -144,6 +144,12 @@ const PROFILES: &[(Impersonate, ChromiumRow)] = &[
         r#""Chromium";v="158", "Not.A/Brand";v="24", "Microsoft Edge";v="158""#,
         UpgradeFirst
     ),
+    edge_row!(
+        EdgeV159,
+        159,
+        r#""Microsoft Edge";v="159", "Not/A)Brand";v="8", "Chromium";v="159""#,
+        UpgradeFirst
+    ),
 ];
 
 fn profile(version: Impersonate) -> &'static ChromiumRow {
@@ -581,6 +587,45 @@ mod tests {
             super::super::compute_akamai_hash(&text),
             EDGE_AKAMAI_HASH,
             "Edge 158 akamai_hash mismatch"
+        );
+    }
+
+    // tls_real_profiles/edge_159.txt: upgrade-first order, own raw extension order.
+    const EDGE159_JA4: &str = "t13d1516h2_8daaf6152771_806a8c22fdea";
+    const EDGE159_JA4_RO: &str = "t13d1516h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_0012,fe0d,002d,000d,000a,0017,0033,0000,002b,ff01,44cd,0010,000b,001b,0005,0023_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const EDGE159_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0";
+
+    #[test]
+    fn edge159_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::EdgeV159);
+        assert_eq!(ja4, EDGE159_JA4, "Edge 159 JA4 mismatch");
+        assert_eq!(ja4_ro, EDGE159_JA4_RO, "Edge 159 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::EdgeV159, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            EDGE159_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            r#""Microsoft Edge";v="159", "Not/A)Brand";v="8", "Chromium";v="159""#,
+            "Edge 159 sec-ch-ua mismatch vs capture"
+        );
+        assert_eq!(
+            settings.http2.headers_order.clone().unwrap(),
+            super::super::header_order_upgrade_first_sec_chua_last().clone(),
+            "Edge 159 header order mismatch vs capture"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, EDGE_AKAMAI_TEXT, "Edge 159 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            EDGE_AKAMAI_HASH,
+            "Edge 159 akamai_hash mismatch"
         );
     }
 }

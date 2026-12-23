@@ -319,6 +319,7 @@ mod cert_compression_tests {
             Impersonate::ChromeV156,
             Impersonate::ChromeV157,
             Impersonate::ChromeV158,
+            Impersonate::ChromeV159,
             Impersonate::EdgeV149,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
@@ -329,6 +330,7 @@ mod cert_compression_tests {
             Impersonate::EdgeV156,
             Impersonate::EdgeV157,
             Impersonate::EdgeV158,
+            Impersonate::EdgeV159,
             Impersonate::OperaV132,
             Impersonate::OperaV133,
             Impersonate::OperaV134,
@@ -339,6 +341,7 @@ mod cert_compression_tests {
             Impersonate::OperaV139,
             Impersonate::OperaV140,
             Impersonate::OperaV141,
+            Impersonate::OperaV142,
         ] {
             let algs = advertised_algorithms(imp);
             assert_eq!(
@@ -404,6 +407,7 @@ mod cert_compression_tests {
             Impersonate::ChromeV156,
             Impersonate::ChromeV157,
             Impersonate::ChromeV158,
+            Impersonate::ChromeV159,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
             Impersonate::EdgeV152,
@@ -413,6 +417,7 @@ mod cert_compression_tests {
             Impersonate::EdgeV156,
             Impersonate::EdgeV157,
             Impersonate::EdgeV158,
+            Impersonate::EdgeV159,
             Impersonate::OperaV134,
             Impersonate::OperaV135,
             Impersonate::OperaV136,
@@ -421,6 +426,7 @@ mod cert_compression_tests {
             Impersonate::OperaV139,
             Impersonate::OperaV140,
             Impersonate::OperaV141,
+            Impersonate::OperaV142,
         ] {
             let schemes = advertised_signature_schemes(imp);
             assert_eq!(
@@ -531,6 +537,7 @@ mod cert_compression_tests {
             Impersonate::ChromeV156,
             Impersonate::ChromeV157,
             Impersonate::ChromeV158,
+            Impersonate::ChromeV159,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
             Impersonate::EdgeV152,
@@ -540,6 +547,7 @@ mod cert_compression_tests {
             Impersonate::EdgeV156,
             Impersonate::EdgeV157,
             Impersonate::EdgeV158,
+            Impersonate::EdgeV159,
             Impersonate::OperaV134,
             Impersonate::OperaV135,
             Impersonate::OperaV136,
@@ -548,6 +556,7 @@ mod cert_compression_tests {
             Impersonate::OperaV139,
             Impersonate::OperaV140,
             Impersonate::OperaV141,
+            Impersonate::OperaV142,
         ] {
             let advertised = advertised_signature_schemes(imp);
             assert!(

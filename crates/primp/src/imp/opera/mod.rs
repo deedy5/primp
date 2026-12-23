@@ -168,6 +168,14 @@ const PROFILES: &[(Impersonate, ChromiumRow)] = &[
         SecChUaFirst,
         Some(OPERA_ACCEPT_JXL)
     ),
+    opera_row!(
+        OperaV142,
+        142,
+        159,
+        r#""Opera";v="142", "Not/A)Brand";v="8", "Chromium";v="159""#,
+        SecChUaFirst,
+        Some(OPERA_ACCEPT_JXL)
+    ),
 ];
 
 fn profile(version: Impersonate) -> &'static ChromiumRow {
@@ -652,6 +660,49 @@ mod tests {
             super::super::compute_akamai_hash(&text),
             OPERA_AKAMAI_HASH,
             "Opera 141 akamai_hash mismatch"
+        );
+    }
+
+    // tls_real_profiles/opera_142.txt: Chrome-159 base, sec-ch-ua first, JXL accept.
+    const OPERA142_JA4: &str = "t13d1517h2_8daaf6152771_cb7bf5808d99";
+    const OPERA142_JA4_RO: &str = "t13d1517h2_1301,1302,1303,c02b,c02f,c02c,c030,cca9,cca8,c013,c014,009c,009d,002f,0035_ff01,000a,000d,ca34,44cd,0017,0012,0005,0000,002b,001b,002d,0010,fe0d,0033,000b,0023_0904,0905,0906,0403,0804,0401,0503,0805,0501,0806,0601";
+    const OPERA142_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 OPR/142.0.0.0";
+    const OPERA142_SEC_CH_UA: &str = r#""Opera";v="142", "Not/A)Brand";v="8", "Chromium";v="159""#;
+
+    #[test]
+    fn opera142_offline() {
+        let (ja4, ja4_ro) = super::super::extract_ja4(Impersonate::OperaV142);
+        assert_eq!(ja4, OPERA142_JA4, "Opera 142 JA4 mismatch");
+        assert_eq!(ja4_ro, OPERA142_JA4_RO, "Opera 142 JA4_ro mismatch");
+        let settings = get_browser_settings(Impersonate::OperaV142, Some(ImpersonateOS::Linux));
+        assert_eq!(
+            settings
+                .headers
+                .get("user-agent")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            OPERA142_USER_AGENT
+        );
+        assert_eq!(
+            settings.headers.get("sec-ch-ua").unwrap().to_str().unwrap(),
+            OPERA142_SEC_CH_UA
+        );
+        assert_eq!(
+            settings.headers.get("accept").unwrap().to_str().unwrap(),
+            super::OPERA_ACCEPT_JXL,
+            "Opera 142 must send the JXL accept per capture"
+        );
+        assert!(
+            settings.headers.get("cache-control").is_none(),
+            "Opera 142 must not send cache-control"
+        );
+        let text = super::super::compute_akamai_text(&settings.http2);
+        assert_eq!(text, OPERA_AKAMAI_TEXT, "Opera 142 akamai_text mismatch");
+        assert_eq!(
+            super::super::compute_akamai_hash(&text),
+            OPERA_AKAMAI_HASH,
+            "Opera 142 akamai_hash mismatch"
         );
     }
 }
