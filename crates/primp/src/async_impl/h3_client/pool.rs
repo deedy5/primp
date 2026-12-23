@@ -37,6 +37,9 @@ impl Drop for Pool {
         // Drop pooled senders; an active body keeps its driver alive.
         if self.is_owner {
             let mut inner = recover_lock(&self.inner);
+            if let Some(task) = inner.cleanup_task.take() {
+                task.abort();
+            }
             for conn in inner.idle_conns.values_mut() {
                 conn.retire_driver();
             }
@@ -130,6 +133,7 @@ impl Pool {
                 idle_conns: HashMap::new(),
                 timeout,
                 max_connections,
+                cleanup_task: None,
             })),
             is_owner: true,
         }
@@ -195,8 +199,48 @@ impl Pool {
             Arc::clone(&idle_timeout),
         );
         inner.insert(key, conn);
+        self.spawn_idle_cleanup(&mut inner);
 
         caller
+    }
+
+    fn spawn_idle_cleanup(&self, inner: &mut PoolInner) {
+        let Some(timeout) = inner.timeout else {
+            return;
+        };
+        if inner.idle_conns.is_empty()
+            || inner
+                .cleanup_task
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+
+        let interval = (timeout / 2).max(Duration::from_millis(1));
+        let pool = Arc::downgrade(&self.inner);
+        inner.cleanup_task = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(pool) = pool.upgrade() else {
+                    break;
+                };
+                let mut inner = recover_lock(&pool);
+                // An owner can abort this task while it waits for the lock.
+                if inner
+                    .cleanup_task
+                    .as_ref()
+                    .is_none_or(|task| task.id() != tokio::task::id())
+                {
+                    break;
+                }
+                inner.sweep_expired();
+                if inner.idle_conns.is_empty() {
+                    inner.cleanup_task.take();
+                    break;
+                }
+            }
+        }));
     }
 }
 
@@ -205,6 +249,7 @@ struct PoolInner {
     idle_conns: HashMap<Key, PoolConnection>,
     timeout: Option<Duration>,
     max_connections: usize,
+    cleanup_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl PoolInner {
@@ -242,7 +287,7 @@ impl PoolInner {
         self.idle_conns.insert(key, conn);
     }
 
-    /// Lazily drop entries that are invalid or past the idle timeout,
+    /// Drop entries that are invalid or past the idle timeout,
     /// mirroring the h2 pool's `clear_expired` gating (`active_streams == 0`).
     /// Invalid entries are dropped regardless of borrowers: their driver has
     /// already signalled close. Active bodies keep a retired driver alive
