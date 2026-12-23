@@ -70,7 +70,7 @@ const GREASE_EXT_LAST_PLACEHOLDER: u16 = 0x0a0a;
 /// Exact ordered ClientHello extension list for a browser-emulation profile,
 /// taken verbatim from real captures.
 ///
-/// Branched by `version.major`: Chrome 148-156, Edge 148-155 and Opera 131-138
+/// Branched by `version.major`: Chrome 148-159, Edge 148-159 and Opera 131-142
 /// each have their own list (Chrome/Edge 147 fall back to 146; Opera 130
 /// to 129). Firefox and Safari return `None` for rustls' seed-randomized
 /// default ordering.
@@ -86,7 +86,30 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
 
     match be.browser_type {
         BrowserType::Chrome => {
-            if be.version.major >= 158 {
+            if be.version.major >= 159 {
+                // Chrome 159 order (tls_real_profiles/chrome_159.txt).
+                Some(vec![
+                    grease_first,
+                    SignatureAlgorithms,
+                    SessionTicket,
+                    SCT,
+                    PSKKeyExchangeModes,
+                    StatusRequest,
+                    Unknown(0x44cd),
+                    CompressCertificate,
+                    SupportedVersions,
+                    KeyShare,
+                    ServerName,
+                    ExtendedMasterSecret,
+                    ALProtocolNegotiation,
+                    ECPointFormats,
+                    RenegotiationInfo,
+                    Unknown(0xCA34),
+                    EncryptedClientHello,
+                    EllipticCurves,
+                    grease_last,
+                ])
+            } else if be.version.major >= 158 {
                 // Chrome 158 order (tls_real_profiles/chrome_158.txt).
                 Some(vec![
                     grease_first,
@@ -375,7 +398,29 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
             }
         }
         BrowserType::Edge => {
-            if be.version.major >= 158 {
+            if be.version.major >= 159 {
+                // Edge 159 order (tls_real_profiles/edge_159.txt).
+                Some(vec![
+                    grease_first,
+                    SCT,
+                    EncryptedClientHello,
+                    PSKKeyExchangeModes,
+                    SignatureAlgorithms,
+                    EllipticCurves,
+                    ExtendedMasterSecret,
+                    KeyShare,
+                    ServerName,
+                    SupportedVersions,
+                    RenegotiationInfo,
+                    Unknown(0x44cd),
+                    ALProtocolNegotiation,
+                    ECPointFormats,
+                    CompressCertificate,
+                    StatusRequest,
+                    SessionTicket,
+                    grease_last,
+                ])
+            } else if be.version.major >= 158 {
                 // Edge 158 order (tls_real_profiles/edge_158.txt).
                 Some(vec![
                     grease_first,
@@ -651,7 +696,30 @@ fn emulator_extension_order(be: &BrowserEmulator) -> Option<Vec<ExtensionType>> 
             }
         }
         BrowserType::Opera => {
-            if be.version.major >= 141 {
+            if be.version.major >= 142 {
+                // Opera 142 order, Chrome-159-based (tls_real_profiles/opera_142.txt).
+                Some(vec![
+                    grease_first,
+                    RenegotiationInfo,
+                    EllipticCurves,
+                    SignatureAlgorithms,
+                    Unknown(0xCA34),
+                    Unknown(0x44cd),
+                    ExtendedMasterSecret,
+                    SCT,
+                    StatusRequest,
+                    ServerName,
+                    SupportedVersions,
+                    CompressCertificate,
+                    PSKKeyExchangeModes,
+                    ALProtocolNegotiation,
+                    EncryptedClientHello,
+                    KeyShare,
+                    ECPointFormats,
+                    SessionTicket,
+                    grease_last,
+                ])
+            } else if be.version.major >= 141 {
                 // Opera 141 order, Chrome-158-based (tls_real_profiles/opera_141.txt).
                 Some(vec![
                     grease_first,
