@@ -43,9 +43,9 @@
 //! that Rustls uses. This may be appealing if you have specific platform, compliance or feature
 //! requirements that aren't met by the default provider, [`aws-lc-rs`].
 //!
-//! Users that wish to customize the provider in use can do so when constructing `ClientConfig`
-//! and `ServerConfig` instances using the `with_crypto_provider` method on the respective config
-//! builder types. See the [`crypto::CryptoProvider`] documentation for more details.
+//! The provider in use is chosen when constructing `ClientConfig` and `ServerConfig` instances,
+//! by passing it to `ClientConfig::builder_with_provider()` or `ServerConfig::builder_with_provider()`.
+//! See the [`crypto::CryptoProvider`] documentation for more details.
 //!
 //! #### Built-in providers
 //!
@@ -161,12 +161,17 @@
 //! [`webpki_roots`]: https://crates.io/crates/webpki-roots
 //!
 //! Next, we make a `ClientConfig`.  You're likely to make one of these per process,
-//! and use it for all connections made by that process.
+//! and use it for all connections made by that process.  This is also where we choose
+//! which [`crypto::CryptoProvider`] to use.
 //!
 //! ```rust,no_run
 //! # #[cfg(feature = "aws_lc_rs")] {
+//! # use std::sync::Arc;
 //! # let root_store: rustls::RootCertStore = panic!();
-//! let config = rustls::ClientConfig::builder()
+//! let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+//! let config = rustls::ClientConfig::builder_with_provider(provider)
+//!     .with_safe_default_protocol_versions()
+//!     .unwrap()
 //!     .with_root_certificates(root_store)
 //!     .with_no_client_auth();
 //! # }
@@ -180,13 +185,15 @@
 //! # use rustls;
 //! # use webpki;
 //! # use std::sync::Arc;
-//! # rustls::crypto::aws_lc_rs::default_provider().install_default();
 //! # let root_store = rustls::RootCertStore::from_iter(
 //! #  webpki_roots::TLS_SERVER_ROOTS
 //! #      .iter()
 //! #      .cloned(),
 //! # );
-//! # let config = rustls::ClientConfig::builder()
+//! # let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+//! # let config = rustls::ClientConfig::builder_with_provider(provider)
+//! #     .with_safe_default_protocol_versions()
+//! #     .unwrap()
 //! #     .with_root_certificates(root_store)
 //! #     .with_no_client_auth();
 //! let rc_config = Arc::new(config);
@@ -285,17 +292,15 @@
 //!   which relies on the `std` library.
 //!
 //! - `aws_lc_rs` (enabled by default): makes the rustls crate depend on the [`aws-lc-rs`] crate.
-//!   Use `rustls::crypto::aws_lc_rs::default_provider().install_default()` to
-//!   use it as the default `CryptoProvider`, or provide it explicitly
-//!   when making a `ClientConfig` or `ServerConfig`.
+//!   Use `rustls::crypto::aws_lc_rs::default_provider()` to get its `CryptoProvider`,
+//!   and provide it when making a `ClientConfig` or `ServerConfig`.
 //!
 //!   Note that aws-lc-rs has additional build-time dependencies like cmake.
 //!   See [the documentation](https://aws.github.io/aws-lc-rs/requirements/index.html) for details.
 //!
 //! - `ring`: makes the rustls crate depend on the *ring* crate for cryptography.
-//!   Use `rustls::crypto::ring::default_provider().install_default()` to
-//!   use it as the default `CryptoProvider`, or provide it explicitly
-//!   when making a `ClientConfig` or `ServerConfig`.
+//!   Use `rustls::crypto::ring::default_provider()` to get its `CryptoProvider`,
+//!   and provide it when making a `ClientConfig` or `ServerConfig`.
 //!
 //! - `fips`: enable support for FIPS140-3-approved cryptography, via the [`aws-lc-rs`] crate.
 //!   This feature enables the `aws_lc_rs` crate feature, which makes the rustls crate depend
@@ -304,13 +309,12 @@
 //!
 //!   See [manual::_06_fips] for more details.
 //!
-//! - `prefer-post-quantum` (enabled by default): for the [`aws-lc-rs`]-backed provider,
-//!   prioritizes post-quantum secure key exchange by default (using X25519MLKEM768).
-//!   This feature merely alters the order of `rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS`.
-//!   See [the manual][x25519mlkem768-manual] for more details.
+//! - `prefer-post-quantum`: this feature is now obsolete and has no effect. It used to control
+//!   the priority of key exchange groups when using the `aws-lc-rs` crypto provider.
 //!
-//! - `custom-provider`: disables implicit use of built-in providers (`aws-lc-rs` or `ring`). This forces
-//!   applications to manually install one, for instance, when using a custom `CryptoProvider`.
+//! - `custom-provider`: disables implicit use of built-in providers (`aws-lc-rs` or `ring`) by the
+//!   deprecated APIs that rely on the process-default `CryptoProvider`, such as `ClientConfig::builder()`.
+//!   This is useful when using a custom `CryptoProvider`, to ensure a built-in one is never used by accident.
 //!
 //! - `tls12` (enabled by default): enable support for TLS version 1.2. Note that, due to the
 //!   additive nature of Cargo features and because it is enabled by default, other crates
@@ -600,8 +604,9 @@ pub mod client {
 
     pub use builder::WantsClientCert;
     pub use client_conn::{
-        ClientConfig, ClientConnectionData, ClientSessionStore, EarlyDataError, ResolvesClientCert,
-        Resumption, TicketRequest, Tls12Resumption, UnbufferedClientConnection,
+        ClientConfig, ClientConnectionData, ClientSessionStore, EarlyDataError, KeyShareSelection,
+        KeyShareSelector, PostQuantumAndClassical, ResolvesClientCert, Resumption, TicketRequest,
+        Tls12Resumption, UnbufferedClientConnection,
     };
     #[cfg(feature = "std")]
     pub use client_conn::{ClientConnection, WriteEarlyData};

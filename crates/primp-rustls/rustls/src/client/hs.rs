@@ -20,9 +20,9 @@ use crate::client::client_emulator::{BrowserEmulator, BrowserType};
 use crate::client::common::ClientHelloDetails;
 use crate::client::ech::EchState;
 use crate::client::{ClientConfig, EchMode, EchStatus, tls13};
-use crate::common_state::{CommonState, HandshakeKind, KxState, State};
+use crate::common_state::{CommonState, HandshakeKind, State};
 use crate::conn::ConnectionRandoms;
-use crate::crypto::{ActiveKeyExchange, KeyExchangeAlgorithm};
+use crate::crypto::KeyExchangeAlgorithm;
 #[cfg(feature = "impersonate")]
 use crate::enums::SignatureScheme;
 use crate::enums::{
@@ -36,10 +36,12 @@ use crate::msgs::base::Payload;
 #[cfg(feature = "impersonate")]
 use crate::msgs::base::{PayloadU8, PayloadU16};
 use crate::msgs::enums::{Compression, ExtensionType};
+#[cfg(feature = "impersonate")]
+use crate::msgs::handshake::KeyShareEntry;
 use crate::msgs::handshake::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
     ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HandshakeMessagePayload,
-    HandshakePayload, HelloRetryRequest, KeyShareEntry, ProtocolName, PskKeyExchangeModes, Random,
+    HandshakePayload, HelloRetryRequest, ProtocolName, PskKeyExchangeModes, Random,
     ServerNamePayload, SessionId, SupportedEcPointFormats, SupportedProtocolVersions,
     TransportParameters,
 };
@@ -975,7 +977,7 @@ struct ExpectServerHello {
     // Otherwise, it is thrown away.
     // If this is `None` then we do not support early data.
     early_data_key_schedule: Option<KeyScheduleEarly>,
-    offered_key_share: Option<Box<dyn ActiveKeyExchange>>,
+    key_shares: Option<tls13::KeyShares>,
     suite: Option<SupportedCipherSuite>,
     ech_state: Option<EchState>,
 }
@@ -994,9 +996,6 @@ pub(super) struct ClientHelloInput {
     pub(super) session_id: SessionId,
     pub(super) server_name: ServerName<'static>,
     pub(super) prev_ech_ext: Option<EncryptedClientHello>,
-    /// Extra key exchanges offered in the ClientHello (e.g. for Firefox browser emulation
-    /// which sends a third key share beyond primary + hybrid component).
-    pub(super) extra_key_exchanges: Vec<Box<dyn ActiveKeyExchange>>,
 }
 
 /// Seed controlling the encoded TLS extension order in the ClientHello.
@@ -1107,7 +1106,6 @@ impl ClientHelloInput {
             server_name,
             prev_ech_ext: None,
             config,
-            extra_key_exchanges: Vec::new(),
         })
     }
 
@@ -1125,12 +1123,8 @@ impl ClientHelloInput {
             transcript_buffer.set_client_auth_enabled();
         }
 
-        let key_share = if self.config.needs_key_share() {
-            Some(tls13::initial_key_share(
-                &self.config,
-                &self.server_name,
-                &mut cx.common.kx_state,
-            )?)
+        let key_shares = if self.config.needs_key_share() {
+            Some(tls13::KeyShares::initial(&self.server_name, &self.config)?)
         } else {
             None
         };
@@ -1145,7 +1139,7 @@ impl ClientHelloInput {
         emit_client_hello_for_retry(
             transcript_buffer,
             None,
-            key_share,
+            key_shares,
             extra_exts,
             None,
             self,
@@ -1264,7 +1258,7 @@ fn select_cipher_fallback(
 fn emit_client_hello_for_retry(
     mut transcript_buffer: HandshakeHashBuffer,
     retryreq: Option<&HelloRetryRequest>,
-    key_share: Option<Box<dyn ActiveKeyExchange>>,
+    key_shares: Option<tls13::KeyShares>,
     extra_exts: ClientExtensionsInput<'static>,
     suite: Option<SupportedCipherSuite>,
     mut input: ClientHelloInput,
@@ -1621,103 +1615,36 @@ fn emit_client_hello_for_retry(
         (None, false) => None,
     };
 
-    if let Some(key_share) = &key_share {
+    if let Some(key_shares) = &key_shares {
         debug_assert!(supported_versions.tls13);
-        let mut shares = vec![KeyShareEntry::new(key_share.group(), key_share.pub_key())];
-
-        // Add GREASE key_share entry for browser emulation (Chrome behavior)
-        // Real Chrome (BoringSSL) sends GREASE with a fixed 1-byte key of 0 before real entries.
-        // See BoringSSL ssl_setup_key_shares: CBB_add_u8(cbb.get(), 0 /* one byte key share */)
-        // Skip GREASE in HRR retry - RFC 8446 §4.1.4: second ClientHello key_share
-        // must only contain the group requested by the server.
+        let groups = config.provider.kx_groups.as_slice();
         #[cfg(feature = "impersonate")]
-        if config.browser_emulation.is_some()
-            && !retryreq
-                .map(|rr| rr.key_share.is_some())
-                .unwrap_or_default()
-        {
-            if let Some(ng) = exts
-                .named_groups
-                .as_ref()
-                .and_then(|ngs| ngs.first())
+        let groups = if config.browser_emulation.is_some() {
+            &[]
+        } else {
+            groups
+        };
+        let shares = key_shares.entries(groups);
+        #[cfg(feature = "impersonate")]
+        let shares = {
+            let mut shares = shares;
+            // BoringSSL sends a one-byte GREASE share before the real shares.
+            // A retry requesting a group must carry only that group's share.
+            if config.browser_emulation.is_some()
+                && retryreq
+                    .and_then(|hrr| hrr.key_share)
+                    .is_none()
             {
-                if let NamedGroup::Unknown(_grease_val) = ng {
-                    // BoringSSL uses a fixed key value of 0, not random
-                    shares.insert(0, KeyShareEntry::new(*ng, &[0u8][..]));
+                if let Some(group @ NamedGroup::Unknown(_)) = exts
+                    .named_groups
+                    .as_ref()
+                    .and_then(|groups| groups.first())
+                {
+                    shares.insert(0, KeyShareEntry::new(*group, &[0u8][..]));
                 }
             }
-        }
-
-        if !retryreq
-            .map(|rr| rr.key_share.is_some())
-            .unwrap_or_default()
-        {
-            // Only for the initial client hello, or a HRR that does not specify a kx group,
-            // see if we can send a second KeyShare for "free".  We only do this if the same
-            // algorithm is also supported separately by our provider for this version
-            // (`find_kx_group` looks that up).
-            #[cfg(feature = "impersonate")]
-            let hybrid_group = key_share
-                .hybrid_component()
-                .map(|(g, _)| g);
-            if let Some((component_group, component_share)) =
-                key_share
-                    .hybrid_component()
-                    .filter(|(group, _)| {
-                        config
-                            .find_kx_group(*group, ProtocolVersion::TLSv1_3)
-                            .is_some()
-                    })
-            {
-                shares.push(KeyShareEntry::new(component_group, component_share));
-            }
-
-            // For Firefox browser emulation, send one additional key share
-            // Real Firefox sends key shares for X25519MLKEM768, x25519, and secp256r1
-            // Chrome only sends primary + hybrid component (2 shares)
-            #[cfg(feature = "impersonate")]
-            if config
-                .browser_emulation
-                .as_ref()
-                .map(|b| b.is_firefox())
-                .unwrap_or(false)
-            {
-                if let Some(named_groups) = exts.named_groups.as_ref() {
-                    for ng in named_groups.iter() {
-                        // Skip if we already have a key share for this group
-                        if shares.iter().any(|s| s.group == *ng) {
-                            continue;
-                        }
-                        // Skip GREASE
-                        let is_grease = match *ng {
-                            NamedGroup::GREASE => true,
-                            NamedGroup::Unknown(v) => {
-                                let bytes = v.to_be_bytes();
-                                bytes[0] == bytes[1] && (bytes[0] & 0x0f) == 0x0a
-                            }
-                            _ => false,
-                        };
-                        if is_grease {
-                            continue;
-                        }
-                        // Skip if this is the hybrid component (already added above)
-                        if hybrid_group == Some(*ng) {
-                            continue;
-                        }
-                        // Add the first additional key share we can create
-                        if let Some(skxg) = config.find_kx_group(*ng, ProtocolVersion::TLSv1_3) {
-                            if let Ok(extra_kx) = skxg.start() {
-                                shares
-                                    .push(KeyShareEntry::new(extra_kx.group(), extra_kx.pub_key()));
-                                input.extra_key_exchanges.push(extra_kx);
-                                break; // Only add one extra for Firefox
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+            shares
+        };
         exts.key_shares = Some(shares);
     }
 
@@ -2040,7 +1967,7 @@ fn emit_client_hello_for_retry(
         input,
         transcript_buffer,
         early_data_key_schedule,
-        offered_key_share: key_share,
+        key_shares,
         suite,
         ech_state,
     };
@@ -2396,21 +2323,18 @@ impl State<ClientConnectionData> for ExpectServerHello {
         // For TLS1.3, start message encryption using
         // handshake_traffic_secret.
         match suite {
-            SupportedCipherSuite::Tls13(suite) => {
-                tls13::handle_server_hello(
-                    cx,
-                    server_hello,
-                    randoms,
-                    suite,
-                    transcript,
-                    self.early_data_key_schedule,
-                    // We always send a key share when TLS 1.3 is enabled.
-                    self.offered_key_share.unwrap(),
-                    &m,
-                    self.ech_state,
-                    self.input,
-                )
-            }
+            SupportedCipherSuite::Tls13(suite) => tls13::handle_server_hello(
+                cx,
+                server_hello,
+                randoms,
+                suite,
+                transcript,
+                self.early_data_key_schedule,
+                self.key_shares,
+                &m,
+                self.ech_state,
+                self.input,
+            ),
             #[cfg(feature = "tls12")]
             SupportedCipherSuite::Tls12(suite) => tls12::CompleteServerHelloHandling {
                 randoms,
@@ -2445,22 +2369,17 @@ impl ExpectServerHelloOrHelloRetryRequest {
 
         cx.common.check_aligned_handshake()?;
 
-        // We always send a key share when TLS 1.3 is enabled.
-        let offered_key_share = self.next.offered_key_share.unwrap();
-
         // A retry request is illegal if it contains no cookie and asks for
         // retry of a group we already sent.
         let config = &self.next.input.config;
 
         if let (None, Some(req_group)) = (&hrr.cookie, hrr.key_share) {
-            let offered_hybrid = offered_key_share
-                .hybrid_component()
-                .and_then(|(group_name, _)| {
-                    config.find_kx_group(group_name, ProtocolVersion::TLSv1_3)
-                })
-                .map(|skxg| skxg.name());
-
-            if req_group == offered_key_share.group() || Some(req_group) == offered_hybrid {
+            if self
+                .next
+                .key_shares
+                .as_ref()
+                .is_some_and(|shares| shares.offers(req_group))
+            {
                 return Err({
                     cx.common.send_fatal_alert(
                         AlertDescription::IllegalParameter,
@@ -2583,8 +2502,8 @@ impl ExpectServerHelloOrHelloRetryRequest {
             cx.data.early_data.rejected();
         }
 
-        let key_share = match hrr.key_share {
-            Some(group) if group != offered_key_share.group() => {
+        let key_shares = match hrr.key_share {
+            Some(group) => {
                 let Some(skxg) = config.find_kx_group(group, ProtocolVersion::TLSv1_3) else {
                     return Err(cx.common.send_fatal_alert(
                         AlertDescription::IllegalParameter,
@@ -2592,16 +2511,15 @@ impl ExpectServerHelloOrHelloRetryRequest {
                     ));
                 };
 
-                cx.common.kx_state = KxState::Start(skxg);
-                skxg.start()?
+                Some(tls13::KeyShares::single(skxg)?)
             }
-            _ => offered_key_share,
+            None => self.next.key_shares,
         };
 
         emit_client_hello_for_retry(
             transcript_buffer,
             Some(hrr),
-            Some(key_share),
+            key_shares,
             self.extra_exts,
             Some(cs),
             self.next.input,
@@ -2775,6 +2693,7 @@ mod tests {
     use crate::client::ClientConfig;
     use crate::client::client_emulator::BrowserEmulator;
     use crate::msgs::enums::NamedGroup;
+    use crate::sync::Arc;
     use crate::verify::{
         DigitallySignedStruct, HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
     };
@@ -3588,9 +3507,11 @@ mod tests {
     }
 
     fn test_config() -> ClientConfig {
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(Arc::new(crate::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .dangerous()
-            .with_custom_certificate_verifier(alloc::sync::Arc::new(AcceptAllVerifier))
+            .with_custom_certificate_verifier(Arc::new(AcceptAllVerifier))
             .with_no_client_auth()
     }
 

@@ -769,27 +769,12 @@ mod provider_feature_tests {
 
     /// The provider primp hands to rustls must offer the hybrid post-quantum
     /// key exchange first.
-    ///
-    /// The first entry of `default_kx_groups()` is the default key share and
-    /// drives the hybrid's second component, so a non-PQ-first order means a
-    /// plain client silently negotiates classical X25519 instead.
-    ///
-    /// This depends on primp's own dependency feature list, not on the fork's
-    /// `default` (primp sets `default-features = false`). It only has teeth
-    /// under `cargo test -p primp`: a workspace-wide `cargo test` unifies the
-    /// fork's defaults back in and would pass even without the feature.
     #[test]
     fn default_provider_prefers_hybrid_key_exchange() {
         let provider = rustls::crypto::aws_lc_rs::default_provider();
 
-        assert_eq!(
-            provider.kx_groups[0].name(),
-            NamedGroup::X25519MLKEM768,
-            "primp must enable primp-rustls' `prefer-post-quantum` feature, \
-             otherwise the default key share downgrades to classical X25519",
-        );
+        assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768,);
 
-        // The hybrid stays available either way; it is the ordering that matters.
         assert!(
             provider
                 .kx_groups
