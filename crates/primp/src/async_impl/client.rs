@@ -89,14 +89,6 @@ pub(crate) fn effective_dns_timeout(dns: Duration, connect: Option<Duration>) ->
     }
 }
 
-/// Pool cap: per-host or total max (`0` stays `0`).
-pub(crate) fn fallback_pool_max(idle_per_host: usize, max_connections: usize) -> usize {
-    if idle_per_host != usize::MAX {
-        idle_per_host.min(max_connections)
-    } else {
-        max_connections
-    }
-}
 use tower_http::follow_redirect::FollowRedirect;
 
 /// An asynchronous `Client` to make Requests with.
@@ -1148,27 +1140,28 @@ impl ClientBuilder {
 
         let retry_policy = config.retry_policy.into_policy();
 
-        let h2_pool = {
-            let max_streams = config
-                .http2_max_concurrent_streams
-                .map(|v| v as usize)
-                .unwrap_or(DEFAULT_H2_MAX_CONCURRENT_STREAMS);
-            // Fallback pools should respect pool_max_idle_per_host when set,
-            // otherwise fall back to pool_max_connections. This mirrors the
-            // legacy hyper_util pool's pool_max_idle_per_host handling.
-            let pool_max =
-                fallback_pool_max(config.pool_max_idle_per_host, config.pool_max_connections);
-            Pool::new(config.pool_idle_timeout, pool_max, max_streams)
+        let h2_idle_timeout = if config.pool_max_idle_per_host == 0 {
+            Some(Duration::ZERO)
+        } else {
+            config.pool_idle_timeout
         };
+        let h2_pool = Pool::new(
+            h2_idle_timeout,
+            config.pool_max_connections,
+            DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+        );
 
         let h2_connector =
             h2_connector.ok_or_else(|| crate::error::builder("h2 connector is required"))?;
 
-        let http1_pool = {
-            let pool_max =
-                fallback_pool_max(config.pool_max_idle_per_host, config.pool_max_connections);
-            Http1Pool::with_idle_timeout(pool_max, config.pool_idle_timeout)
-        };
+        let http1_pool = Http1Pool::with_idle_timeout(
+            if config.pool_max_idle_per_host == 0 {
+                0
+            } else {
+                config.pool_max_connections
+            },
+            config.pool_idle_timeout,
+        );
         let pools = Arc::new(RwLock::new(Arc::new(ConnectionPools::new(
             proxies,
             h2_pool,
@@ -1742,6 +1735,9 @@ impl ClientBuilder {
 
     /// Sets the maximum idle connection per host allowed in the pool.
     ///
+    /// A value of zero disables idle reuse. HTTP/2 can still share a connection
+    /// while it has active streams.
+    ///
     /// Default is `usize::MAX` (no limit).
     pub fn pool_max_idle_per_host(mut self, max: usize) -> ClientBuilder {
         self.config.pool_max_idle_per_host = max;
@@ -1950,7 +1946,7 @@ impl ClientBuilder {
         self
     }
 
-    /// Sets the HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS value.
+    /// Sets the HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS limit for peer-initiated streams.
     pub fn http2_max_concurrent_streams(mut self, max: impl Into<Option<u32>>) -> ClientBuilder {
         self.config.http2_max_concurrent_streams = max.into();
         self
@@ -3841,16 +3837,5 @@ oY2cklEMr3rB2d4zBYoOXv2WkHe8yOWAcGrC1k5u+dVK96bQB9EvsTMc\n\
                 HttpVersionPref::Http3
             ));
         }
-    }
-
-    #[test]
-    fn fallback_pool_max_respects_idle_per_host() {
-        use super::fallback_pool_max;
-        // Unset (MAX) falls back to max_connections.
-        assert_eq!(fallback_pool_max(usize::MAX, 256), 256);
-        // Set values clamp to min(idle_per_host, max_connections).
-        assert_eq!(fallback_pool_max(1, 256), 1);
-        assert_eq!(fallback_pool_max(512, 256), 256);
-        assert_eq!(fallback_pool_max(0, 256), 0);
     }
 }
