@@ -31,10 +31,14 @@ async fn spawn_http1_tls_server(
     let key = std::fs::read("tests/support/server.key").unwrap();
     let cert_der = CertificateDer::from(cert);
     let key_der = PrivateKeyDer::try_from(key).unwrap();
-    let mut tls = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+    let mut tls = ServerConfig::builder_with_provider(std::sync::Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
     tls.alpn_protocols = vec![b"http/1.1".into()];
     let acceptor = TlsAcceptor::from(Arc::new(tls));
 
@@ -207,10 +211,14 @@ async fn spawn_http1_raw_line_server(
     let key = std::fs::read("tests/support/server.key").unwrap();
     let cert_der = CertificateDer::from(cert);
     let key_der = PrivateKeyDer::try_from(key).unwrap();
-    let mut tls = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+    let mut tls = ServerConfig::builder_with_provider(std::sync::Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
     tls.alpn_protocols = vec![b"http/1.1".into()];
     let acceptor = TlsAcceptor::from(Arc::new(tls));
 
@@ -261,10 +269,14 @@ async fn spawn_http1_tls_server_silent_drop(
     let key = std::fs::read("tests/support/server.key").unwrap();
     let cert_der = CertificateDer::from(cert);
     let key_der = PrivateKeyDer::try_from(key).unwrap();
-    let mut tls = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+    let mut tls = ServerConfig::builder_with_provider(std::sync::Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
     tls.alpn_protocols = vec![b"http/1.1".into()];
     let acceptor = TlsAcceptor::from(Arc::new(tls));
 

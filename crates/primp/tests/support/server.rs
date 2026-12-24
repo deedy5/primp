@@ -236,8 +236,12 @@ impl Http3 {
             let key_der = quinn::rustls::pki_types::PrivateKeyDer::try_from(key)
                 .expect("failed to parse server.key");
 
-            let mut tls_config = quinn::rustls::ServerConfig::builder()
-                .with_no_client_auth()
+            let mut tls_config = quinn::rustls::ServerConfig::builder_with_provider(
+                std::sync::Arc::new(quinn::rustls::crypto::aws_lc_rs::default_provider()),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
                 .with_single_cert(vec![cert_der], key_der)
                 .unwrap();
             tls_config.max_early_data_size = u32::MAX;
@@ -344,7 +348,7 @@ fn install_default_crypto_provider() -> bool {
     // `rustls` 0.23, using the `aws-lc-rs` provider, as selected by the
     // `rustls-aws-lc-rs` feature in `quinn`'s dependency), which is a
     // separate crate from `primp-rustls` and needs its own crypto provider
-    // installed before `quinn::rustls::ServerConfig::builder()` is called.
+    // installed before building the QUIC server config.
     let _ = quinn::rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     true

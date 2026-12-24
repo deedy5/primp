@@ -891,10 +891,14 @@ async fn redirected_proxy_auth_stays_out_of_tunneled_origin_requests() {
                 let key =
                     PrivateKeyDer::try_from(std::fs::read("tests/support/server.key").unwrap())
                         .unwrap();
-                let tls = ServerConfig::builder()
-                    .with_no_client_auth()
-                    .with_single_cert(vec![cert], key)
-                    .unwrap();
+                let tls = ServerConfig::builder_with_provider(std::sync::Arc::new(
+                    tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap();
                 let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
                     .accept(socket)
                     .await

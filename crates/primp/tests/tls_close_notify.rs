@@ -17,10 +17,14 @@ async fn tls_connection_teardown_sends_close_notify() {
     let cert_der = cert.der().clone();
     let key_der = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
 
-    let tls = RustlsServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+    let tls = RustlsServerConfig::builder_with_provider(std::sync::Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(tls));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -98,10 +102,14 @@ async fn assert_close_delimited_body(send_close_notify: bool) {
     let cert_der = cert.der().clone();
     let key_der = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
 
-    let tls = RustlsServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+    let tls = RustlsServerConfig::builder_with_provider(std::sync::Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(tls));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
