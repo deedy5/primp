@@ -166,7 +166,7 @@ jobs:
         run: |
           docker run --rm -v ${{ github.workspace }}:/io -w /io alpine:latest sh -c "
             set -e
-            apk add py3-pip py3-virtualenv
+            apk add py3-pip py3-virtualenv py3-packaging
             python3 -m virtualenv .venv
             source .venv/bin/activate
             pip install primp --no-index --find-links dist --force-reinstall
@@ -181,7 +181,7 @@ jobs:
           distro: alpine_latest
           githubToken: ${{ github.token }}
           install: |
-            apk add py3-virtualenv
+            apk add py3-virtualenv py3-packaging
           run: |
             set -e
             python3 -m virtualenv .venv
