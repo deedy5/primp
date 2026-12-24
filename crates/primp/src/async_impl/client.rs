@@ -411,7 +411,7 @@ impl ClientBuilder {
                 ))]
                 interface: None,
                 nodelay: true,
-                hickory_dns: cfg!(feature = "hickory-dns"),
+                hickory_dns: cfg!(feature = "hickory-dns") && !cfg!(target_os = "android"),
                 #[cfg(feature = "cookies")]
                 cookie_store: None,
                 https_only: false,
@@ -2490,7 +2490,10 @@ impl ClientBuilder {
     /// Enables the [hickory-dns](hickory_resolver) async resolver instead of a default threadpool
     /// using `getaddrinfo`.
     ///
-    /// If the `hickory-dns` feature is turned on, the default option is enabled.
+    /// If the `hickory-dns` feature is turned on, the default option is enabled,
+    /// except on Android where the system resolver is used by default (hickory's
+    /// Android system configuration requires the Android NDK/JNI context, which
+    /// is unavailable in Termux and non-NDK Python runtimes).
     ///
     /// # Optional
     ///
