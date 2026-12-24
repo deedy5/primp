@@ -41,8 +41,8 @@ rustversion = { version = "1.0.6", optional = true }
 
 [dependencies]
 aws-lc-rs = { version = "1.18", default-features = false, optional = true, features = ["aws-lc-sys", "prebuilt-nasm"] }
-brotli = { version = "8", optional = true, default-features = false, features = ["std"] }
-brotli-decompressor = { version = "5.0.0", optional = true }
+brotli = { version = "9", optional = true, default-features = false, features = ["std"] }
+brotli-decompressor = { version = "6", optional = true }
 hashbrown = { version = "0.17", optional = true }
 log = { version = "0.4", optional = true }
 # only required for no-std
