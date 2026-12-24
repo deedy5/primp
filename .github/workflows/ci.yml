@@ -105,7 +105,7 @@ jobs:
           pytest
       - name: pytest (emulated)
         if: ${{ !startsWith(matrix.platform.target, 'x86') && matrix.platform.target != 'aarch64' && matrix.platform.target != 'ppc64' }}
-        uses: uraimo/run-on-arch-action@v2
+        uses: uraimo/run-on-arch-action@v3
         with:
           arch: ${{ matrix.platform.target }}
           distro: ubuntu22.04
@@ -175,7 +175,7 @@ jobs:
           "
       - name: pytest
         if: ${{ !startsWith(matrix.platform.target, 'x86') }}
-        uses: uraimo/run-on-arch-action@v2
+        uses: uraimo/run-on-arch-action@v3
         with:
           arch: ${{ matrix.platform.target }}
           distro: alpine_latest
@@ -290,6 +290,37 @@ jobs:
           pip install primp --no-index --find-links ../../dist --force-reinstall
           pip install pytest pytest-asyncio certifi
           pytest
+  
+  android:
+    needs: [rust]
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - runner: ubuntu-latest
+            target: aarch64-linux-android
+          - runner: ubuntu-latest
+            target: x86_64-linux-android
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: 3.x
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.platform.target }}
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --manifest-path crates/primp-python/Cargo.toml
+      - name: Upload wheels
+        uses: actions/upload-artifact@v6
+        with:
+          name: wheels-android-${{ matrix.platform.target }}
+          path: dist
 
   sdist:
     needs: [rust]
