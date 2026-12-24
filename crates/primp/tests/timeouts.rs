@@ -615,15 +615,19 @@ async fn h2_fallback_after_stalled_address(via_proxy: bool) {
     let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let healthy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addresses = [stalled.local_addr().unwrap(), healthy.local_addr().unwrap()];
-    let mut tls = tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(
-                &include_bytes!("support/server.cert")[..],
-            )],
-            PrivateKeyDer::try_from(&include_bytes!("support/server.key")[..]).unwrap(),
-        )
-        .unwrap();
+    let mut tls = tokio_rustls::rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(
+            &include_bytes!("support/server.cert")[..],
+        )],
+        PrivateKeyDer::try_from(&include_bytes!("support/server.key")[..]).unwrap(),
+    )
+    .unwrap();
     tls.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let server = tokio::spawn(async move {

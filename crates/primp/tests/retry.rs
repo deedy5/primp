@@ -148,10 +148,14 @@ async fn assert_h2_retry_count(negotiate: bool, disable_retry: bool, expected: u
             let cert = CertificateDer::from(include_bytes!("support/server.cert").to_vec());
             let key =
                 PrivateKeyDer::try_from(include_bytes!("support/server.key").to_vec()).unwrap();
-            let mut tls = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key)
-                .unwrap();
+            let mut tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
             tls.alpn_protocols = vec![b"h2".to_vec()];
             let io = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
                 .accept(io)
