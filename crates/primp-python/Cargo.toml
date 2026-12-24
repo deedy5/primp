@@ -33,7 +33,7 @@ tokio-util = { version = "0.7.18", features = ["codec"] }  # for multipart
 html2text = "0.17"
 pythonize = "0.30"
 serde_json = "1.0.149"
-jiter = { version = "0.19", features = ["python"] }
+jiter = { version = "0.21", features = ["python"] }
 http = "1.4"
 mime = "0.3.17"
 url = "2.5"
