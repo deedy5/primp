@@ -84,11 +84,14 @@ pub struct Client {
 pub fn extract_cookies_to_indexmap(headers: &http::HeaderMap) -> IndexMapSSR {
     let mut cookie_map = IndexMapSSR::default();
     for cookie_header in headers.get_all(http::header::SET_COOKIE).iter() {
-        if let Ok(cookie_str) = cookie_header.to_str() {
-            if let Some((name, rest)) = cookie_str.split_once('=') {
-                let value = rest.split(';').next().unwrap_or("").trim();
-                cookie_map.insert(name.trim().to_string(), value.to_string());
-            }
+        let cookie_str = traits::header_value_to_string(cookie_header);
+        let pair = cookie_str.split(';').next().unwrap_or_default();
+        if let Some((name, value)) = pair.split_once('=') {
+            let value = value.trim_matches([' ', '\t']);
+            cookie_map.insert(
+                name.trim_matches([' ', '\t']).to_string(),
+                value.to_string(),
+            );
         }
     }
     cookie_map
@@ -168,6 +171,7 @@ impl Client {
                 https_only,
                 http2_only,
                 dns_resolvers,
+                cookies.as_ref(),
             )?;
 
             let client = Arc::new(RwLock::new(client_builder.build()?));
@@ -279,11 +283,13 @@ impl Client {
 
         let resolved_url = crate::utils::resolve_url(self.base_url.as_deref(), url);
 
+        let headers = headers.map(|headers| headers.to_headermap()).transpose()?;
+
         // Cookies: client-level persist in the store; per-request are merged
         // into a one-shot `Cookie` header so they don't leak into the store
         // (matches `requests`/`httpx`). The jar itself is merged per hop by
         // the core cookie service, so redirect chains get fresh Set-Cookies.
-        let request_cookie_header: Option<String> = {
+        let request_cookie_header = {
             let url_parsed = Url::parse(&resolved_url).map_err(Into::<PrimpErrorEnum>::into)?;
             let client_guard = client.read().unwrap_or_else(|e| e.into_inner());
             build_request_cookie_header(
@@ -291,7 +297,7 @@ impl Client {
                 &url_parsed,
                 self.cookies.as_ref(),
                 cookies.as_ref(),
-            )
+            )?
         };
 
         // Clone the inner client to avoid holding the RwLock across await points
@@ -329,21 +335,13 @@ impl Client {
 
             // Set the one-shot Cookie header (jar is merged per hop by the
             // core cookie service; see `OneShotCookies` request config).
-            if let Some(cookie_str) = request_cookie_header {
-                match http::HeaderValue::from_str(&cookie_str) {
-                    Ok(hv) => {
-                        request_builder = request_builder.header(http::header::COOKIE, hv.clone());
-                        request_builder = request_builder.one_shot_cookies(hv);
-                    }
-                    Err(e) => {
-                        tracing::warn!("primp: invalid characters in cookie header, skipping: {e}");
-                    }
-                }
+            if let Some(hv) = request_cookie_header {
+                request_builder = request_builder.one_shot_cookies(hv);
             }
 
             // Headers
             if let Some(headers) = headers {
-                request_builder = request_builder.headers(headers.to_headermap()?);
+                request_builder = request_builder.headers(headers);
             }
 
             // Body: one winner per requests/httpx priority.
@@ -414,7 +412,7 @@ impl Client {
         if stream {
             let headers: IndexMapSSR = resp.headers().to_indexmap();
             let cookies = extract_cookies_to_indexmap(resp.headers());
-            let encoding = extract_encoding(resp.headers()).name().to_string();
+            let encoding = extract_encoding(resp.headers()).name();
 
             let response =
                 Response::new_streaming(resp, url, status_code, encoding, headers, cookies);
@@ -422,7 +420,7 @@ impl Client {
         } else {
             let headers: IndexMapSSR = resp.headers().to_indexmap();
             let cookies = extract_cookies_to_indexmap(resp.headers());
-            let encoding = extract_encoding(resp.headers()).name().to_string();
+            let encoding = extract_encoding(resp.headers()).name();
 
             let response = Response::new(resp, url, status_code, headers, cookies, encoding);
             Ok(response.into_pyobject(py)?.into_any().unbind())

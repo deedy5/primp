@@ -1,18 +1,17 @@
 use bytes::Bytes;
-use std::future;
+use std::future::{self, Future};
 
 use foldhash::{HashMap, HashMapExt};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
-use tokio::sync::{oneshot, watch, Notify};
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 use crate::async_impl::body::ResponseBody;
-use crate::error::{BoxError, Error, Kind};
+use crate::error::{BoxError, Error, Kind, SharedError};
 use crate::util::recover_lock;
 use crate::Body;
 use bytes::Buf;
@@ -23,6 +22,7 @@ use http::{Request, Response, Uri};
 use log::{error, trace};
 
 pub(super) type Key = (Scheme, Authority);
+type ConnectResult = Result<PoolClient, SharedError>;
 
 pub struct Pool {
     inner: Arc<Mutex<PoolInner>>,
@@ -34,24 +34,16 @@ pub struct Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        // Owner tears down drivers; if body still streams, detach until idle.
+        // Drop pooled senders; an active body keeps its driver alive.
         if self.is_owner {
             let mut inner = recover_lock(&self.inner);
-            for conn in inner.idle_conns.values_mut() {
-                if conn.active_streams.load(Ordering::Acquire) == 0 {
-                    if let Some(handle) = &conn.connection_task {
-                        handle.abort();
-                    }
-                } else if tokio::runtime::Handle::try_current().is_ok() {
-                    conn.detach_driver_until_idle();
-                } else {
-                    // No runtime — `spawn` would panic; leak so body can finish.
-                    let handle = conn.connection_task.take();
-                    let pool_clone = Arc::clone(&self.inner);
-                    std::mem::forget(handle);
-                    std::mem::forget(pool_clone);
-                }
+            if let Some(task) = inner.cleanup_task.take() {
+                task.abort();
             }
+            for conn in inner.idle_conns.values_mut() {
+                conn.retire_driver();
+            }
+            inner.idle_conns.clear();
         }
     }
 }
@@ -66,14 +58,15 @@ struct ConnectingLockInner {
 pub struct ConnectingLock(Option<ConnectingLockInner>);
 
 /// A waiter that receives updates when a connection is established or its
-/// attempt fails (e.g. when the connecting lock is dropped on error).
+/// attempt fails. A dropped lock without a result means the dial was cancelled.
 pub struct ConnectingWaiter {
-    receiver: watch::Receiver<Option<PoolClient>>,
+    receiver: watch::Receiver<Option<ConnectResult>>,
 }
 
 pub enum Connecting {
     /// A connection attempt is already in progress; subscribe for updates.
     InProgress(ConnectingWaiter),
+    Ready(PoolClient),
     /// The connection lock is acquired; you may initiate a new connection.
     Acquired(ConnectingLock),
 }
@@ -89,6 +82,19 @@ impl ConnectingLock {
         // lock
         self.0.take().unwrap().key
     }
+
+    pub(super) fn fail(mut self, error: BoxError) -> BoxError {
+        if let Some(ConnectingLockInner { key, pool }) = self.0.take() {
+            if let Some(notifier) = recover_lock(&pool).connecting.remove(&key) {
+                if notifier.receiver_count() > 0 {
+                    let error = SharedError(Arc::new(error));
+                    let _ = notifier.send(Some(Err(error.clone())));
+                    return Box::new(error);
+                }
+            }
+        }
+        error
+    }
 }
 
 impl Drop for ConnectingLock {
@@ -102,12 +108,11 @@ impl Drop for ConnectingLock {
 }
 
 impl ConnectingWaiter {
-    pub async fn receive(mut self) -> Option<PoolClient> {
+    pub async fn receive(mut self) -> Option<Result<PoolClient, BoxError>> {
         self.receiver.wait_for(Option::is_some).await.ok()?;
         let guard = self.receiver.borrow_and_update();
-        let client = guard.as_ref()?;
         // clone counts as borrower; the watch-held original balances on drop
-        Some(client.clone())
+        Some(guard.as_ref()?.clone().map_err(|e| Box::new(e) as BoxError))
     }
 }
 
@@ -121,12 +126,14 @@ impl Clone for Pool {
 }
 
 impl Pool {
-    pub fn new(timeout: Option<Duration>) -> Self {
+    pub fn new(timeout: Option<Duration>, max_connections: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PoolInner {
                 connecting: HashMap::new(),
                 idle_conns: HashMap::new(),
                 timeout,
+                max_connections,
+                cleanup_task: None,
             })),
             is_owner: true,
         }
@@ -136,7 +143,9 @@ impl Pool {
     pub fn connecting(&self, key: &Key) -> Connecting {
         let mut inner = recover_lock(&self.inner);
 
-        if let Some(sender) = inner.connecting.get(key) {
+        if let Some(client) = inner.try_pool(key) {
+            Connecting::Ready(client)
+        } else if let Some(sender) = inner.connecting.get(key) {
             Connecting::InProgress(ConnectingWaiter {
                 receiver: sender.subscribe(),
             })
@@ -147,109 +156,158 @@ impl Pool {
         }
     }
 
-    pub fn try_pool(&self, key: &Key) -> Option<PoolClient> {
-        let mut inner = recover_lock(&self.inner);
-        let timeout = inner.timeout;
-        let unusable = inner.idle_conns.get(key).is_some_and(|conn| {
-            // remove the connection from the pool if invalid or expired
-            if conn.is_invalid() {
-                return true;
-            }
-
-            if let Some(duration) = timeout {
-                // Only idle connections (no active streams) are considered for
-                // expiry — mirrors H1/H2 `busy == 0` / `active_streams == 0`
-                // gating so a long-held borrow isn't evicted mid-stream.
-                if conn.active_streams.load(Ordering::Acquire) == 0 {
-                    let idle = *recover_lock(&conn.idle_timeout);
-                    if Instant::now().saturating_duration_since(idle) > duration {
-                        return true;
-                    }
-                }
-            }
-
-            false
-        });
-
-        if unusable {
-            trace!("removing unusable pooled HTTP/3 connection...");
-            if let Some(mut conn) = inner.idle_conns.remove(key) {
-                conn.detach_driver_until_idle();
-            }
-            return None;
-        }
-
-        inner.idle_conns.get_mut(key).map(|conn| conn.pool())
-    }
-
     pub fn new_connection(
         &mut self,
         lock: ConnectingLock,
         mut driver: h3::client::Connection<Connection, Bytes>,
         tx: SendRequest<OpenStreams, Bytes>,
     ) -> PoolClient {
-        let (close_tx, close_rx) = std::sync::mpsc::channel();
         let connection_task = tokio::spawn(async move {
             let e = future::poll_fn(|cx| driver.poll_close(cx)).await;
             trace!("poll_close returned error {e:?}");
-            close_tx.send(e).ok();
         });
 
         let active_streams = Arc::new(AtomicUsize::new(0));
-        let stream_completed = Arc::new(Notify::new());
         let idle_timeout = Arc::new(Mutex::new(Instant::now()));
 
         let mut inner = recover_lock(&self.inner);
+        inner.sweep_expired();
 
         // We clean up "connecting" here so we don't have to acquire the lock again.
         let key = lock.forget();
-        let Some(notifier) = inner.connecting.remove(&key) else {
-            unreachable!("there should be one connecting lock at a time");
-        };
+        let notifier = inner.connecting.remove(&key);
         let template = PoolClient::new(tx);
 
         // Send a borrower to awaiters; if there are none, the unsent
         // borrower is dropped and its increment undone.
-        let _ = notifier.send(Some(template.checked_out(
-            &active_streams,
-            &stream_completed,
-            &idle_timeout,
-        )));
+        if let Some(notifier) = &notifier {
+            let _ = notifier.send(Some(Ok(
+                template.checked_out(&active_streams, &idle_timeout)
+            )));
+        }
+
+        // The caller is a borrower too: build its handle from the template
+        // while still holding the lock, before insertion, so no entry lookup
+        // is needed afterwards (a concurrent `try_pool` could remove the
+        // just-inserted entry in between and make a re-lock lookup fail).
+        let caller = template.checked_out(&active_streams, &idle_timeout);
 
         let conn = PoolConnection::new(
             template,
-            close_rx,
             connection_task,
-            active_streams,
-            stream_completed,
-            idle_timeout,
+            Arc::clone(&active_streams),
+            Arc::clone(&idle_timeout),
         );
-        inner.insert(key.clone(), conn);
-        drop(inner);
+        inner.insert(key, conn);
+        self.spawn_idle_cleanup(&mut inner);
 
-        // The caller is a borrower too: it holds the response body as it
-        // streams on this connection.
-        recover_lock(&self.inner)
-            .idle_conns
-            .get_mut(&key)
-            .map(PoolConnection::pool)
-            .expect("just inserted")
+        caller
+    }
+
+    fn spawn_idle_cleanup(&self, inner: &mut PoolInner) {
+        let Some(timeout) = inner.timeout else {
+            return;
+        };
+        if inner.idle_conns.is_empty()
+            || inner
+                .cleanup_task
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+
+        let interval = (timeout / 2).max(Duration::from_millis(1));
+        let pool = Arc::downgrade(&self.inner);
+        inner.cleanup_task = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(pool) = pool.upgrade() else {
+                    break;
+                };
+                let mut inner = recover_lock(&pool);
+                // An owner can abort this task while it waits for the lock.
+                if inner
+                    .cleanup_task
+                    .as_ref()
+                    .is_none_or(|task| task.id() != tokio::task::id())
+                {
+                    break;
+                }
+                inner.sweep_expired();
+                if inner.idle_conns.is_empty() {
+                    inner.cleanup_task.take();
+                    break;
+                }
+            }
+        }));
     }
 }
 
 struct PoolInner {
-    connecting: HashMap<Key, watch::Sender<Option<PoolClient>>>,
+    connecting: HashMap<Key, watch::Sender<Option<ConnectResult>>>,
     idle_conns: HashMap<Key, PoolConnection>,
     timeout: Option<Duration>,
+    max_connections: usize,
+    cleanup_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl PoolInner {
+    fn try_pool(&mut self, key: &Key) -> Option<PoolClient> {
+        self.sweep_expired();
+        self.idle_conns.get_mut(key).map(PoolConnection::pool)
+    }
+
     fn insert(&mut self, key: Key, conn: PoolConnection) {
         if let Some(mut old) = self.idle_conns.remove(&key) {
             trace!("h3 pool: replacing existing connection for {key:?}");
-            old.detach_driver_until_idle();
+            old.retire_driver();
+        }
+        // Cap the pool like the h2 pool: evict the longest-idle entry when
+        // full. The per-connection `idle_timeout` timestamp (refreshed on
+        // checkout and when the last borrower returns) is the LRU key, so no
+        // separate ordering field is needed.
+        if self.idle_conns.len() >= self.max_connections {
+            let victim = self
+                .idle_conns
+                .iter()
+                .filter(|(_, c)| c.active_streams.load(Ordering::Acquire) == 0)
+                .min_by_key(|(_, c)| *recover_lock(&c.idle_timeout))
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
+                // The callers hold SendRequest clones, so the unpooled driver
+                // runs until the last borrower closes the connection.
+                return;
+            };
+            if let Some(mut evicted) = self.idle_conns.remove(&victim) {
+                trace!("h3 pool: evicting idle connection for {victim:?} at capacity");
+                evicted.retire_driver();
+            }
         }
         self.idle_conns.insert(key, conn);
+    }
+
+    /// Drop entries that are invalid or past the idle timeout,
+    /// mirroring the h2 pool's `clear_expired` gating (`active_streams == 0`).
+    /// Invalid entries are dropped regardless of borrowers: their driver has
+    /// already signalled close. Active bodies keep a retired driver alive
+    /// until their last sender is dropped.
+    fn sweep_expired(&mut self) {
+        let timeout = self.timeout;
+        let now = Instant::now();
+        self.idle_conns.retain(|key, conn| {
+            let expired = conn.is_invalid()
+                || timeout.is_some_and(|duration| {
+                    conn.active_streams.load(Ordering::Acquire) == 0
+                        && now.saturating_duration_since(*recover_lock(&conn.idle_timeout))
+                            > duration
+                });
+            if expired {
+                trace!("h3 pool: sweeping expired connection for {key:?}");
+                conn.retire_driver();
+            }
+            !expired
+        });
     }
 }
 
@@ -258,38 +316,19 @@ pub struct PoolClient {
     /// None for the pool-stored template client; Some for borrowers.
     /// Borrower Drop decrements `active_streams`.
     active_streams: Option<Arc<AtomicUsize>>,
-    stream_completed: Option<Arc<Notify>>,
     idle_timeout: Option<Arc<Mutex<Instant>>>,
 }
 
 impl Drop for PoolClient {
     fn drop(&mut self) {
         // Only borrowers carry counters; the template never increments.
-        let Some(count) = &self.active_streams else {
+        let (Some(count), Some(idle)) = (&self.active_streams, &self.idle_timeout) else {
             return;
         };
-        let mut prev = count.load(Ordering::Acquire);
-        loop {
-            if prev == 0 {
-                break;
-            }
-            match count.compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(old) => {
-                    // last borrower gone: connection is idle again
-                    if old == 1 {
-                        if let Some(ref idle) = self.idle_timeout {
-                            *idle.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
-                        }
-                        if let Some(ref notify) = self.stream_completed {
-                            notify.notify_waiters();
-                        }
-                    }
-                    break;
-                }
-                Err(actual) => {
-                    prev = actual;
-                }
-            }
+        // A sweep observing zero must wait for the matching idle timestamp.
+        let mut idle = recover_lock(idle);
+        if count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *idle = Instant::now();
         }
     }
 }
@@ -301,7 +340,6 @@ impl Clone for PoolClient {
         let client = Self {
             inner: self.inner.clone(),
             active_streams: self.active_streams.clone(),
-            stream_completed: self.stream_completed.clone(),
             idle_timeout: self.idle_timeout.clone(),
         };
         if let Some(ref count) = client.active_streams {
@@ -316,7 +354,6 @@ impl PoolClient {
         Self {
             inner: tx,
             active_streams: None,
-            stream_completed: None,
             idle_timeout: None,
         }
     }
@@ -326,13 +363,11 @@ impl PoolClient {
     fn checked_out(
         &self,
         active_streams: &Arc<AtomicUsize>,
-        stream_completed: &Arc<Notify>,
         idle_timeout: &Arc<Mutex<Instant>>,
     ) -> Self {
         let client = Self {
             inner: self.inner.clone(),
             active_streams: Some(Arc::clone(active_streams)),
-            stream_completed: Some(Arc::clone(stream_completed)),
             idle_timeout: Some(Arc::clone(idle_timeout)),
         };
         active_streams.fetch_add(1, Ordering::AcqRel);
@@ -345,6 +380,7 @@ impl PoolClient {
     ) -> Result<Response<ResponseBody>, BoxError> {
         use hyper::body::Body as _;
 
+        let deadline = req.extensions().get::<super::UploadDeadline>().copied();
         let (head, mut req_body) = req.into_parts();
         let mut req = Request::from_parts(head, ());
 
@@ -355,211 +391,209 @@ impl PoolClient {
             }
         }
 
-        let (mut send, mut recv) = self.inner.send_request(req).await?.split();
+        let (send, mut recv) = self.inner.send_request(req).await?.split();
+        let mut upload = UploadStream {
+            stream: send,
+            finished: false,
+            _borrower: self.clone(),
+        };
 
         let (tx, mut rx) = oneshot::channel::<Result<(), BoxError>>();
-        tokio::spawn(async move {
-            let mut req_body = Pin::new(&mut req_body);
-            loop {
-                match std::future::poll_fn(|cx| req_body.as_mut().poll_frame(cx)).await {
-                    Some(Ok(frame)) => {
-                        if let Ok(b) = frame.into_data() {
-                            if let Err(e) = send.send_data(Bytes::copy_from_slice(&b)).await {
-                                if is_stop_sending(&e) {
-                                    let _ = tx.send(Ok(()));
-                                    return;
-                                }
-                                if let Err(e) = tx.send(Err(e.into())) {
-                                    error!("Failed to communicate send.send_data() error: {e:?}");
-                                }
-                                return;
+        let pump = tokio::spawn(async move {
+            use http_body_util::BodyExt as _;
+
+            let send_body = async {
+                while let Some(frame) = req_body.frame().await {
+                    match frame?.into_data() {
+                        Ok(data) => upload.stream.send_data(data).await?,
+                        Err(frame) => {
+                            if let Ok(trailers) = frame.into_trailers() {
+                                upload.stream.send_trailers(trailers).await?;
+                                break;
                             }
                         }
                     }
-                    Some(Err(e)) => {
-                        if let Err(e) = tx.send(Err(e.into())) {
-                            error!("Failed to communicate req_body read error: {e:?}");
-                        }
+                }
+                upload.stream.finish().await?;
+                Ok(())
+            };
+            let result: Result<(), BoxError> = match deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline.0, send_body).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        drop(upload);
+                        let _ = tx.send(Err(crate::error::TimedOut.into()));
                         return;
                     }
+                },
+                None => send_body.await,
+            };
 
-                    None => break,
+            let result = match result {
+                Err(e)
+                    if e.downcast_ref::<h3::error::StreamError>()
+                        .is_some_and(is_stop_sending) =>
+                {
+                    Ok(())
                 }
+                result => result,
+            };
+            upload.finished = result.is_ok();
+            drop(upload);
+            if let Err(Err(e)) = tx.send(result) {
+                error!("Failed to communicate HTTP/3 upload error: {e:?}");
             }
-
-            if let Err(e) = send.finish().await {
-                if !is_stop_sending(&e) {
-                    if let Err(e) = tx.send(Err(e.into())) {
-                        error!("Failed to communicate send.finish read error: {e:?}");
-                    }
-                    return;
-                }
-            }
-
-            let _ = tx.send(Ok(()));
         });
+        let mut pump_guard = PumpGuard {
+            handle: Some(pump.abort_handle()),
+        };
 
-        tokio::select! {
-            Ok(Err(e)) = &mut rx => Err(e),
-            resp = recv.recv_response() => {
-                let resp = resp?;
-                let resp_body = crate::async_impl::body::boxed(Incoming::new(
-                    recv,
-                    resp.headers(),
-                    rx,
-                    self.active_streams.clone(),
-                    self.stream_completed.clone(),
-                    self.idle_timeout.clone(),
-                ));
-                Ok(resp.map(|_| resp_body))
+        let (resp, pending_upload) = {
+            let mut response = std::pin::pin!(recv.recv_response());
+            tokio::select! {
+                result = &mut rx => {
+                    if let Ok(Err(error)) = result {
+                        pump_guard.handle.take();
+                        return Err(error);
+                    }
+                    (response.await?, None)
+                },
+                resp = &mut response => (resp?, Some(rx)),
             }
+        };
+        let resp_body = crate::async_impl::body::boxed(Incoming::new(
+            recv,
+            resp.headers(),
+            pending_upload,
+            pump_guard,
+            self.clone(),
+        ));
+        Ok(resp.map(|_| resp_body))
+    }
+}
+
+struct UploadStream {
+    stream: h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    finished: bool,
+    _borrower: PoolClient,
+}
+
+impl Drop for UploadStream {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.stream
+                .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        }
+    }
+}
+
+struct PumpGuard {
+    handle: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for PumpGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
         }
     }
 }
 
 pub struct PoolConnection {
-    // This receives errors from polling h3 driver.
-    close_rx: Receiver<h3::error::ConnectionError>,
     /// Pool-stored template client (uncounted); borrowers are clones via
     /// [`PoolConnection::pool`].
     client: PoolClient,
     idle_timeout: Arc<Mutex<Instant>>,
-    /// Driver task handle, aborted on eviction or pool drop (the driver
-    /// holds the quinn connection — without aborting, it leaks).
+    /// Driver task handle. Idle retirement aborts it; active retirement
+    /// detaches it until the last sender closes the connection.
     connection_task: Option<tokio::task::JoinHandle<()>>,
     /// Borrow count (checked-out `PoolClient`s + response bodies); at 0 the
     /// connection is truly idle and its driver can be aborted.
     active_streams: Arc<AtomicUsize>,
-    /// Notifies waiters when the connection becomes idle (active_streams → 0).
-    stream_completed: Arc<Notify>,
 }
 
 impl PoolConnection {
     pub fn new(
         client: PoolClient,
-        close_rx: Receiver<h3::error::ConnectionError>,
         connection_task: tokio::task::JoinHandle<()>,
         active_streams: Arc<AtomicUsize>,
-        stream_completed: Arc<Notify>,
         idle_timeout: Arc<Mutex<Instant>>,
     ) -> Self {
         Self {
-            close_rx,
             client,
             idle_timeout,
             connection_task: Some(connection_task),
             active_streams,
-            stream_completed,
         }
     }
 
     pub fn pool(&mut self) -> PoolClient {
         *recover_lock(&self.idle_timeout) = Instant::now();
-        self.client.checked_out(
-            &self.active_streams,
-            &self.stream_completed,
-            &self.idle_timeout,
-        )
+        self.client
+            .checked_out(&self.active_streams, &self.idle_timeout)
     }
 
     pub fn is_invalid(&self) -> bool {
-        match self.close_rx.try_recv() {
-            Err(TryRecvError::Empty) => false,
-            Err(TryRecvError::Disconnected) => true,
-            Ok(_) => true,
-        }
+        self.connection_task
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
     }
 
-    /// Abort the driver once the connection is truly idle; if streams are
-    /// still active, a watcher task aborts when `active_streams` hits 0
-    /// (aborting mid-stream would kill in-flight responses).
-    fn detach_driver_until_idle(&mut self) {
+    /// Abort an idle driver. An active driver exits when the last h3
+    /// `SendRequest` drops and closes the connection.
+    fn retire_driver(&mut self) {
         let Some(handle) = self.connection_task.take() else {
             return;
         };
         if self.active_streams.load(Ordering::Acquire) == 0 {
             handle.abort();
-            return;
         }
-        let active_streams = Arc::clone(&self.active_streams);
-        let stream_completed = Arc::clone(&self.stream_completed);
-        tokio::spawn(async move {
-            loop {
-                let notified = stream_completed.notified();
-                if active_streams.load(Ordering::Acquire) == 0 {
-                    handle.abort();
-                    return;
-                }
-                notified.await;
-            }
-        });
     }
 }
 
 struct Incoming<S, B> {
     inner: h3::client::RequestStream<S, B>,
+    phase: ReceivePhase,
     content_length: Option<u64>,
-    send_rx: oneshot::Receiver<Result<(), BoxError>>,
-    /// Shared counters cloned from the borrower: keep the connection busy
-    /// while the body streams, so the driver is not aborted mid-body.
-    active_streams: Option<Arc<AtomicUsize>>,
-    stream_completed: Option<Arc<Notify>>,
-    idle_timeout: Option<Arc<Mutex<Instant>>>,
+    send_rx: Option<oneshot::Receiver<Result<(), BoxError>>>,
+    pump_guard: Option<PumpGuard>,
+    // h3 closes the connection when its last SendRequest is dropped.
+    borrower: Option<PoolClient>,
+}
+
+enum ReceivePhase {
+    Data,
+    Trailers,
+    Eof,
+    Done,
 }
 
 impl<S, B> Incoming<S, B> {
     fn new(
         stream: h3::client::RequestStream<S, B>,
         headers: &http::header::HeaderMap,
-        send_rx: oneshot::Receiver<Result<(), BoxError>>,
-        active_streams: Option<Arc<AtomicUsize>>,
-        stream_completed: Option<Arc<Notify>>,
-        idle_timeout: Option<Arc<Mutex<Instant>>>,
+        send_rx: Option<oneshot::Receiver<Result<(), BoxError>>>,
+        pump_guard: PumpGuard,
+        borrower: PoolClient,
     ) -> Self {
-        if let Some(ref count) = active_streams {
-            count.fetch_add(1, Ordering::AcqRel);
-        }
         Self {
             inner: stream,
+            phase: ReceivePhase::Data,
             content_length: headers
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|h| h.to_str().ok())
                 .and_then(|v| v.parse().ok()),
             send_rx,
-            active_streams,
-            stream_completed,
-            idle_timeout,
+            pump_guard: Some(pump_guard),
+            borrower: Some(borrower),
         }
     }
-}
 
-impl<S, B> Drop for Incoming<S, B> {
-    fn drop(&mut self) {
-        let Some(count) = &self.active_streams else {
-            return;
-        };
-        let mut prev = count.load(Ordering::Acquire);
-        loop {
-            if prev == 0 {
-                break;
-            }
-            match count.compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(old) => {
-                    if old == 1 {
-                        if let Some(ref idle) = self.idle_timeout {
-                            *recover_lock(idle) = Instant::now();
-                        }
-                        if let Some(ref notify) = self.stream_completed {
-                            notify.notify_waiters();
-                        }
-                    }
-                    break;
-                }
-                Err(actual) => {
-                    prev = actual;
-                }
-            }
-        }
+    fn complete(&mut self) {
+        self.phase = ReceivePhase::Done;
+        self.send_rx.take();
+        self.pump_guard.take();
+        self.borrower.take();
     }
 }
 
@@ -574,17 +608,56 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context,
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        if let Ok(Err(e)) = self.send_rx.try_recv() {
-            return Poll::Ready(Some(Err(crate::error::body(e))));
+        if matches!(self.phase, ReceivePhase::Done) {
+            return Poll::Ready(None);
+        }
+        if let Some(receiver) = &mut self.send_rx {
+            if let Poll::Ready(result) = Pin::new(receiver).poll(cx) {
+                self.send_rx.take();
+                if let Ok(Err(error)) = result {
+                    self.complete();
+                    return Poll::Ready(Some(Err(crate::error::body(error))));
+                }
+            }
         }
 
-        match ready!(self.inner.poll_recv_data(cx)) {
-            Ok(Some(mut b)) => Poll::Ready(Some(Ok(hyper::body::Frame::data(
-                b.copy_to_bytes(b.remaining()),
-            )))),
-            Ok(None) => Poll::Ready(None),
-            Err(e) => Poll::Ready(Some(Err(crate::error::body(e)))),
+        if matches!(self.phase, ReceivePhase::Data) {
+            let result = match ready!(self.inner.poll_recv_data(cx)) {
+                Ok(Some(mut data)) => {
+                    return Poll::Ready(Some(Ok(hyper::body::Frame::data(
+                        data.copy_to_bytes(data.remaining()),
+                    ))));
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                self.complete();
+                return Poll::Ready(Some(Err(crate::error::body(error))));
+            }
+            self.phase = ReceivePhase::Trailers;
         }
+
+        if matches!(self.phase, ReceivePhase::Trailers) {
+            match ready!(self.inner.poll_recv_trailers(cx)) {
+                Ok(Some(trailers)) => {
+                    self.phase = ReceivePhase::Eof;
+                    return Poll::Ready(Some(Ok(hyper::body::Frame::trailers(trailers))));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.complete();
+                    return Poll::Ready(Some(Err(crate::error::body(error))));
+                }
+            }
+        }
+
+        // A clean response may end while a valid upload is still sending.
+        if let Some(guard) = &mut self.pump_guard {
+            guard.handle.take();
+        }
+        self.complete();
+        Poll::Ready(None)
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {

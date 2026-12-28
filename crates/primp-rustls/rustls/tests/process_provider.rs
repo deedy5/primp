@@ -1,4 +1,5 @@
 #![cfg(any(feature = "ring", feature = "aws_lc_rs"))]
+#![expect(deprecated)]
 
 //! Note that the default test runner builds each test file into a separate
 //! executable, and runs tests in an indeterminate order.  That restricts us
@@ -8,9 +9,9 @@ use rustls::ClientConfig;
 use rustls::crypto::CryptoProvider;
 #[cfg(all(feature = "aws_lc_rs", not(feature = "ring")))]
 use rustls::crypto::aws_lc_rs as provider;
-#[cfg(all(feature = "ring", not(feature = "aws_lc_rs")))]
-use rustls::crypto::ring as provider;
 #[cfg(all(feature = "ring", feature = "aws_lc_rs"))]
+use rustls::crypto::aws_lc_rs as provider;
+#[cfg(all(feature = "ring", not(feature = "aws_lc_rs")))]
 use rustls::crypto::ring as provider;
 
 mod common;
@@ -29,6 +30,7 @@ fn test_process_provider() {
     }
 }
 
+#[cfg_attr(all(feature = "ring", not(feature = "aws_lc_rs")), expect(deprecated))]
 fn test_explicit_choice_required() {
     assert!(CryptoProvider::get_default().is_none());
     provider::default_provider()

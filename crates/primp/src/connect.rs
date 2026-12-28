@@ -5,7 +5,7 @@ use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::TokioIo;
 use pin_project_lite::pin_project;
-use tower::util::{BoxCloneSyncServiceLayer, MapRequestLayer};
+use tower::util::BoxCloneSyncServiceLayer;
 use tower::{timeout::TimeoutLayer, util::BoxCloneSyncService, ServiceBuilder};
 use tower_service::Service;
 
@@ -13,13 +13,13 @@ use std::future::Future;
 use std::io::{self, IoSlice};
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::dns::DynResolver;
 use crate::error::{cast_to_internal_error, BoxError};
-use crate::proxy::{redact_uri_userinfo, Intercepted, Matcher as ProxyMatcher};
+use crate::proxy::{redact_uri_userinfo, Intercepted};
 use crate::strip_ipv6_brackets;
 use sealed::{Conn, Unnameable};
 
@@ -32,6 +32,7 @@ pub(crate) enum Connector {
     // at least one custom layer along with maybe an outer timeout layer
     // from `builder.connect_timeout()`
     WithLayers(BoxCloneSyncService<Unnameable, Conn, BoxError>),
+    WithProxy(Box<Connector>, Arc<Intercepted>),
 }
 
 impl Service<Uri> for Connector {
@@ -43,13 +44,24 @@ impl Service<Uri> for Connector {
         match self {
             Connector::Simple(service) => service.poll_ready(cx),
             Connector::WithLayers(service) => service.poll_ready(cx),
+            Connector::WithProxy(service, _) => service.poll_ready(cx),
         }
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
+        self.connect(Unnameable(dst, None))
+    }
+}
+
+impl Connector {
+    fn connect(&mut self, mut request: Unnameable) -> Connecting {
         match self {
-            Connector::Simple(service) => service.call(dst),
-            Connector::WithLayers(service) => service.call(Unnameable(dst)),
+            Connector::Simple(service) => service.call(request),
+            Connector::WithLayers(service) => service.call(request),
+            Connector::WithProxy(service, proxy) => {
+                request.1 = Some(proxy.clone());
+                service.connect(request)
+            }
         }
     }
 }
@@ -73,7 +85,6 @@ fn wrap_connector_layers(
 
 pub(crate) struct ConnectorBuilder {
     inner: Inner,
-    proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
     verbose: verbose::Wrapper,
     timeout: Option<Duration>,
     nodelay: bool,
@@ -91,7 +102,6 @@ impl ConnectorBuilder {
         // construct the inner tower service
         let mut base_service = ConnectorService {
             inner: self.inner,
-            proxies: self.proxies,
             verbose: self.verbose,
             nodelay: self.nodelay,
             tls_info: self.tls_info,
@@ -104,29 +114,6 @@ impl ConnectorBuilder {
             windows_named_pipe: self.windows_named_pipe,
         };
 
-        #[cfg(unix)]
-        if base_service.unix_socket.is_some()
-            && !base_service
-                .proxies
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-        {
-            base_service.proxies = Default::default();
-            log::trace!("unix_socket() set, proxies are ignored");
-        }
-        #[cfg(target_os = "windows")]
-        if base_service.windows_named_pipe.is_some()
-            && !base_service
-                .proxies
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-        {
-            base_service.proxies = Default::default();
-            log::trace!("windows_named_pipe() set, proxies are ignored");
-        }
-
         if layers.is_empty() {
             // we have no user-provided layers, only use concrete types
             base_service.simple_timeout = self.timeout;
@@ -135,11 +122,7 @@ impl ConnectorBuilder {
 
         // otherwise we have user provided layers
         // so we need type erasure all the way through
-        // as well as mapping the unnameable type of the layers back to Uri for the inner service
-        let unnameable_service = ServiceBuilder::new()
-            .layer(MapRequestLayer::new(|request: Unnameable| request.0))
-            .service(base_service);
-        let base = BoxCloneSyncService::new(unnameable_service);
+        let base = BoxCloneSyncService::new(base_service);
         let service = wrap_connector_layers(base, layers);
 
         // now we handle the concrete stuff - any `connect_timeout`,
@@ -175,7 +158,6 @@ impl ConnectorBuilder {
     pub(crate) fn new_rustls_tls<T>(
         mut http: HttpConnector,
         tls: rustls::ClientConfig,
-        proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
         user_agent: Option<HeaderValue>,
         local_addr: T,
         #[cfg(any(
@@ -227,7 +209,6 @@ impl ConnectorBuilder {
                 tls,
                 tls_proxy,
             },
-            proxies,
             verbose: verbose::OFF,
             nodelay,
             tls_info,
@@ -289,7 +270,6 @@ impl ConnectorBuilder {
 #[derive(Clone)]
 pub(crate) struct ConnectorService {
     inner: Inner,
-    proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
     verbose: verbose::Wrapper,
     /// When the only configured layer is a single timeout, it is embedded in
     /// `Service::call` to avoid an extra `Box::pin` (`tokio::time::Timeout` is `Unpin`).
@@ -350,9 +330,7 @@ impl ConnectorService {
             let io =
                 crate::tls_bridge::TokioTlsStream::connect(tls.clone(), server_name, conn).await?;
             return Ok(Conn {
-                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn {
-                    inner: TokioIo::new(io),
-                }),
+                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn::new(io)?),
                 is_proxy: false,
                 tls_info: self.tls_info,
             });
@@ -400,9 +378,7 @@ impl ConnectorService {
                 io.get_io_mut().set_nodelay(false)?;
             }
             Ok(Conn {
-                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn {
-                    inner: TokioIo::new(io),
-                }),
+                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn::new(io)?),
                 is_proxy,
                 tls_info: self.tls_info,
             })
@@ -472,9 +448,7 @@ impl ConnectorService {
             )
             .await?;
             Ok(Conn {
-                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn {
-                    inner: TokioIo::new(io),
-                }),
+                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn::new(io)?),
                 is_proxy,
                 tls_info: self.tls_info,
             })
@@ -496,7 +470,7 @@ impl ConnectorService {
 
         match proxy.uri().scheme_str().ok_or("proxy scheme expected")? {
             "socks4" | "socks4a" | "socks5" | "socks5h" => {
-                return self.connect_socks(dst, proxy).await
+                return self.connect_socks(dst, proxy).await;
             }
             _ => (),
         }
@@ -572,9 +546,7 @@ impl ConnectorService {
             .await?;
 
             return Ok(Conn {
-                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn {
-                    inner: TokioIo::new(io),
-                }),
+                inner: self.verbose.wrap(rustls_tls_conn::PrimpTlsConn::new(io)?),
                 is_proxy: false,
                 tls_info: self.tls_info,
             });
@@ -611,7 +583,7 @@ where
     }
 }
 
-impl Service<Uri> for ConnectorService {
+impl Service<Unnameable> for ConnectorService {
     type Response = Conn;
     type Error = BoxError;
     type Future = Connecting;
@@ -620,7 +592,7 @@ impl Service<Uri> for ConnectorService {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, dst: Uri) -> Self::Future {
+    fn call(&mut self, Unnameable(dst, proxy): Unnameable) -> Self::Future {
         log::debug!("starting new connection '{:?}'", dst.host());
         let timeout = self.simple_timeout;
 
@@ -633,20 +605,11 @@ impl Service<Uri> for ConnectorService {
             ));
         }
 
-        let proxies = self.proxies.read().unwrap_or_else(|e| e.into_inner());
-        for prox in proxies.iter() {
-            match prox.intercept(&dst) {
-                Ok(Some(intercepted)) => {
-                    return Box::pin(with_timeout(
-                        timeout,
-                        self.clone().connect_via_proxy(dst, intercepted),
-                    ));
-                }
-                Ok(None) => continue,
-                Err(e) => {
-                    return Box::pin(async move { Err(e.into()) });
-                }
-            }
+        if let Some(proxy) = proxy {
+            return Box::pin(with_timeout(
+                timeout,
+                self.clone().connect_via_proxy(dst, (*proxy).clone()),
+            ));
         }
 
         Box::pin(with_timeout(
@@ -716,7 +679,10 @@ type BoxConn = Box<dyn AsyncConnWithInfo>;
 pub(crate) mod sealed {
     use super::*;
     #[derive(Debug)]
-    pub struct Unnameable(pub(super) Uri);
+    pub struct Unnameable(
+        pub(super) Uri,
+        pub(super) Option<std::sync::Arc<crate::proxy::Intercepted>>,
+    );
 
     pin_project! {
         /// `is_proxy` means *is a plain-text HTTP proxy*. When false, hyper writes
@@ -868,6 +834,20 @@ pub(crate) mod windows_named_pipe {
 
 pub(crate) type Connecting = Pin<Box<dyn Future<Output = Result<Conn, BoxError>> + Send>>;
 
+pub(crate) fn negotiated_h2(alpn: Option<&[u8]>) -> Result<bool, io::Error> {
+    match alpn {
+        Some(b"h2") => Ok(true),
+        Some(b"http/1.1") | None => Ok(false),
+        Some(alpn) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "server negotiated unexpected ALPN protocol: {:?}",
+                String::from_utf8_lossy(alpn)
+            ),
+        )),
+    }
+}
+
 mod rustls_tls_conn {
     use super::TlsInfoFactory;
     use hyper::rt::{Read, ReadBufCursor, Write};
@@ -897,7 +877,18 @@ mod rustls_tls_conn {
 
     pin_project! {
         pub(super) struct PrimpTlsConn<IO> {
-            #[pin] pub(super) inner: TokioIo<crate::tls_bridge::TokioTlsStream<IO>>,
+            #[pin] inner: TokioIo<crate::tls_bridge::TokioTlsStream<IO>>,
+            negotiated_h2: bool,
+        }
+    }
+
+    impl<IO> PrimpTlsConn<IO> {
+        pub(super) fn new(io: crate::tls_bridge::TokioTlsStream<IO>) -> io::Result<Self> {
+            let negotiated_h2 = super::negotiated_h2(io.alpn_protocol())?;
+            Ok(Self {
+                inner: TokioIo::new(io),
+                negotiated_h2,
+            })
         }
     }
 
@@ -906,7 +897,7 @@ mod rustls_tls_conn {
             let tls = self.inner.inner();
             let io = tls.get_ref();
             let base = io.has_connected();
-            if tls.alpn_protocol() == Some(b"h2") {
+            if self.negotiated_h2 {
                 base.negotiated_h2()
             } else {
                 base
@@ -969,8 +960,8 @@ mod rustls_tls_conn {
             let version = tls
                 .protocol_version()
                 .and_then(crate::tls::Version::from_rustls);
-            peer_certificate.map(|pc| crate::tls::TlsInfo {
-                peer_certificate: Some(pc),
+            Some(crate::tls::TlsInfo {
+                peer_certificate,
                 version,
             })
         }
@@ -1001,6 +992,7 @@ pub(crate) mod socks {
         SocksLocalResolve(BoxError),
         SocksConnect(BoxError),
         SocksInvalidAuth,
+        SocksInvalidV4Auth,
         SocksUnsupportedScheme,
     }
 
@@ -1011,7 +1003,9 @@ pub(crate) mod socks {
     /// Is SOCKS error deterministic (no retry)?
     pub(crate) fn socks_error_fail_fast(e: &SocksProxyError) -> bool {
         match e {
-            SocksProxyError::SocksInvalidAuth | SocksProxyError::SocksUnsupportedScheme => true,
+            SocksProxyError::SocksInvalidAuth
+            | SocksProxyError::SocksInvalidV4Auth
+            | SocksProxyError::SocksUnsupportedScheme => true,
             SocksProxyError::SocksConnect(io) => io
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied),
@@ -1031,6 +1025,13 @@ pub(crate) mod socks {
             if let Some((u, p)) = auth {
                 if u.len() > 255 || p.len() > 255 {
                     return Err(SocksProxyError::SocksInvalidAuth);
+                }
+            }
+        }
+        if matches!(scheme, "socks4" | "socks4a") {
+            if let Some((u, p)) = auth {
+                if u.contains('\0') || (!p.is_empty() && u.is_empty()) {
+                    return Err(SocksProxyError::SocksInvalidV4Auth);
                 }
             }
         }
@@ -1066,8 +1067,10 @@ pub(crate) mod socks {
         validate_socks_config(&scheme, &socks_auth)?;
         let is_4a = scheme == "socks4a";
 
+        let userid = socks_auth.as_ref().map_or("", |(user, _)| user.as_str());
+
         // Resolve to all IPs and try each in turn.
-        let hosts_to_try: Vec<String> = if let DnsResolve::Local = dns_mode {
+        let mut hosts_to_try: Vec<String> = if let DnsResolve::Local = dns_mode {
             let resolved: Vec<_> = resolver
                 .http_resolve(&dst)
                 .await
@@ -1085,6 +1088,16 @@ pub(crate) mod socks {
             vec![host.clone()]
         };
 
+        if matches!(scheme.as_str(), "socks4" | "socks4a") {
+            hosts_to_try.retain(|host| !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()));
+            if hosts_to_try.is_empty() {
+                return Err(socks_err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "socks4 does not support IPv6 destinations",
+                )));
+            }
+        }
+
         let mut last_err: Option<SocksProxyError> = None;
         for try_host in hosts_to_try {
             // Fresh TCP per attempt: a failed handshake consumes its stream.
@@ -1095,17 +1108,7 @@ pub(crate) mod socks {
             let tcp = tcp.into_inner();
 
             let res = match scheme.as_str() {
-                "socks4" | "socks4a" => {
-                    if try_host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
-                        // SOCKS4 addresses are 4 bytes; IPv6 cannot be expressed.
-                        Err(socks_err(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "socks4 does not support IPv6 destinations",
-                        )))
-                    } else {
-                        handshake_v4(tcp, &try_host, port, is_4a).await
-                    }
-                }
+                "socks4" | "socks4a" => handshake_v4(tcp, &try_host, port, is_4a, userid).await,
                 // Auth length checked above (RFC 1929).
                 "socks5" | "socks5h" => {
                     handshake_v5(tcp, &try_host, port, socks_auth.clone()).await
@@ -1132,13 +1135,14 @@ pub(crate) mod socks {
     }
 
     /// SOCKS4/4a CONNECT handshake. `is_4a` enables the domain-name request
-    /// form (DSTIP = 0.0.0.0 + domain suffix); plain SOCKS4 requires the
+    /// form (DSTIP = 0.0.0.1 + domain suffix); plain SOCKS4 requires the
     /// destination to already be an IPv4 address.
     async fn handshake_v4(
         mut tcp: TcpStream,
         host: &str,
         port: u16,
         is_4a: bool,
+        userid: &str,
     ) -> Result<TcpStream, SocksProxyError> {
         let host_is_ip = host.parse::<IpAddr>().is_ok();
         let mut req = Vec::with_capacity(9 + host.len());
@@ -1146,7 +1150,7 @@ pub(crate) mod socks {
         req.extend_from_slice(&port.to_be_bytes());
         match host.parse::<IpAddr>() {
             Ok(IpAddr::V4(ip)) => req.extend_from_slice(&ip.octets()),
-            _ if is_4a => req.extend_from_slice(&[0, 0, 0, 0]),
+            _ if is_4a => req.extend_from_slice(&[0, 0, 0, 1]),
             _ => {
                 return Err(socks_err(std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
@@ -1154,7 +1158,8 @@ pub(crate) mod socks {
                 )));
             }
         }
-        req.push(0); // empty user id
+        req.extend_from_slice(userid.as_bytes());
+        req.push(0);
         if is_4a && !host_is_ip {
             req.extend_from_slice(host.as_bytes());
             req.push(0);
@@ -1290,6 +1295,7 @@ pub(crate) mod socks {
                 Self::SocksNoHostInUrl => f.write_str("socks proxy destination has no host"),
                 Self::SocksLocalResolve(_) => f.write_str("error resolving for socks proxy"),
                 Self::SocksConnect(_) => f.write_str("error connecting to socks proxy"),
+                Self::SocksInvalidV4Auth => f.write_str("invalid SOCKS4 USERID"),
                 Self::SocksInvalidAuth => {
                     f.write_str("socks5 username/password must each be at most 255 bytes")
                 }
@@ -1304,7 +1310,7 @@ pub(crate) mod socks {
                 Self::SocksNoHostInUrl => None,
                 Self::SocksLocalResolve(ref e) => Some(&**e),
                 Self::SocksConnect(ref e) => Some(&**e),
-                Self::SocksInvalidAuth => None,
+                Self::SocksInvalidAuth | Self::SocksInvalidV4Auth => None,
                 Self::SocksUnsupportedScheme => None,
             }
         }
@@ -1477,12 +1483,10 @@ mod tests {
             .with_no_client_auth();
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-        let proxies = Arc::new(RwLock::new(Vec::new()));
         let http = HttpConnector::new_with_resolver(crate::dns::DynResolver::gai());
         let builder = ConnectorBuilder::new_rustls_tls(
             http,
             tls,
-            proxies,
             None,
             None::<std::net::IpAddr>,
             #[cfg(any(
@@ -1601,7 +1605,7 @@ mod tests {
 
         // Request path goes outermost-first: A sees the request before B.
         let uri: Uri = "http://example.com/".parse().unwrap();
-        let _ = svc.call(Unnameable(uri)).await;
+        let _ = svc.call(Unnameable(uri, None)).await;
         assert_eq!(*wrap_log.lock().unwrap(), vec!["B", "A", "A", "B"]);
     }
 
@@ -1629,6 +1633,24 @@ mod tests {
             "refused",
         ));
         assert!(!socks_error_fail_fast(&SocksProxyError::SocksConnect(io)));
+    }
+
+    #[test]
+    fn socks4_password_only_auth_rejected() {
+        use super::socks::{validate_socks_config, SocksProxyError};
+
+        let password_only = Some((String::new(), "secret".to_string()));
+        assert!(matches!(
+            validate_socks_config("socks4", &password_only),
+            Err(SocksProxyError::SocksInvalidV4Auth)
+        ));
+        assert!(matches!(
+            validate_socks_config("socks4a", &password_only),
+            Err(SocksProxyError::SocksInvalidV4Auth)
+        ));
+        let user_only = Some(("alice".to_string(), String::new()));
+        assert!(validate_socks_config("socks4", &user_only).is_ok());
+        assert!(validate_socks_config("socks4", &None).is_ok());
     }
 
     #[test]

@@ -100,6 +100,7 @@ impl AsyncClient {
                 https_only,
                 http2_only,
                 dns_resolvers,
+                cookies.as_ref(),
             )?;
 
             let client = Arc::new(RwLock::new(client_builder.build()?));
@@ -221,11 +222,13 @@ impl AsyncClient {
         let auth = auth.or(self.auth.clone());
         let auth_bearer = auth_bearer.or(self.auth_bearer.clone());
 
+        let headers = headers.map(|headers| headers.to_headermap()).transpose()?;
+
         // Cookies: client-level persist in the store; per-request are merged
         // into a one-shot `Cookie` header so they don't leak into the store
         // (matches `requests`/`httpx`). The jar itself is merged per hop by
         // the core cookie service, so redirect chains get fresh Set-Cookies.
-        let request_cookie_header: Option<String> = {
+        let request_cookie_header = {
             let url_parsed = Url::parse(&resolved_url).map_err(Into::<PrimpErrorEnum>::into)?;
             let client_guard = self.client.read().unwrap_or_else(|e| e.into_inner());
             build_request_cookie_header(
@@ -233,7 +236,7 @@ impl AsyncClient {
                 &url_parsed,
                 self.cookies.as_ref(),
                 cookies.as_ref(),
-            )
+            )?
         };
 
         // Clone the client before entering the async block so the future is
@@ -276,21 +279,13 @@ impl AsyncClient {
 
             // Set the one-shot Cookie header (jar is merged per hop by the
             // core cookie service; see `OneShotCookies` request config).
-            if let Some(cookie_str) = request_cookie_header {
-                match http::HeaderValue::from_str(&cookie_str) {
-                    Ok(hv) => {
-                        request_builder = request_builder.header(http::header::COOKIE, hv.clone());
-                        request_builder = request_builder.one_shot_cookies(hv);
-                    }
-                    Err(_) => {
-                        tracing::warn!("primp: invalid characters in cookie header, skipping");
-                    }
-                }
+            if let Some(hv) = request_cookie_header {
+                request_builder = request_builder.one_shot_cookies(hv);
             }
 
             // Headers
             if let Some(headers) = headers {
-                request_builder = request_builder.headers(headers.to_headermap()?);
+                request_builder = request_builder.headers(headers);
             }
 
             // Body: one winner per requests/httpx priority.
@@ -351,7 +346,7 @@ impl AsyncClient {
                     Ok((resp, url, status_code)) => {
                         let headers: IndexMapSSR = resp.headers().to_indexmap();
                         let cookies: IndexMapSSR = extract_cookies_to_indexmap(resp.headers());
-                        let encoding = extract_encoding(resp.headers()).name().to_string();
+                        let encoding = extract_encoding(resp.headers()).name();
 
                         Ok::<crate::r#async::response::AsyncResponse, BridgeTaskError>(
                             crate::r#async::response::AsyncResponse::new_streaming(

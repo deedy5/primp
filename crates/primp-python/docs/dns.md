@@ -21,6 +21,10 @@ Control how DNS lookups are performed by passing `dns_resolver` to `Client()` or
 client = primp.Client()
 ```
 
+On Android (including Termux), the default resolver is the OS `getaddrinfo`
+resolver because hickory's Android system configuration requires an NDK/JNI
+context that is not available in Termux and non-NDK Python runtimes.
+
 **DNS-over-HTTPS via Cloudflare:**
 ```python
 client = primp.Client(dns_resolver="doh://cloudflare-dns.com/dns-query")

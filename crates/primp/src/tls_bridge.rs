@@ -96,17 +96,11 @@ impl<'a, IO: AsyncRead + AsyncWrite + Unpin> Stream<'a, IO> {
             Err(err) => return Poll::Ready(Err(err)),
         };
 
-        // Skip process_new_packets on EOF — it can spuriously error if
-        // the peer didn't send a clean close_notify.
-        if n > 0 {
-            if let Err(err) = self.session.process_new_packets() {
-                // Best-effort flush of any pending TLS records (e.g.,
-                // close_notify alert) before returning the error.
-                if let Poll::Ready(Err(write_err)) = self.write_io(cx) {
-                    log::trace!("tls: failed to flush after packet error: {}", write_err);
-                }
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+        if let Err(err) = self.session.process_new_packets() {
+            if let Poll::Ready(Err(write_err)) = self.write_io(cx) {
+                log::trace!("tls: failed to flush after packet error: {}", write_err);
             }
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
         }
 
         Poll::Ready(Ok(n))
@@ -295,10 +289,8 @@ impl<'a, IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<'a, IO> {
                 buf.advance(n);
                 Poll::Ready(Ok(()))
             }
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if self.eof {
-                    Poll::Ready(Ok(()))
-                } else if !io_pending {
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock && !self.eof => {
+                if !io_pending {
                     // No application data is available and the underlying
                     // transport has not registered a waker (every `read_io`
                     // above returned `Ready`). Loop doing `read_io` so the
@@ -325,17 +317,16 @@ impl<'a, IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<'a, IO> {
                         }
                         read_io_calls += 1;
                         match self.read_io(cx) {
-                            Poll::Ready(Ok(0)) => {
-                                self.eof = true;
-                                return Poll::Ready(Ok(()));
-                            }
-                            Poll::Ready(Ok(_)) => {
+                            Poll::Ready(Ok(n)) => {
+                                self.eof = n == 0;
+                                // Even at transport EOF, let rustls drain buffered
+                                // plaintext and distinguish close_notify from truncation.
                                 match self.session.reader().read(buf.initialize_unfilled()) {
                                     Ok(n) => {
                                         buf.advance(n);
                                         return Poll::Ready(Ok(()));
                                     }
-                                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    Err(e) if n != 0 && e.kind() == io::ErrorKind::WouldBlock => {
                                         continue;
                                     }
                                     Err(e) => return Poll::Ready(Err(e)),

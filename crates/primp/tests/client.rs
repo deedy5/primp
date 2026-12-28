@@ -31,10 +31,14 @@ async fn spawn_https_server() -> std::net::SocketAddr {
     let cert_der = cert.der().clone();
     let key_der = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
 
-    let tls = RustlsServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+    let tls = RustlsServerConfig::builder_with_provider(std::sync::Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(tls));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -437,10 +441,14 @@ async fn use_preconfigured_tls_honors_custom_root_store() {
     let cert_der = cert.der().clone();
     let key_der = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
 
-    let mut tls = RustlsServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
-        .unwrap();
+    let mut tls = RustlsServerConfig::builder_with_provider(std::sync::Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der.clone()], key_der)
+    .unwrap();
     tls.alpn_protocols = vec![b"http/1.1".into()];
     let acceptor = TlsAcceptor::from(Arc::new(tls));
 
@@ -594,6 +602,7 @@ async fn test_tls_info() {
     let tls_info = resp.extensions().get::<primp::tls::TlsInfo>();
     assert!(tls_info.is_some());
     let tls_info = tls_info.unwrap();
+    assert_eq!(tls_info.version(), Some(primp::tls::Version::TLS_1_3));
     let peer_certificate = tls_info.peer_certificate();
     assert!(peer_certificate.is_some());
     let der = peer_certificate.unwrap();
@@ -714,4 +723,152 @@ async fn version_http3_is_clamped_to_http11_on_h1_paths() {
             "server must see HTTP/1.1 for {version:?}"
         );
     }
+}
+
+#[test]
+fn crls_require_custom_roots_and_full_verification() {
+    let crl =
+        primp::tls::CertificateRevocationList::from_pem(include_bytes!("support/crl.pem")).unwrap();
+    for builder in [
+        primp::Client::builder().danger_accept_invalid_certs(true),
+        primp::Client::builder()
+            .tls_certs_only([])
+            .danger_accept_invalid_certs(true),
+        primp::Client::builder()
+            .tls_certs_only([])
+            .danger_accept_invalid_hostnames(true),
+    ] {
+        let error = builder.tls_crls_only([crl.clone()]).build().unwrap_err();
+        assert!(error.is_builder(), "{error:?}");
+    }
+}
+
+#[cfg(feature = "http3")]
+#[tokio::test]
+async fn preconfigured_tcp_tls_cannot_be_used_for_explicit_http3() {
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let prior_knowledge = primp::Client::builder()
+        .use_preconfigured_tls(tls.clone())
+        .http3_prior_knowledge()
+        .build()
+        .unwrap_err();
+    assert!(prior_knowledge.is_builder());
+
+    let server = server::http(|_| async { http::Response::default() });
+    let client = primp::Client::builder()
+        .no_proxy()
+        .use_preconfigured_tls(tls)
+        .build()
+        .unwrap();
+    let url = format!("http://{}/", server.addr());
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 200);
+    let unavailable = client
+        .get(&url)
+        .version(http::Version::HTTP_3)
+        .send()
+        .await
+        .unwrap_err();
+    assert!(unavailable.is_builder(), "{unavailable:?}");
+}
+
+#[test]
+fn http2_idle_connection_closes_when_client_is_built_outside_runtime() {
+    use std::time::Duration;
+
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http2_prior_knowledge()
+        .pool_idle_timeout(Duration::from_millis(50))
+        .build()
+        .unwrap();
+    let mut server = server::http(|_| async { http::Response::new("hello".into()) });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let response = client
+            .get(format!("http://{}/", server.addr()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), http::Version::HTTP_2);
+        assert_eq!(response.text().await.unwrap(), "hello");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !server
+                .events()
+                .iter()
+                .any(|event| matches!(event, server::Event::ConnectionClosed))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("idle HTTP/2 socket should close without another request");
+    });
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn http2_zero_idle_timeout_closes_only_after_last_response() {
+    use std::time::Duration;
+
+    let tail = std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut server = server::http({
+        let tail = tail.clone();
+        move |req| {
+            let tail = tail.clone();
+            async move {
+                let body = if req.uri().path() == "/stream" {
+                    use futures_util::{stream, StreamExt};
+                    primp::Body::wrap_stream(
+                        stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"head"))])
+                            .chain(stream::once(async move {
+                                tail.notified().await;
+                                Ok(bytes::Bytes::from_static(b"tail"))
+                            })),
+                    )
+                } else {
+                    primp::Body::from("hello")
+                };
+                http::Response::new(body)
+            }
+        }
+    });
+    let client = primp::Client::builder()
+        .no_proxy()
+        .http2_prior_knowledge()
+        .pool_idle_timeout(Duration::ZERO)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://{}", server.addr());
+    let mut streaming = client.get(format!("{url}/stream")).send().await.unwrap();
+    assert_eq!(streaming.chunk().await.unwrap().unwrap(), "head");
+
+    let sibling = client.get(&url).send().await.unwrap();
+    assert_eq!(sibling.text().await.unwrap(), "hello");
+    let events = server.events();
+    assert_eq!(events.len(), 1, "both streams should share one connection");
+    assert!(matches!(events[0], server::Event::ConnectionAccepted));
+
+    tail.notify_one();
+    assert_eq!(streaming.text().await.unwrap(), "tail");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !server
+            .events()
+            .iter()
+            .any(|event| matches!(event, server::Event::ConnectionClosed))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("idle HTTP/2 socket should close without another request");
 }

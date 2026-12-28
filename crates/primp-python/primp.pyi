@@ -103,8 +103,10 @@ class DNSTimeoutError(DNSError, TimeoutError):
 class StatusError(PrimpError):
     """HTTP status error (4xx/5xx)."""
 
-    status_code: int
-    url: str | None
+    @property
+    def status_code(self) -> int | None: ...
+    @property
+    def url(self) -> str | None: ...
 
 class RedirectError(PrimpError):
     """Error during redirect handling."""
@@ -307,9 +309,11 @@ class Client:
     params: Mapping[str, str] | None
     proxy: str | None
     timeout: float | None
-    connect_timeout: float | None  # read-only: construction-only
+    @property
+    def connect_timeout(self) -> float | None: ...  # read-only: construction-only
     read_timeout: float | None
-    dns_timeout: float | None  # read-only: construction-only
+    @property
+    def dns_timeout(self) -> float | None: ...  # read-only: construction-only
     base_url: str | None
     max_redirects: int | None
     follow_redirects: bool | None
@@ -328,8 +332,8 @@ class Client:
         auth_bearer: str | None = None,
         params: Mapping[str, str] | None = None,
         headers: Mapping[str, str] | None = None,
-        cookie_store: bool = True,
-        referer: bool = True,
+        cookie_store: bool | None = True,
+        referer: bool | None = True,
         proxy: str | None = None,
         timeout: float | None = None,
         connect_timeout: float | None = None,
@@ -337,12 +341,12 @@ class Client:
         dns_timeout: float | None = None,
         impersonate: str | None = None,
         impersonate_os: str | None = None,
-        follow_redirects: bool = True,
-        max_redirects: int = 20,
-        verify: bool = True,
+        follow_redirects: bool | None = True,
+        max_redirects: int | None = 20,
+        verify: bool | None = True,
         ca_cert_file: str | None = None,
-        https_only: bool = False,
-        http2_only: bool = False,
+        https_only: bool | None = False,
+        http2_only: bool | None = False,
         dns_resolver: str | list[str] | tuple[str, ...] | None = None,
         base_url: str | None = None,
         cookies: Mapping[str, str] | None = None,
@@ -516,9 +520,11 @@ class AsyncClient:
     params: Mapping[str, str] | None
     proxy: str | None
     timeout: float | None
-    connect_timeout: float | None  # read-only: construction-only
+    @property
+    def connect_timeout(self) -> float | None: ...  # read-only: construction-only
     read_timeout: float | None
-    dns_timeout: float | None  # read-only: construction-only
+    @property
+    def dns_timeout(self) -> float | None: ...  # read-only: construction-only
     base_url: str | None
     max_redirects: int | None
     follow_redirects: bool | None
@@ -537,8 +543,8 @@ class AsyncClient:
         auth_bearer: str | None = None,
         params: Mapping[str, str] | None = None,
         headers: Mapping[str, str] | None = None,
-        cookie_store: bool = True,
-        referer: bool = True,
+        cookie_store: bool | None = True,
+        referer: bool | None = True,
         proxy: str | None = None,
         timeout: float | None = None,
         connect_timeout: float | None = None,
@@ -546,12 +552,12 @@ class AsyncClient:
         dns_timeout: float | None = None,
         impersonate: str | None = None,
         impersonate_os: str | None = None,
-        follow_redirects: bool = True,
-        max_redirects: int = 20,
-        verify: bool = True,
+        follow_redirects: bool | None = True,
+        max_redirects: int | None = 20,
+        verify: bool | None = True,
         ca_cert_file: str | None = None,
-        https_only: bool = False,
-        http2_only: bool = False,
+        https_only: bool | None = False,
+        http2_only: bool | None = False,
         dns_resolver: str | list[str] | tuple[str, ...] | None = None,
         base_url: str | None = None,
         cookies: Mapping[str, str] | None = None,
@@ -727,7 +733,7 @@ def get(
     dns_timeout: float | None = None,
     impersonate: str | None = None,
     impersonate_os: str | None = None,
-    verify: bool = True,
+    verify: bool | None = True,
     ca_cert_file: str | None = None,
     follow_redirects: bool | None = None,
     stream: bool = False,
@@ -753,7 +759,7 @@ def head(
     dns_timeout: float | None = None,
     impersonate: str | None = None,
     impersonate_os: str | None = None,
-    verify: bool = True,
+    verify: bool | None = True,
     ca_cert_file: str | None = None,
     follow_redirects: bool | None = None,
     stream: bool = False,
@@ -779,7 +785,7 @@ def options(
     dns_timeout: float | None = None,
     impersonate: str | None = None,
     impersonate_os: str | None = None,
-    verify: bool = True,
+    verify: bool | None = True,
     ca_cert_file: str | None = None,
     follow_redirects: bool | None = None,
     stream: bool = False,
@@ -805,7 +811,7 @@ def delete(
     dns_timeout: float | None = None,
     impersonate: str | None = None,
     impersonate_os: str | None = None,
-    verify: bool = True,
+    verify: bool | None = True,
     ca_cert_file: str | None = None,
     follow_redirects: bool | None = None,
     stream: bool = False,
@@ -831,7 +837,7 @@ def post(
     dns_timeout: float | None = None,
     impersonate: str | None = None,
     impersonate_os: str | None = None,
-    verify: bool = True,
+    verify: bool | None = True,
     ca_cert_file: str | None = None,
     follow_redirects: bool | None = None,
     stream: bool = False,
@@ -857,7 +863,7 @@ def put(
     dns_timeout: float | None = None,
     impersonate: str | None = None,
     impersonate_os: str | None = None,
-    verify: bool = True,
+    verify: bool | None = True,
     ca_cert_file: str | None = None,
     follow_redirects: bool | None = None,
     stream: bool = False,
@@ -883,7 +889,7 @@ def patch(
     dns_timeout: float | None = None,
     impersonate: str | None = None,
     impersonate_os: str | None = None,
-    verify: bool = True,
+    verify: bool | None = True,
     ca_cert_file: str | None = None,
     follow_redirects: bool | None = None,
     stream: bool = False,
@@ -910,7 +916,7 @@ def request(
     dns_timeout: float | None = None,
     impersonate: str | None = None,
     impersonate_os: str | None = None,
-    verify: bool = True,
+    verify: bool | None = True,
     ca_cert_file: str | None = None,
     follow_redirects: bool | None = None,
     stream: bool = False,

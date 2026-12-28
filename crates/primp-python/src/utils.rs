@@ -137,12 +137,16 @@ pub fn load_ca_certs(ca_cert_file: &Option<String>) -> PrimpResult<Option<Vec<Ce
 pub fn extract_encoding(headers: &::primp::header::HeaderMap) -> &'static encoding_rs::Encoding {
     headers
         .get(::primp::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            s.parse::<Mime>().ok().and_then(|mime| {
-                mime.get_param("charset")
-                    .and_then(|c| encoding_rs::Encoding::for_label(c.as_str().as_bytes()))
-            })
+        .and_then(|value| {
+            // MIME tokens are ASCII; opaque bytes in quoted parameters need
+            // not prevent parsing an independent charset parameter.
+            String::from_utf8_lossy(value.as_bytes())
+                .parse::<Mime>()
+                .ok()
+                .and_then(|mime| {
+                    mime.get_param("charset")
+                        .and_then(|c| encoding_rs::Encoding::for_label(c.as_str().as_bytes()))
+                })
         })
         .unwrap_or(encoding_rs::UTF_8)
 }

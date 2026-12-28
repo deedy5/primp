@@ -12,7 +12,7 @@ use foldhash::{HashMap, HashMapExt};
 use super::request::{Request, RequestBuilder};
 use super::response::Response;
 use super::Body;
-use crate::async_impl::h1_client::{build_legacy_http1_client, Http1Pool, LegacyClientSettings};
+use crate::async_impl::h1_client::{Http1Pool, LegacyClientSettings, LegacyHttp1Client};
 use crate::async_impl::h2_client::connect::{H2ClientConfig, H2Connector};
 use crate::async_impl::h2_client::pool::DEFAULT_H2_MAX_CONCURRENT_STREAMS;
 use crate::async_impl::h2_client::Pool;
@@ -22,7 +22,7 @@ use crate::async_impl::h3_client::connect::{
 };
 #[cfg(feature = "http3")]
 use crate::async_impl::h3_client::H3Client;
-use crate::async_impl::negotiate::NegotiatingConnection;
+use crate::async_impl::negotiate::{ConnectionPools, NegotiatingConnection, ProxyRouting};
 use crate::async_impl::range_guard::{self, RangeGuard};
 use crate::config::{ReadTimeout, RequestConfig, TotalTimeout};
 #[cfg(unix)]
@@ -46,15 +46,12 @@ use crate::proxy::Matcher as ProxyMatcher;
 use crate::redirect::{self, TowerRedirectPolicy};
 use crate::tls::CertificateRevocationList;
 use crate::tls::{self, TlsBackend};
-use crate::Certificate;
-use crate::Identity;
 use crate::{IntoUrl, Method, Proxy, Url};
 #[cfg(feature = "http3")]
 use quinn::rustls::pki_types::CertificateDer;
 
-use http::header::{Entry, HeaderMap, HeaderValue, ACCEPT, PROXY_AUTHORIZATION, USER_AGENT};
-use http::uri::Scheme;
-use http::Uri;
+use crate::{Certificate, Identity};
+use http::header::{Entry, HeaderMap, HeaderValue, ACCEPT, USER_AGENT};
 use hyper_util::client::legacy::connect::HttpConnector;
 use pin_project_lite::pin_project;
 #[cfg(feature = "http3")]
@@ -92,14 +89,6 @@ pub(crate) fn effective_dns_timeout(dns: Duration, connect: Option<Duration>) ->
     }
 }
 
-/// Pool cap: per-host or total max (`0` stays `0`).
-pub(crate) fn fallback_pool_max(idle_per_host: usize, max_connections: usize) -> usize {
-    if idle_per_host != usize::MAX {
-        idle_per_host.min(max_connections)
-    } else {
-        max_connections
-    }
-}
 use tower_http::follow_redirect::FollowRedirect;
 
 /// An asynchronous `Client` to make Requests with.
@@ -422,7 +411,7 @@ impl ClientBuilder {
                 ))]
                 interface: None,
                 nodelay: true,
-                hickory_dns: cfg!(feature = "hickory-dns"),
+                hickory_dns: cfg!(feature = "hickory-dns") && !cfg!(target_os = "android"),
                 #[cfg(feature = "cookies")]
                 cookie_store: None,
                 https_only: false,
@@ -464,6 +453,16 @@ impl ClientBuilder {
     /// This method fails if a TLS backend cannot be initialized, or the resolver
     /// cannot load the system configuration.
     pub fn build(self) -> crate::Result<Client> {
+        if matches!(self.config.tls, TlsBackend::Rustls) && !self.config.crls.is_empty() {
+            if !self.config.tls_certs_only {
+                return Err(error::builder("CRLs only allowed with tls_certs_only()"));
+            }
+            if !self.config.certs_verification || !self.config.hostname_verification {
+                return Err(error::builder(
+                    "CRLs require certificate and hostname verification",
+                ));
+            }
+        }
         {
             if self.config.impersonate.is_some() || self.config.os_type.is_some() {
                 let imp = self
@@ -479,6 +478,7 @@ impl ClientBuilder {
                     certs_verification: self.config.certs_verification,
                     hostname_verification: self.config.hostname_verification,
                     tls_certs_only: self.config.tls_certs_only,
+                    crls: self.config.crls.clone(),
                     identity: self.config.identity.clone(),
                     tls_sni: self.config.tls_sni,
                     tls_sslkeylogfile: self.config.tls_sslkeylogfile,
@@ -507,7 +507,6 @@ impl ClientBuilder {
         if config.auto_sys_proxy {
             proxies.push(ProxyMatcher::system());
         }
-        let proxies = Arc::new(RwLock::new(proxies));
 
         #[allow(unused)]
         #[cfg(feature = "http3")]
@@ -575,10 +574,28 @@ impl ClientBuilder {
                  h3_max_field_section_size,
                  h3_send_grease,
                  local_address,
+                 #[cfg(any(
+                    target_os = "android",
+                    target_os = "fuchsia",
+                    target_os = "illumos",
+                    target_os = "ios",
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "solaris",
+                    target_os = "tvos",
+                    target_os = "visionos",
+                    target_os = "watchos",
+                ))]
+                 interface,
                  http_version_pref: &HttpVersionPref,
                  certs_verification: bool,
                  hostname_verification: bool,
                  tls_certs_only: bool,
+                 crls: &[CertificateRevocationList],
+                 min_tls_version: Option<tls::Version>,
+                 max_tls_version: Option<tls::Version>,
+                 identity: Option<&Identity>,
+                 tls_sni_enabled: bool,
                  root_certs: &[Certificate]| {
                     let mut transport_config = TransportConfig::default();
 
@@ -615,6 +632,17 @@ impl ClientBuilder {
                         h3_client_config.send_grease = Some(send_grease);
                     }
 
+                    if min_tls_version.is_some_and(|min| min > tls::Version::TLS_1_3)
+                        || max_tls_version.is_some_and(|max| max < tls::Version::TLS_1_3)
+                    {
+                        if let HttpVersionPref::Http3 = http_version_pref {
+                            return Err(error::builder(
+                                "QUIC requires TLS 1.3, but the configured TLS version range excludes it",
+                            ));
+                        }
+                        return Ok(None);
+                    }
+
                     let provider = quinn::rustls::crypto::CryptoProvider::get_default()
                         .cloned()
                         .unwrap_or_else(|| {
@@ -622,34 +650,19 @@ impl ClientBuilder {
                         });
                     let signature_algorithms = provider.signature_verification_algorithms;
 
-                    // Build a QUIC/rustls root store containing only the
-                    // user-provided `root_certs` (no webpki-roots, no native
-                    // store). Used when hostname verification is disabled or
-                    // `tls_certs_only()` is set, mirroring the TCP/TLS path's
-                    // `rustls_store()`.
-                    let custom_roots = || -> crate::Result<quinn::rustls::RootCertStore> {
-                        let mut roots = quinn::rustls::RootCertStore::empty();
-                        for cert in root_certs {
-                            for der in cert.as_der_many()? {
-                                roots
-                                    .add(CertificateDer::from(der))
-                                    .map_err(|e| error::builder(e.to_string()))?;
-                            }
-                        }
-                        Ok(roots)
-                    };
+                    let tls_builder =
+                        quinn::rustls::ClientConfig::builder_with_provider(provider.clone())
+                            .with_protocol_versions(&[&quinn::rustls::version::TLS13])
+                            .map_err(|_| error::builder("invalid TLS versions"))?;
 
-                    // Build a QUIC/rustls root store with webpki-roots plus the
-                    // native OS root CAs, then any user-provided root certs.
-                    // Mirrors `default_root_store()` used by the TCP/TLS path.
-                    let default_roots = || -> crate::Result<quinn::rustls::RootCertStore> {
+                    let roots = || -> crate::Result<quinn::rustls::RootCertStore> {
                         let mut roots = quinn::rustls::RootCertStore::empty();
-                        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                        let native = rustls_native_certs::load_native_certs();
-                        for err in &native.errors {
-                            log::warn!("failed to load native root certificate: {err}");
-                        }
-                        if !native.certs.is_empty() {
+                        if !tls_certs_only {
+                            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                            let native = rustls_native_certs::load_native_certs();
+                            for err in &native.errors {
+                                log::warn!("failed to load native root certificate: {err}");
+                            }
                             roots.add_parsable_certificates(native.certs);
                         }
                         for cert in root_certs {
@@ -666,40 +679,44 @@ impl ClientBuilder {
                     // QUIC connection negotiates HTTP/3. The config is then
                     // wrapped into a `QuicClientConfig` and handed to the quinn
                     // transport.
-                    let mut tls_config = if !certs_verification {
-                        // Mirror `danger_accept_invalid_certs()` on the TCP/TLS
-                        // path: skip certificate and signature verification.
-                        quinn::rustls::ClientConfig::builder()
+                    let cert_builder = if !certs_verification {
+                        tls_builder
                             .dangerous()
                             .with_custom_certificate_verifier(Arc::new(QuinnNoVerifier::new(
                                 signature_algorithms,
                             )))
-                            .with_no_client_auth()
                     } else if !hostname_verification {
-                        // Mirror `danger_accept_invalid_hostnames()` on the
-                        // TCP/TLS path: verify the certificate chain but skip
-                        // the hostname check. Uses only the user-provided root
-                        // certs, matching the TCP/TLS path's `IgnoreHostname`.
-                        quinn::rustls::ClientConfig::builder()
+                        tls_builder
                             .dangerous()
                             .with_custom_certificate_verifier(Arc::new(QuinnIgnoreHostname::new(
-                                custom_roots()?,
+                                roots()?,
                                 signature_algorithms,
                             )))
-                            .with_no_client_auth()
-                    } else if tls_certs_only {
-                        // Only trust the user-provided root certs, ignoring the
-                        // system + webpki stores.
-                        quinn::rustls::ClientConfig::builder()
-                            .with_root_certificates(Arc::new(custom_roots()?))
-                            .with_no_client_auth()
+                    } else if crls.is_empty() {
+                        tls_builder.with_root_certificates(roots()?)
                     } else {
-                        // Full chain + hostname verification against the default
-                        // root store.
-                        quinn::rustls::ClientConfig::builder()
-                            .with_root_certificates(Arc::new(default_roots()?))
-                            .with_no_client_auth()
+                        let crl_ders: Vec<_> = crls
+                            .iter()
+                            .map(|c| c.as_rustls_crl().to_vec().into())
+                            .collect();
+                        let v = quinn::rustls::client::WebPkiServerVerifier::builder_with_provider(
+                            Arc::new(roots()?),
+                            provider.clone(),
+                        )
+                        .with_crls(crl_ders)
+                        .build()
+                        .map_err(|_| error::builder("invalid TLS verification settings"))?;
+                        tls_builder.with_webpki_verifier(v)
                     };
+                    let mut tls_config = if let Some(id) = identity {
+                        let (certs, key) = id.as_der_many();
+                        cert_builder
+                            .with_client_auth_cert(certs, key)
+                            .map_err(error::builder)?
+                    } else {
+                        cert_builder.with_no_client_auth()
+                    };
+                    tls_config.enable_sni = tls_sni_enabled;
                     tls_config.alpn_protocols = vec![b"h3".into()];
 
                     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
@@ -713,6 +730,19 @@ impl ClientBuilder {
                         transport_config,
                         h3_client_config,
                         connect_timeout,
+                        #[cfg(any(
+                            target_os = "android",
+                            target_os = "fuchsia",
+                            target_os = "illumos",
+                            target_os = "ios",
+                            target_os = "linux",
+                            target_os = "macos",
+                            target_os = "solaris",
+                            target_os = "tvos",
+                            target_os = "visionos",
+                            target_os = "watchos",
+                        ))]
+                        interface,
                     );
 
                     match res {
@@ -728,9 +758,13 @@ impl ClientBuilder {
                 };
 
             match config.tls {
-                TlsBackend::BuiltRustls(conn) => {
+                TlsBackend::BuiltRustls {
+                    config: conn,
                     #[cfg(feature = "http3")]
-                    {
+                    from_impersonation,
+                } => {
+                    #[cfg(feature = "http3")]
+                    if from_impersonation {
                         h3_connector = build_h3_connector(
                             resolver.clone(),
                             config.connect_timeout,
@@ -742,30 +776,43 @@ impl ClientBuilder {
                             config.h3_max_field_section_size,
                             config.h3_send_grease,
                             config.local_address,
+                            #[cfg(any(
+                                target_os = "android",
+                                target_os = "fuchsia",
+                                target_os = "illumos",
+                                target_os = "ios",
+                                target_os = "linux",
+                                target_os = "macos",
+                                target_os = "solaris",
+                                target_os = "tvos",
+                                target_os = "visionos",
+                                target_os = "watchos",
+                            ))]
+                            config.interface.clone(),
                             &config.http_version_pref,
                             config.certs_verification,
                             config.hostname_verification,
                             config.tls_certs_only,
+                            &config.crls,
+                            config.min_tls_version,
+                            config.max_tls_version,
+                            config.identity.as_ref(),
+                            config.tls_sni,
                             &config.root_certs,
                         )?;
+                    } else if matches!(config.http_version_pref, HttpVersionPref::Http3) {
+                        return Err(error::builder(
+                            "preconfigured TCP TLS cannot be used for HTTP/3",
+                        ));
                     }
 
                     let mut main_tls = (*conn).clone();
-                    // Preserve ALPN from preconfigured TLS config when browser
-                    // emulation is active (impersonation). The caller sets ALPN
-                    // to ["h2", "http/1.1"] so the TLS ClientHello includes h2,
-                    // which is required for correct JA4 fingerprinting. Without
-                    // this check the override to http/1.1-only causes the server
-                    // to see h1 in the JA4 fingerprint.
-                    //
-                    // Exception: if the caller forces HTTP/1 (http1_only), the
-                    // connection is driven by the legacy h1 parser, which cannot
-                    // decode h2 frames. We must restrict ALPN to http/1.1 even
-                    // under impersonation, accepting a slightly less accurate
-                    // fingerprint, to avoid handing h2 to the h1 parser.
-                    if main_tls.browser_emulation.is_none()
-                        || matches!(config.http_version_pref, HttpVersionPref::Http1)
-                    {
+                    // Mixed-mode impersonation can fall back through the legacy
+                    // client, which also supports HTTP/2 negotiated over TLS.
+                    if should_override_impersonated_alpn(
+                        main_tls.browser_emulation.is_some(),
+                        config.http_version_pref,
+                    ) {
                         main_tls.alpn_protocols = vec!["http/1.1".into()];
                     }
 
@@ -776,11 +823,8 @@ impl ClientBuilder {
                         // browsers advertise ["h2", "http/1.1"] in the
                         // ClientHello ALPN extension, not just ["h2"].
                         //
-                        // Exception: when the caller explicitly selects
-                        // http2/http3 prior knowledge, we must restrict ALPN
-                        // to ["h2"] even under impersonation (otherwise the
-                        // server could negotiate http/1.1 violating the
-                        // prior-knowledge contract).
+                        // HTTP/2 prior knowledge must offer only h2, even under
+                        // impersonation. QUIC has a separate TLS config.
                         if should_override_impersonated_alpn(
                             h2_tls.browser_emulation.is_some(),
                             config.http_version_pref,
@@ -805,16 +849,28 @@ impl ClientBuilder {
                             h2_cfg,
                             config.nodelay,
                             config.connect_timeout,
-                            proxies.clone(),
                             user_agent(&config.headers),
                             config.tls_info,
+                            config.local_address,
+                            #[cfg(any(
+                                target_os = "android",
+                                target_os = "fuchsia",
+                                target_os = "illumos",
+                                target_os = "ios",
+                                target_os = "linux",
+                                target_os = "macos",
+                                target_os = "solaris",
+                                target_os = "tvos",
+                                target_os = "visionos",
+                                target_os = "watchos",
+                            ))]
+                            config.interface.clone(),
                         ));
                     }
 
                     ConnectorBuilder::new_rustls_tls(
                         http,
                         main_tls,
-                        proxies.clone(),
                         user_agent(&config.headers),
                         config.local_address,
                         #[cfg(any(
@@ -878,7 +934,9 @@ impl ClientBuilder {
                         // verify against a root store (default when none are
                         // configured — an empty store rejects every handshake).
                         // Mirrors the impersonation path below.
-                        let roots: Arc<rustls::RootCertStore> = if config.root_certs.is_empty() {
+                        let roots: Arc<rustls::RootCertStore> = if config.tls_certs_only {
+                            Arc::new(crate::tls::rustls_store(&config.root_certs)?)
+                        } else if config.root_certs.is_empty() {
                             crate::tls::default_root_store_arc()
                         } else {
                             Arc::new(crate::tls::merged_root_store(&config.root_certs)?)
@@ -890,13 +948,6 @@ impl ClientBuilder {
                                 signature_algorithms,
                             )))
                     } else if !config.tls_certs_only {
-                        // Check for some misconfigurations and report them.
-                        if !config.crls.is_empty() {
-                            return Err(crate::error::builder(
-                                "CRLs only allowed with tls_certs_only()",
-                            ));
-                        }
-
                         let roots: Arc<rustls::RootCertStore> = if config.root_certs.is_empty() {
                             crate::tls::default_root_store_arc()
                         } else {
@@ -923,36 +974,6 @@ impl ClientBuilder {
                         config_builder.with_webpki_verifier(verifier)
                     };
 
-                    // Finalize TLS config
-                    let mut tls = if let Some(id) = config.identity {
-                        id.add_to_rustls(config_builder)?
-                    } else {
-                        config_builder.with_no_client_auth()
-                    };
-
-                    tls.enable_sni = config.tls_sni;
-
-                    if config.tls_sslkeylogfile {
-                        tls.key_log = Arc::new(rustls::KeyLogFile::new());
-                    }
-
-                    // ALPN protocol
-                    match config.http_version_pref {
-                        HttpVersionPref::Http1 => {
-                            tls.alpn_protocols = vec!["http/1.1".into()];
-                        }
-                        HttpVersionPref::Http2 => {
-                            tls.alpn_protocols = vec!["h2".into()];
-                        }
-                        #[cfg(feature = "http3")]
-                        HttpVersionPref::Http3 => {
-                            // h3 ALPN is not valid over TCP
-                        }
-                        HttpVersionPref::All => {
-                            tls.alpn_protocols = vec!["h2".into(), "http/1.1".into()];
-                        }
-                    }
-
                     #[cfg(feature = "http3")]
                     {
                         h3_connector = build_h3_connector(
@@ -966,12 +987,43 @@ impl ClientBuilder {
                             config.h3_max_field_section_size,
                             config.h3_send_grease,
                             config.local_address,
+                            #[cfg(any(
+                                target_os = "android",
+                                target_os = "fuchsia",
+                                target_os = "illumos",
+                                target_os = "ios",
+                                target_os = "linux",
+                                target_os = "macos",
+                                target_os = "solaris",
+                                target_os = "tvos",
+                                target_os = "visionos",
+                                target_os = "watchos",
+                            ))]
+                            config.interface.clone(),
                             &config.http_version_pref,
                             config.certs_verification,
                             config.hostname_verification,
                             config.tls_certs_only,
+                            &config.crls,
+                            config.min_tls_version,
+                            config.max_tls_version,
+                            config.identity.as_ref(),
+                            config.tls_sni,
                             &config.root_certs,
                         )?;
+                    }
+
+                    // Finalize TLS config
+                    let mut tls = if let Some(id) = config.identity {
+                        id.add_to_rustls(config_builder)?
+                    } else {
+                        config_builder.with_no_client_auth()
+                    };
+
+                    tls.enable_sni = config.tls_sni;
+
+                    if config.tls_sslkeylogfile {
+                        tls.key_log = Arc::new(rustls::KeyLogFile::new());
                     }
 
                     {
@@ -982,12 +1034,7 @@ impl ClientBuilder {
                         // returns the established stream as
                         // ConnectOutcome::Http1 and negotiate.rs runs HTTP/1.1
                         // over it without a second handshake.
-                        h2_tls.alpn_protocols = match config.http_version_pref {
-                            HttpVersionPref::All => {
-                                vec!["h2".into(), "http/1.1".into()]
-                            }
-                            _ => vec!["h2".into()],
-                        };
+                        h2_tls.alpn_protocols = h2_alpn_for_pref(config.http_version_pref);
                         // tls_proxy: no ALPN, for TLS-to-proxy connections.
                         let mut h2_tls_proxy = tls.clone();
                         h2_tls_proxy.alpn_protocols.clear();
@@ -998,22 +1045,31 @@ impl ClientBuilder {
                             h2_cfg,
                             config.nodelay,
                             config.connect_timeout,
-                            proxies.clone(),
                             user_agent(&config.headers),
                             config.tls_info,
+                            config.local_address,
+                            #[cfg(any(
+                                target_os = "android",
+                                target_os = "fuchsia",
+                                target_os = "illumos",
+                                target_os = "ios",
+                                target_os = "linux",
+                                target_os = "macos",
+                                target_os = "solaris",
+                                target_os = "tvos",
+                                target_os = "visionos",
+                                target_os = "watchos",
+                            ))]
+                            config.interface.clone(),
                         ));
                     }
 
-                    // Clone the config and force HTTP/1.1 ALPN for the main
-                    // connector, so it never negotiates h2 (which the legacy
-                    // hyper-based HTTP/1.x parser cannot handle).
-                    let mut main_tls = tls.clone();
-                    main_tls.alpn_protocols = vec!["http/1.1".into()];
+                    // Without impersonation, keep the legacy fallback on HTTP/1.1.
+                    tls.alpn_protocols = vec!["http/1.1".into()];
 
                     ConnectorBuilder::new_rustls_tls(
                         http,
-                        main_tls,
-                        proxies.clone(),
+                        tls,
                         user_agent(&config.headers),
                         config.local_address,
                         #[cfg(any(
@@ -1054,16 +1110,15 @@ impl ClientBuilder {
         #[cfg(target_os = "windows")]
         connector_builder.set_windows_named_pipe(config.windows_named_pipe.clone());
 
-        let proxies_maybe_http_auth = proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|p| p.maybe_has_http_auth());
-        let proxies_maybe_http_custom_headers = proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|p| p.maybe_has_http_custom_headers());
+        let local_transport = {
+            #[cfg(unix)]
+            let enabled = config.unix_socket.is_some();
+            #[cfg(target_os = "windows")]
+            let enabled = config.windows_named_pipe.is_some();
+            #[cfg(not(any(unix, target_os = "windows")))]
+            let enabled = false;
+            enabled
+        };
 
         let redirect_policy_desc = if config.redirect_policy.is_default() {
             None
@@ -1074,46 +1129,49 @@ impl ClientBuilder {
         let connector = connector_builder.build(config.connector_layers.clone());
 
         // Built before any `config` fields are partially moved below.
-        let http1_client = build_legacy_http1_client(&legacy_settings, connector.clone());
+        let http1_client = LegacyHttp1Client::new(&legacy_settings, connector);
 
         let redirect_policy = {
             let mut p = TowerRedirectPolicy::new(config.redirect_policy);
             p.with_referer(config.referer)
-                .with_https_only(config.https_only)
-                .with_proxies(proxies.clone());
+                .with_https_only(config.https_only);
             p
         };
 
         let retry_policy = config.retry_policy.into_policy();
 
-        let h2_pool = {
-            let max_streams = config
-                .http2_max_concurrent_streams
-                .map(|v| v as usize)
-                .unwrap_or(DEFAULT_H2_MAX_CONCURRENT_STREAMS);
-            // Fallback pools should respect pool_max_idle_per_host when set,
-            // otherwise fall back to pool_max_connections. This mirrors the
-            // legacy hyper_util pool's pool_max_idle_per_host handling.
-            let pool_max =
-                fallback_pool_max(config.pool_max_idle_per_host, config.pool_max_connections);
-            let mut pool = Pool::new(config.pool_idle_timeout, pool_max, max_streams);
-            pool.spawn_idle_cleanup();
-            pool
+        let h2_idle_timeout = if config.pool_max_idle_per_host == 0 {
+            Some(Duration::ZERO)
+        } else {
+            config.pool_idle_timeout
         };
+        let h2_pool = Pool::new(
+            h2_idle_timeout,
+            config.pool_max_connections,
+            DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+        );
 
         let h2_connector =
             h2_connector.ok_or_else(|| crate::error::builder("h2 connector is required"))?;
 
-        let connection = NegotiatingConnection {
-            h2_pool,
-            h2_connector: Arc::new(h2_connector),
-            http1_pool: {
-                let pool_max =
-                    fallback_pool_max(config.pool_max_idle_per_host, config.pool_max_connections);
-                Http1Pool::with_idle_timeout(pool_max, config.pool_idle_timeout)
+        let http1_pool = Http1Pool::with_idle_timeout(
+            if config.pool_max_idle_per_host == 0 {
+                0
+            } else {
+                config.pool_max_connections
             },
+            config.pool_idle_timeout,
+        );
+        let pools = Arc::new(RwLock::new(Arc::new(ConnectionPools::new(
+            proxies,
+            h2_pool,
+            http1_pool,
             http1_client,
+        ))));
+        let connection = NegotiatingConnection {
+            h2_connector: Arc::new(h2_connector),
             http_version_pref: config.http_version_pref,
+            local_transport,
         };
 
         // Build inner service with decompression+RangeGuard INSIDE redirect,
@@ -1151,7 +1209,12 @@ impl ClientBuilder {
             feature = "deflate"
         )))]
         let base = range_guard::RangeGuard::new(base);
-        let svc = FollowRedirect::with_policy(base, redirect_policy.clone());
+        let routing = ProxyRouting {
+            inner: base,
+            pools: pools.clone(),
+            local_transport,
+        };
+        let svc = FollowRedirect::with_policy(routing, redirect_policy.clone());
 
         Ok(Client {
             inner: Arc::new(ClientRef {
@@ -1161,7 +1224,13 @@ impl ClientBuilder {
                 #[cfg(feature = "http3")]
                 h3_client: match h3_connector {
                     Some(h3_connector) => {
-                        let h3_service = H3Client::new(h3_connector, config.pool_idle_timeout);
+                        let pool_max = if config.pool_max_idle_per_host == 0 {
+                            0
+                        } else {
+                            config.pool_max_connections
+                        };
+                        let h3_service =
+                            H3Client::new(h3_connector, config.pool_idle_timeout, pool_max);
                         let base = tower::retry::Retry::new(retry_policy.clone(), h3_service);
                         #[cfg(feature = "cookies")]
                         let base = CookieService::new(base, config.cookie_store.clone());
@@ -1194,7 +1263,12 @@ impl ClientBuilder {
                             feature = "deflate"
                         )))]
                         let base = range_guard::RangeGuard::new(base);
-                        let svc = FollowRedirect::with_policy(base, redirect_policy.clone());
+                        let routing = ProxyRouting {
+                            inner: base,
+                            pools: pools.clone(),
+                            local_transport,
+                        };
+                        let svc = FollowRedirect::with_policy(routing, redirect_policy.clone());
                         Some(svc)
                     }
                     None => None,
@@ -1205,9 +1279,7 @@ impl ClientBuilder {
                 referer: config.referer,
                 read_timeout: RequestConfig::new(config.read_timeout),
                 total_timeout: RequestConfig::new(config.timeout),
-                proxies,
-                proxies_maybe_http_auth,
-                proxies_maybe_http_custom_headers,
+                pools,
                 https_only: config.https_only,
                 redirect_policy_desc,
                 redirect_policy,
@@ -1662,16 +1734,20 @@ impl ClientBuilder {
 
     /// Sets the maximum idle connection per host allowed in the pool.
     ///
+    /// A value of zero disables idle reuse. HTTP/2 can still share a connection
+    /// while it has active streams.
+    ///
     /// Default is `usize::MAX` (no limit).
     pub fn pool_max_idle_per_host(mut self, max: usize) -> ClientBuilder {
         self.config.pool_max_idle_per_host = max;
         self
     }
 
-    /// Sets the maximum number of H2 connections to keep in the pool.
+    /// Sets the maximum number of connections to retain in each of the HTTP/2
+    /// and HTTP/3 pools.
     ///
-    /// When the pool is full, the oldest idle connection is evicted to make
-    /// room for a new one.
+    /// At capacity, the pool can evict an idle connection or use a new
+    /// connection without retaining it.
     ///
     /// Default is 256.
     pub fn pool_max_connections(mut self, max: usize) -> ClientBuilder {
@@ -1869,7 +1945,7 @@ impl ClientBuilder {
         self
     }
 
-    /// Sets the HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS value.
+    /// Sets the HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS limit for peer-initiated streams.
     pub fn http2_max_concurrent_streams(mut self, max: impl Into<Option<u32>>) -> ClientBuilder {
         self.config.http2_max_concurrent_streams = max.into();
         self
@@ -2170,8 +2246,8 @@ impl ClientBuilder {
     /// This only works if also using only provided root certificates. This
     /// cannot work with the native verifier.
     ///
-    /// If CRLs are added but `tls_certs_only()` is not called, the builder
-    /// will return an error.
+    /// The builder returns an error if CRLs are added without calling
+    /// `tls_certs_only()` or if certificate or hostname verification is disabled.
     ///
     /// # Optional
     ///
@@ -2362,14 +2438,33 @@ impl ClientBuilder {
         self.tls_backend_rustls()
     }
 
-    /// Use a preconfigured `rustls::ClientConfig` as-is for every TLS
-    /// connection, replacing the builder's own TLS settings.
+    /// Use a preconfigured `rustls::ClientConfig` for TCP TLS connections,
+    /// replacing the builder's own TLS settings. HTTP/3 is unavailable with
+    /// a preconfigured TCP TLS config.
     ///
     /// Advanced: internals carry no semver stability — prefer the typed
     /// `ClientBuilder` TLS methods when possible.
     pub fn use_preconfigured_tls(mut self, tls: rustls::ClientConfig) -> ClientBuilder {
-        self.config.tls = crate::tls::TlsBackend::BuiltRustls(Box::new(tls));
+        self.config.tls = TlsBackend::BuiltRustls {
+            config: Box::new(tls),
+            #[cfg(feature = "http3")]
+            from_impersonation: false,
+        };
         self
+    }
+
+    pub(crate) fn use_impersonation_tls(
+        mut self,
+        build: impl FnOnce() -> crate::Result<rustls::ClientConfig>,
+    ) -> crate::Result<Self> {
+        if matches!(self.config.tls, TlsBackend::Rustls) {
+            self.config.tls = TlsBackend::BuiltRustls {
+                config: Box::new(build()?),
+                #[cfg(feature = "http3")]
+                from_impersonation: true,
+            };
+        }
+        Ok(self)
     }
 
     /// Add TLS information as `TlsInfo` extension to responses.
@@ -2394,7 +2489,10 @@ impl ClientBuilder {
     /// Enables the [hickory-dns](hickory_resolver) async resolver instead of a default threadpool
     /// using `getaddrinfo`.
     ///
-    /// If the `hickory-dns` feature is turned on, the default option is enabled.
+    /// If the `hickory-dns` feature is turned on, the default option is enabled,
+    /// except on Android where the system resolver is used by default (hickory's
+    /// Android system configuration requires the Android NDK/JNI context, which
+    /// is unavailable in Termux and non-NDK Python runtimes).
     ///
     /// # Optional
     ///
@@ -2777,28 +2875,17 @@ impl Client {
 
     /// Set proxies for the client.
     ///
-    /// Updates the shared proxy state that both the Client (for HTTP auth
-    /// header attachment) and the ConnectorService (for connection routing)
-    /// read from. This is an in-place update — the service stack is NOT
-    /// rebuilt, but both halves see the new proxies because they share the
-    /// same `Arc<RwLock<...>>`.
+    /// Replaces the routes and connection pools shared by client clones.
+    /// In-flight hops can finish with the route they already selected.
     pub fn set_proxies(&mut self, proxies: Vec<Proxy>) {
         let proxy_matchers: Vec<ProxyMatcher> =
             proxies.into_iter().map(|p| p.into_matcher()).collect();
-        let inner = Arc::make_mut(&mut self.inner);
-        *inner.proxies.write().unwrap_or_else(|e| e.into_inner()) = proxy_matchers;
-        inner.proxies_maybe_http_auth = inner
-            .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|p| p.maybe_has_http_auth());
-        inner.proxies_maybe_http_custom_headers = inner
-            .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|p| p.maybe_has_http_custom_headers());
+        let retired = {
+            let mut pools = self.inner.pools.write().unwrap_or_else(|e| e.into_inner());
+            let fresh = Arc::new(pools.with_proxies(proxy_matchers));
+            std::mem::replace(&mut *pools, fresh)
+        };
+        drop(retired);
     }
 
     /// Set the redirect policy for the client.
@@ -2857,7 +2944,12 @@ impl Client {
         // it anyway (`set_h2_version`). HTTP/3 survives only when the request
         // will actually be dispatched to the H3 client.
         #[cfg(feature = "http3")]
-        let version = if version == http::Version::HTTP_3 && self.inner.h3_client.is_some() {
+        let version = if version == http::Version::HTTP_3 {
+            if self.inner.h3_client.is_none() {
+                return Pending::new_err(
+                    error::builder("HTTP/3 is unavailable for this client").with_url(url),
+                );
+            }
             version
         } else {
             Self::clamp_h1_version(version)
@@ -2880,13 +2972,6 @@ impl Client {
 
         let body = body.unwrap_or_else(Body::empty);
 
-        if let Err(e) = self.proxy_auth(&uri, &mut headers) {
-            return Pending::new_err(e);
-        }
-        if let Err(e) = self.proxy_custom_headers(&uri, &mut headers) {
-            return Pending::new_err(e);
-        }
-
         let builder = hyper::Request::builder()
             .method(method.clone())
             .uri(uri)
@@ -2896,7 +2981,7 @@ impl Client {
             Ok(req) => req,
             Err(e) => return Pending::new_err(crate::error::request(e.to_string())),
         };
-        *req.headers_mut() = headers.clone();
+        *req.headers_mut() = headers;
 
         // Carry the per-request redirect override onto the wire request so the
         // redirect policy can read it from the first request of the chain.
@@ -2924,15 +3009,26 @@ impl Client {
             >::new(Some(one_shot)));
         }
 
+        let total_timeout = self
+            .inner
+            .total_timeout
+            .fetch(&extensions)
+            .copied()
+            .map(tokio::time::sleep)
+            .map(Box::pin);
+
         #[cfg(feature = "http3")]
         let in_flight = if version == http::Version::HTTP_3 {
-            if let Some(h3_client) = self.inner.h3_client.as_ref() {
-                let mut h3 = h3_client.clone();
-                ResponseFuture::H3(Box::pin(h3.call(req)))
-            } else {
-                let mut svc = self.inner.service.clone();
-                ResponseFuture::Response(Box::pin(svc.call(req)))
+            if let Some(timeout) = &total_timeout {
+                req.extensions_mut()
+                    .insert(super::h3_client::UploadDeadline(timeout.deadline()));
             }
+            let mut h3 = self
+                .inner
+                .h3_client
+                .clone()
+                .expect("HTTP/3 connector was checked");
+            ResponseFuture::H3(Box::pin(h3.call(req)))
         } else {
             let mut svc = self.inner.service.clone();
             ResponseFuture::Response(Box::pin(svc.call(req)))
@@ -2943,14 +3039,6 @@ impl Client {
             ResponseFuture::Response(Box::pin(svc.call(req)))
         };
 
-        let total_timeout = self
-            .inner
-            .total_timeout
-            .fetch(&extensions)
-            .copied()
-            .map(tokio::time::sleep)
-            .map(Box::pin);
-
         let read_timeout_duration = self.inner.read_timeout.fetch(&extensions).copied();
         let read_timeout_fut = read_timeout_duration.map(tokio::time::sleep).map(Box::pin);
 
@@ -2959,7 +3047,7 @@ impl Client {
                 method,
                 url,
 
-                client: self.inner.clone(),
+                _client: self.inner.clone(),
 
                 in_flight,
                 total_timeout,
@@ -2967,83 +3055,6 @@ impl Client {
                 read_timeout: read_timeout_duration,
             })),
         }
-    }
-
-    fn proxy_auth(&self, dst: &Uri, headers: &mut HeaderMap) -> crate::Result<()> {
-        if !self.inner.proxies_maybe_http_auth {
-            return Ok(());
-        }
-
-        // Only set the header here if the destination scheme is 'http',
-        // since otherwise, the header will be included in the CONNECT tunnel
-        // request instead.
-        if dst.scheme() != Some(&Scheme::HTTP) {
-            return Ok(());
-        }
-
-        if headers.contains_key(PROXY_AUTHORIZATION) {
-            return Ok(());
-        }
-
-        for proxy in self
-            .inner
-            .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            match proxy.intercept(dst) {
-                Ok(Some(intercepted)) => {
-                    if let Some(scheme) = intercepted.uri().scheme() {
-                        if scheme == &Scheme::HTTP || scheme == &Scheme::HTTPS {
-                            if let Some(header) = intercepted.basic_auth().cloned() {
-                                headers.insert(PROXY_AUTHORIZATION, header);
-                            }
-                        }
-                    }
-                    break;
-                }
-                Ok(None) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
-    fn proxy_custom_headers(&self, dst: &Uri, headers: &mut HeaderMap) -> crate::Result<()> {
-        if !self.inner.proxies_maybe_http_custom_headers {
-            return Ok(());
-        }
-
-        if dst.scheme() != Some(&Scheme::HTTP) {
-            return Ok(());
-        }
-
-        for proxy in self
-            .inner
-            .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            match proxy.intercept(dst) {
-                Ok(Some(intercepted)) => {
-                    if let Some(scheme) = intercepted.uri().scheme() {
-                        if scheme == &Scheme::HTTP || scheme == &Scheme::HTTPS {
-                            if let Some(map) = intercepted.custom_headers() {
-                                map.iter().for_each(|(key, value)| {
-                                    headers.insert(key, value.clone());
-                                });
-                            }
-                        }
-                    }
-                    break;
-                }
-                Ok(None) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
     }
 }
 
@@ -3291,11 +3302,13 @@ type MaybeDecompression<T> = RangeGuard<T>;
 ))]
 type MaybeDecompression<T> = RangeGuard<Decompression<T>>;
 
-type LayeredService<T> = FollowRedirect<
-    MaybeDecompression<MaybeCookieService<tower::retry::Retry<crate::retry::Policy, T>>>,
-    TowerRedirectPolicy,
->;
-type LayeredFuture<T> = <LayeredService<T> as Service<http::Request<Body>>>::Future;
+type RequestService<T> =
+    MaybeDecompression<MaybeCookieService<tower::retry::Retry<crate::retry::Policy, T>>>;
+type TcpService =
+    FollowRedirect<ProxyRouting<RequestService<NegotiatingConnection>>, TowerRedirectPolicy>;
+#[cfg(feature = "http3")]
+type H3Service = FollowRedirect<ProxyRouting<RequestService<H3Client>>, TowerRedirectPolicy>;
+type LayeredFuture<S> = <S as Service<http::Request<Body>>>::Future;
 
 #[derive(Clone)]
 struct ClientRef {
@@ -3303,16 +3316,15 @@ struct ClientRef {
     #[cfg(feature = "cookies")]
     cookie_store: Option<Arc<dyn cookie::CookieStore>>,
     headers: HeaderMap,
-    service: LayeredService<NegotiatingConnection>,
+    service: TcpService,
+    pools: Arc<RwLock<Arc<ConnectionPools>>>,
     #[cfg(feature = "http3")]
-    h3_client: Option<LayeredService<H3Client>>,
+    h3_client: Option<H3Service>,
+    #[cfg(feature = "http3")]
     http_version_pref: HttpVersionPref,
     referer: bool,
     total_timeout: RequestConfig<TotalTimeout>,
     read_timeout: RequestConfig<ReadTimeout>,
-    proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
-    proxies_maybe_http_auth: bool,
-    proxies_maybe_http_custom_headers: bool,
     https_only: bool,
     redirect_policy_desc: Option<String>,
     redirect_policy: TowerRedirectPolicy,
@@ -3332,17 +3344,9 @@ impl ClientRef {
 
         f.field("accepts", &self.accepts);
 
-        if !matches!(self.http_version_pref, HttpVersionPref::All) {
-            f.field("http_version_pref", &self.http_version_pref);
-        }
-
-        if !self
-            .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-        {
-            f.field("proxies", &self.proxies);
+        let pools = self.pools.read().unwrap_or_else(|e| e.into_inner());
+        if !pools.proxies.is_empty() {
+            f.field("proxies", &pools.proxies);
         }
 
         if let Some(s) = &self.redirect_policy_desc {
@@ -3378,7 +3382,8 @@ pin_project! {
         method: Method,
         url: Url,
 
-        client: Arc<ClientRef>,
+        // H3 request services borrow the pool, including across redirects.
+        _client: Arc<ClientRef>,
 
         #[pin]
         in_flight: ResponseFuture,
@@ -3391,9 +3396,9 @@ pin_project! {
 }
 
 enum ResponseFuture {
-    Response(Pin<Box<LayeredFuture<NegotiatingConnection>>>),
+    Response(Pin<Box<LayeredFuture<TcpService>>>),
     #[cfg(feature = "http3")]
-    H3(Pin<Box<LayeredFuture<H3Client>>>),
+    H3(Pin<Box<LayeredFuture<H3Service>>>),
 }
 
 impl PendingRequest {
@@ -3474,37 +3479,6 @@ impl Future for PendingRequest {
                 // In-flight still pending: check timeouts before returning Pending.
                 if let Some(delay) = self.as_mut().total_timeout().as_mut().as_pin_mut() {
                     if let Poll::Ready(()) = delay.poll(cx) {
-                        let is_socks = {
-                            let uri: Result<http::Uri, _> = self.url.as_str().parse();
-                            if let Ok(uri) = uri {
-                                let proxies = self
-                                    .client
-                                    .proxies
-                                    .read()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                proxies.iter().any(|m| {
-                                    m.intercept(&uri)
-                                        .ok()
-                                        .flatten()
-                                        .map(|ic| {
-                                            ic.uri()
-                                                .scheme_str()
-                                                .map(|s| s.starts_with("socks"))
-                                                .unwrap_or(false)
-                                        })
-                                        .unwrap_or(false)
-                                })
-                            } else {
-                                false
-                            }
-                        };
-                        if is_socks {
-                            return Poll::Ready(Err(crate::error::request(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "socks connect timeout",
-                            ))
-                            .with_url(self.url.clone())));
-                        }
                         return Poll::Ready(Err(crate::error::request(crate::error::TimedOut)
                             .with_url(self.url.clone())));
                     }
@@ -3555,13 +3529,12 @@ impl fmt::Debug for Pending {
 
 #[cfg(test)]
 mod tests {
-    use crate::proxy::Proxy;
 
     /// `FollowRedirect` wraps `RangeGuard` (re-applies each hop).
     /// Type-order check; E2E passes either way.
     #[test]
     fn layered_service_orders_follow_redirect_outermost() {
-        let name = std::any::type_name::<super::LayeredService<()>>();
+        let name = std::any::type_name::<super::TcpService>();
         // FollowRedirect outermost, RangeGuard inside.
         assert!(
             name.contains("FollowRedirect"),
@@ -3577,44 +3550,6 @@ mod tests {
             follow_pos < guard_pos,
             "FollowRedirect must be outermost (before RangeGuard), got {name}"
         );
-    }
-
-    /// Regression test: `set_proxies()` correctly updates the shared proxy
-    /// state for both header-attachment and connector routing.
-    ///
-    /// `proxies` is stored as `Arc<RwLock<Vec<ProxyMatcher>>>` shared between
-    /// `ClientRef` and `ConnectorService`. `set_proxies()` writes through the
-    /// RwLock so both halves see the new proxies. It also recomputes the
-    /// cached boolean hints.
-    #[test]
-    fn set_proxies_updates_shared_proxy_state() {
-        // --- 1. Build client WITHOUT auth on proxies ------------------------
-        let mut client = super::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("valid client");
-
-        // Sanity: ClientRef.proxies is empty, flags are both false.
-        assert!(client.inner.proxies.read().unwrap().is_empty());
-        assert!(!client.inner.proxies_maybe_http_auth);
-        assert!(!client.inner.proxies_maybe_http_custom_headers);
-
-        // --- 2. Add a proxy that HAS basic auth -----------------------------
-        let auth_proxy = Proxy::http("http://user:pass@my-proxy:8080").unwrap();
-        client.set_proxies(vec![auth_proxy]);
-
-        // ClientRef.proxies IS updated — read through the shared RwLock.
-        assert_eq!(client.inner.proxies.read().unwrap().len(), 1);
-
-        // The cached boolean hints ARE recomputed by set_proxies().
-        assert!(
-            client.inner.proxies_maybe_http_auth,
-            "proxies_maybe_http_auth must be recomputed after set_proxies()"
-        );
-
-        // The ConnectorService shares the same Arc<RwLock<...>>, so it also
-        // sees the new proxies. The Arc pointer is identical because we never
-        // allocate a new one (we write through the existing RwLock).
     }
 
     #[tokio::test]
@@ -3910,16 +3845,5 @@ oY2cklEMr3rB2d4zBYoOXv2WkHe8yOWAcGrC1k5u+dVK96bQB9EvsTMc\n\
                 HttpVersionPref::Http3
             ));
         }
-    }
-
-    #[test]
-    fn fallback_pool_max_respects_idle_per_host() {
-        use super::fallback_pool_max;
-        // Unset (MAX) falls back to max_connections.
-        assert_eq!(fallback_pool_max(usize::MAX, 256), 256);
-        // Set values clamp to min(idle_per_host, max_connections).
-        assert_eq!(fallback_pool_max(1, 256), 1);
-        assert_eq!(fallback_pool_max(512, 256), 256);
-        assert_eq!(fallback_pool_max(0, 256), 0);
     }
 }

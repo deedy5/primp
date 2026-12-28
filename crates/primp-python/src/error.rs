@@ -315,14 +315,6 @@ pub(crate) fn primp_error_to_pyerr_with_py(py: Python<'_>, err: ::primp::Error) 
     PrimpError::new_err((message, url))
 }
 
-/// Convert a `::primp::Error` to the matching Python exception, attaching the
-/// GIL. For SYNC (GIL-held) callers only — async bridge tasks must use
-/// [`primp_error_to_pyerr_with_py`] (the delivery closure already holds the
-/// GIL; attaching from a tokio worker is the documented crash class).
-pub fn primp_error_to_pyerr(err: ::primp::Error) -> PyErr {
-    Python::attach(|py| primp_error_to_pyerr_with_py(py, err))
-}
-
 /// Convert a PrimpErrorEnum to the appropriate Python exception.
 pub fn convert_primp_error(py: Python<'_>, err: PrimpErrorEnum) -> PyErr {
     match err {

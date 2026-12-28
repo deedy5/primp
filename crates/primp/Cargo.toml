@@ -1,6 +1,6 @@
 [package]
 name = "primp"
-version = "2.0.2"
+version = "2.0.3"
 description = "HTTP client with browser impersonation capabilities"
 keywords = ["http", "request", "client", "impersonate"]
 categories = ["web-programming::http-client"]
@@ -51,8 +51,8 @@ deflate = ["tower-http/decompression-deflate"]
 query = ["dep:serde", "dep:serde_urlencoded"]
 form = ["dep:serde", "dep:serde_urlencoded"]
 json = ["dep:serde", "dep:serde_json"]
-multipart = ["dep:mime_guess", "dep:futures-util", "dep:futures-core"]
-stream = ["tokio/fs", "dep:futures-util", "dep:tokio-util", "dep:futures-core"]
+multipart = ["dep:mime_guess", "dep:futures-core"]
+stream = ["tokio/fs", "dep:tokio-util", "dep:futures-core"]
 system-proxy = ["hyper-util/client-proxy-system"]
 hickory-dns = [
     "dep:hickory-resolver",
@@ -69,7 +69,7 @@ http = "1.4"
 url = "2.4"
 bytes = "1.2"
 futures-core = { version = "0.3.28", default-features = false, optional = true }
-futures-util = { version = "0.3.28", default-features = false, optional = true }
+futures-util = { version = "0.3.28", default-features = false, features = ["alloc"] }
 sync_wrapper = { version = "1.0", features = ["futures"] }
 serde = { version = "1.0", optional = true }
 serde_urlencoded = { version = "0.7.1", optional = true }
@@ -84,6 +84,7 @@ hyper = { version = "1.8", features = ["http1", "http2", "client"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "client", "client-legacy", "client-proxy", "tokio"] }
 h2 = { version = "0.4.21", path = "../primp-h2", package = "primp-h2", features = ["unstable"] }
 log = "0.4.17"
+socket2 = { version = "0.6", features = ["all"] }
 percent-encoding = "2.3"
 tokio = { version = "1.0", default-features = false, features = ["net", "time", "io-util", "macros", "sync"] }
 tower = { version = "0.5.2", default-features = false, features = ["retry", "timeout", "util"] }
@@ -92,7 +93,7 @@ tower-http = { version = "0.7.0", default-features = false, features = ["follow-
 pin-project-lite = "0.2.11"
 rustls-pki-types = { version = "1.9.0", features = ["std"] }
 mime = { version = "0.3.16", optional = true }
-rustls = { version = "0.23.47", path = "../primp-rustls/rustls", package = "primp-rustls", default-features = false, features = ["std", "tls12", "impersonate", "aws-lc-rs", "prefer-post-quantum", "zlib"] }
+rustls = { version = "0.23.49", path = "../primp-rustls/rustls", package = "primp-rustls", default-features = false, features = ["std", "tls12", "impersonate", "aws-lc-rs", "zlib"] }
 webpki-roots = { version = "1" }
 rustls-native-certs = { version = "0.8" }
 cookie_crate = { version = "0.18.0", package = "cookie", optional = true }
@@ -100,9 +101,12 @@ cookie_store = { version = "0.22.0", optional = true }
 psl = { version = "2.1", optional = true }
 tokio-util = { version = "0.7.9", default-features = false, features = ["io"], optional = true }
 hickory-resolver = { version = "0.26", optional = true, features = ["tokio", "system-config"] }
-h3 = { version = "0.0.8", optional = true }
-h3-quinn = { version = "0.0.10", optional = true }
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 quinn = { version = "0.11.1", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
+
+[target.'cfg(any(target_vendor = "apple", target_os = "illumos", target_os = "solaris"))'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 rcgen = "0.14"
@@ -120,9 +124,8 @@ doc-comment = "0.3"
 futures-util = { version = "0.3.28", default-features = false, features = ["std", "alloc"] }
 tower = { version = "0.5.2", default-features = false, features = ["limit"] }
 num_cpus = "1.0"
-libc = "0.2"
 tokio-rustls = "0.26"
-huginn-net-tls = "2.0.0-rc"
+huginn-net-tls = "2"
 md5 = "0.8"
 
 [[bench]]

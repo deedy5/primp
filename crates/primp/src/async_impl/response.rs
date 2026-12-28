@@ -299,7 +299,13 @@ impl Response {
         // no payload) at the source so callers never see them.
         loop {
             if let Some(res) = self.res.body_mut().frame().await {
-                let frame = res.map_err(crate::error::decode)?;
+                let frame = match res {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        self.exhausted = true;
+                        return Err(crate::error::decode(err));
+                    }
+                };
                 if let Ok(buf) = frame.into_data() {
                     if !buf.is_empty() {
                         return Ok(Some(buf));

@@ -1,24 +1,10 @@
 use anyhow::{anyhow, Result};
 pub use primp::imp::{Impersonate, ImpersonateOS};
-use rand::prelude::*;
-
-/// Available OS impersonation options.
-pub const IMPERSONATEOS_LIST: &[ImpersonateOS] = &[
-    ImpersonateOS::Android,
-    ImpersonateOS::IOS,
-    ImpersonateOS::Linux,
-    ImpersonateOS::MacOS,
-    ImpersonateOS::Windows,
-];
-
-/// Pick random element; fallback to first (never panics).
-pub fn get_random_element<T>(slice: &[T]) -> &T {
-    slice.choose(&mut rand::rng()).unwrap_or_else(|| &slice[0])
-}
 
 /// Parse a string into an Impersonate variant.
 pub fn parse_impersonate(s: &str) -> Result<Impersonate> {
-    match s {
+    let normalized = s.trim().to_ascii_lowercase();
+    match normalized.as_str() {
         // Chrome variants
         "chrome_144" => Ok(Impersonate::ChromeV144),
         "chrome_145" => Ok(Impersonate::ChromeV145),
@@ -35,6 +21,7 @@ pub fn parse_impersonate(s: &str) -> Result<Impersonate> {
         "chrome_156" => Ok(Impersonate::ChromeV156),
         "chrome_157" => Ok(Impersonate::ChromeV157),
         "chrome_158" => Ok(Impersonate::ChromeV158),
+        "chrome_159" => Ok(Impersonate::ChromeV159),
         "chrome" => Ok(Impersonate::Chrome),
         // Edge variants
         "edge_144" => Ok(Impersonate::EdgeV144),
@@ -52,6 +39,7 @@ pub fn parse_impersonate(s: &str) -> Result<Impersonate> {
         "edge_156" => Ok(Impersonate::EdgeV156),
         "edge_157" => Ok(Impersonate::EdgeV157),
         "edge_158" => Ok(Impersonate::EdgeV158),
+        "edge_159" => Ok(Impersonate::EdgeV159),
         "edge" => Ok(Impersonate::Edge),
         // Opera variants
         "opera_126" => Ok(Impersonate::OperaV126),
@@ -70,6 +58,7 @@ pub fn parse_impersonate(s: &str) -> Result<Impersonate> {
         "opera_139" => Ok(Impersonate::OperaV139),
         "opera_140" => Ok(Impersonate::OperaV140),
         "opera_141" => Ok(Impersonate::OperaV141),
+        "opera_142" => Ok(Impersonate::OperaV142),
         "opera" => Ok(Impersonate::Opera),
         // Safari variants
         "safari_18.5" => Ok(Impersonate::SafariV18_5),
@@ -95,13 +84,14 @@ pub fn parse_impersonate(s: &str) -> Result<Impersonate> {
 
 /// Parse a string into an ImpersonateOS variant.
 pub fn parse_impersonate_os(s: &str) -> Result<ImpersonateOS> {
-    match s {
+    let normalized = s.trim().to_ascii_lowercase();
+    match normalized.as_str() {
         "android" => Ok(ImpersonateOS::Android),
         "ios" => Ok(ImpersonateOS::IOS),
         "linux" => Ok(ImpersonateOS::Linux),
         "macos" => Ok(ImpersonateOS::MacOS),
         "windows" => Ok(ImpersonateOS::Windows),
-        "random" => Ok(*get_random_element(IMPERSONATEOS_LIST)),
+        "random" => Ok(ImpersonateOS::Random),
         _ => Err(anyhow!("Invalid impersonate_os: {:?}", s)),
     }
 }

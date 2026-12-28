@@ -7,5 +7,5 @@
 pub(crate) mod connect;
 pub(crate) mod pool;
 
-pub(crate) use connect::{build_legacy_http1_client, LegacyClientSettings};
+pub(crate) use connect::{LegacyClientSettings, LegacyHttp1Client};
 pub(crate) use pool::Http1Pool;

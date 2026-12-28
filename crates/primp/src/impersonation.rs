@@ -11,6 +11,7 @@ pub(crate) struct ImpersonationTls {
     pub(crate) certs_verification: bool,
     pub(crate) hostname_verification: bool,
     pub(crate) tls_certs_only: bool,
+    pub(crate) crls: Vec<crate::tls::CertificateRevocationList>,
     pub(crate) identity: Option<crate::Identity>,
     pub(crate) tls_sni: bool,
     pub(crate) tls_sslkeylogfile: bool,
@@ -25,8 +26,8 @@ pub(crate) fn apply_impersonation(
     custom_certs: &[crate::Certificate],
     tls: ImpersonationTls,
 ) -> crate::Result<crate::Client> {
-    let tls_config = build_impersonate_tls_config(&settings, custom_certs, &tls)?;
-    let mut builder = builder.use_preconfigured_tls(tls_config);
+    let mut builder = builder
+        .use_impersonation_tls(|| build_impersonate_tls_config(&settings, custom_certs, &tls))?;
     builder = apply_http2_settings(builder, &settings.http2);
     builder = builder.default_headers(settings.headers);
 
@@ -85,7 +86,9 @@ pub(crate) fn build_impersonate_tls_config(
 
     let signature_algorithms = provider.signature_verification_algorithms;
 
-    let root_store = if custom_certs.is_empty() {
+    let root_store = if tls.tls_certs_only {
+        Arc::new(crate::tls::rustls_store(custom_certs)?)
+    } else if custom_certs.is_empty() {
         DEFAULT_ROOT_STORE
             .get_or_init(|| Arc::new(crate::tls::default_root_store().clone()))
             .clone()
@@ -127,7 +130,7 @@ pub(crate) fn build_impersonate_tls_config(
     } else {
         // When version filtered, build via explicit versions (ECH GREASE is omitted to allow filtering;
         // the user explicitly requested a version range which takes precedence over fingerprint fidelity).
-        rustls::ClientConfig::builder_with_provider(provider)
+        rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&versions)
             .map_err(|e| crate::error::builder(format!("invalid TLS versions: {e}")))?
     };
@@ -149,9 +152,23 @@ pub(crate) fn build_impersonate_tls_config(
                 signature_algorithms,
             )))
     } else if tls.tls_certs_only {
-        // Only trust the user-provided root certs, ignoring the system and
-        // webpki built-in stores, matching the TCP/TLS path.
-        verifier_builder.with_root_certificates(Arc::new(crate::tls::rustls_store(custom_certs)?))
+        if tls.crls.is_empty() {
+            verifier_builder.with_root_certificates(root_store)
+        } else {
+            let crls = tls
+                .crls
+                .iter()
+                .map(|e| e.as_rustls_crl())
+                .collect::<Vec<_>>();
+            let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                root_store,
+                provider.clone(),
+            )
+            .with_crls(crls)
+            .build()
+            .map_err(|_| crate::error::builder("invalid TLS verification settings"))?;
+            verifier_builder.with_webpki_verifier(verifier)
+        }
     } else {
         verifier_builder.with_root_certificates(root_store)
     };
@@ -270,6 +287,7 @@ mod cert_compression_tests {
             certs_verification: true,
             hostname_verification: true,
             tls_certs_only: false,
+            crls: vec![],
             identity: None,
             tls_sni: true,
             tls_sslkeylogfile: false,
@@ -301,6 +319,7 @@ mod cert_compression_tests {
             Impersonate::ChromeV156,
             Impersonate::ChromeV157,
             Impersonate::ChromeV158,
+            Impersonate::ChromeV159,
             Impersonate::EdgeV149,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
@@ -311,6 +330,7 @@ mod cert_compression_tests {
             Impersonate::EdgeV156,
             Impersonate::EdgeV157,
             Impersonate::EdgeV158,
+            Impersonate::EdgeV159,
             Impersonate::OperaV132,
             Impersonate::OperaV133,
             Impersonate::OperaV134,
@@ -321,6 +341,7 @@ mod cert_compression_tests {
             Impersonate::OperaV139,
             Impersonate::OperaV140,
             Impersonate::OperaV141,
+            Impersonate::OperaV142,
         ] {
             let algs = advertised_algorithms(imp);
             assert_eq!(
@@ -349,6 +370,7 @@ mod cert_compression_tests {
             certs_verification: true,
             hostname_verification: true,
             tls_certs_only: false,
+            crls: vec![],
             identity: None,
             tls_sni: true,
             tls_sslkeylogfile: false,
@@ -385,6 +407,7 @@ mod cert_compression_tests {
             Impersonate::ChromeV156,
             Impersonate::ChromeV157,
             Impersonate::ChromeV158,
+            Impersonate::ChromeV159,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
             Impersonate::EdgeV152,
@@ -394,6 +417,7 @@ mod cert_compression_tests {
             Impersonate::EdgeV156,
             Impersonate::EdgeV157,
             Impersonate::EdgeV158,
+            Impersonate::EdgeV159,
             Impersonate::OperaV134,
             Impersonate::OperaV135,
             Impersonate::OperaV136,
@@ -402,6 +426,7 @@ mod cert_compression_tests {
             Impersonate::OperaV139,
             Impersonate::OperaV140,
             Impersonate::OperaV141,
+            Impersonate::OperaV142,
         ] {
             let schemes = advertised_signature_schemes(imp);
             assert_eq!(
@@ -512,6 +537,7 @@ mod cert_compression_tests {
             Impersonate::ChromeV156,
             Impersonate::ChromeV157,
             Impersonate::ChromeV158,
+            Impersonate::ChromeV159,
             Impersonate::EdgeV150,
             Impersonate::EdgeV151,
             Impersonate::EdgeV152,
@@ -521,6 +547,7 @@ mod cert_compression_tests {
             Impersonate::EdgeV156,
             Impersonate::EdgeV157,
             Impersonate::EdgeV158,
+            Impersonate::EdgeV159,
             Impersonate::OperaV134,
             Impersonate::OperaV135,
             Impersonate::OperaV136,
@@ -529,6 +556,7 @@ mod cert_compression_tests {
             Impersonate::OperaV139,
             Impersonate::OperaV140,
             Impersonate::OperaV141,
+            Impersonate::OperaV142,
         ] {
             let advertised = advertised_signature_schemes(imp);
             assert!(
@@ -626,6 +654,7 @@ mod cert_compression_tests {
             certs_verification: true,
             hostname_verification: true,
             tls_certs_only: false,
+            crls: vec![],
             identity: None,
             tls_sni: true,
             tls_sslkeylogfile: false,
@@ -664,6 +693,22 @@ mod cert_compression_tests {
             !dbg.contains("TLSv1_2"),
             "min=1.3 must exclude 1.2, got {dbg}"
         );
+    }
+
+    #[test]
+    fn impersonation_accepts_crls_with_custom_roots() {
+        let cert =
+            crate::Certificate::from_der(include_bytes!("../tests/support/server.cert")).unwrap();
+        let crl = crate::tls::CertificateRevocationList::from_pem(include_bytes!(
+            "../tests/support/crl.pem"
+        ))
+        .unwrap();
+        assert!(crate::Client::builder()
+            .impersonate(crate::Impersonate::Chrome)
+            .tls_certs_only([cert])
+            .tls_crls_only([crl])
+            .build()
+            .is_ok());
     }
 }
 
@@ -733,27 +778,12 @@ mod provider_feature_tests {
 
     /// The provider primp hands to rustls must offer the hybrid post-quantum
     /// key exchange first.
-    ///
-    /// The first entry of `default_kx_groups()` is the default key share and
-    /// drives the hybrid's second component, so a non-PQ-first order means a
-    /// plain client silently negotiates classical X25519 instead.
-    ///
-    /// This depends on primp's own dependency feature list, not on the fork's
-    /// `default` (primp sets `default-features = false`). It only has teeth
-    /// under `cargo test -p primp`: a workspace-wide `cargo test` unifies the
-    /// fork's defaults back in and would pass even without the feature.
     #[test]
     fn default_provider_prefers_hybrid_key_exchange() {
         let provider = rustls::crypto::aws_lc_rs::default_provider();
 
-        assert_eq!(
-            provider.kx_groups[0].name(),
-            NamedGroup::X25519MLKEM768,
-            "primp must enable primp-rustls' `prefer-post-quantum` feature, \
-             otherwise the default key share downgrades to classical X25519",
-        );
+        assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768,);
 
-        // The hybrid stays available either way; it is the ordering that matters.
         assert!(
             provider
                 .kx_groups

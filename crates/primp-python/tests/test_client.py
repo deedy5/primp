@@ -454,6 +454,77 @@ class TestClientCookies:
         
         assert response.status_code == 200
 
+    @pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+    @pytest.mark.parametrize("authority", [
+        "example.test:8443", "localhost:8443", "intranet:8443", "[::1]:8443",
+        r"intranet:8443\path",
+    ])
+    def test_cookie_methods_accept_bare_authority_with_port(self, client_type, authority) -> None:
+        client = client_type()
+        client.set_cookies(authority, {"test_cookie": "stored"})
+        assert client.get_cookies(authority) == {"test_cookie": "stored"}
+
+    @pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+    def test_cookie_methods_accept_url_in_bare_domain_query(self, client_type) -> None:
+        client = client_type()
+        url = "example.test/path?next=https://other.test/"
+        client.set_cookies(url, {"test_cookie": "stored"})
+        assert client.get_cookies(f"https://{url}") == {"test_cookie": "stored"}
+
+    @pytest.mark.parametrize("url, error", [
+        ("ftp://example.test:8443", "unsupported URL scheme"),
+        ("tel:abc", "unsupported URL scheme"),
+        ("https://", "empty host"),
+        ("http:", "empty host"),
+        ("https:/", "empty host"),
+        ("https:/example.test", "empty host"),
+        ("https:///example.test", "empty host"),
+        ("https://\t/example.test", "empty host"),
+        ("ftp://", "empty host"),
+    ])
+    def test_cookie_methods_reject_invalid_urls(self, url, error) -> None:
+        client = primp.Client()
+        with pytest.raises(primp.BuilderError, match=error):
+            client.get_cookies(url)
+        with pytest.raises(primp.BuilderError, match=error):
+            client.set_cookies(url, {"test_cookie": "rejected"})
+        assert client.get_cookies("https://example.test/") == {}
+
+    @pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+    @pytest.mark.parametrize("url", ["", " \t", "/example.test", r"\example.test", " \t/example.test"])
+    def test_cookie_methods_reject_empty_bare_authority(self, client_type, url) -> None:
+        client = client_type()
+        valid_url = "https://example.test/"
+        client.set_cookies(valid_url, {"test_cookie": "stored"})
+        with pytest.raises(primp.BuilderError, match="empty host"):
+            client.get_cookies(url)
+        with pytest.raises(primp.BuilderError, match="empty host"):
+            client.set_cookies(url, {"test_cookie": "rejected", "new_cookie": "rejected"})
+        assert client.get_cookies(valid_url) == {"test_cookie": "stored"}
+
+
+    @pytest.mark.parametrize("name", ['bad:name', 'bad/name', 'bad"name', 'café'])
+    def test_cookie_names_must_be_http_tokens(self, name) -> None:
+        client = primp.Client()
+        with pytest.raises(primp.BuilderError, match="invalid cookie name"):
+            client.set_cookies("example.test", {"valid": "untouched", name: "value"})
+        assert client.get_cookies("example.test") == {}
+
+
+    def test_invalid_request_cookie_leaves_jar_unchanged(self, test_server: str) -> None:
+        client = primp.Client(cookies={"configured": "value"})
+        with pytest.raises(primp.BuilderError) as exc:
+            client.get(test_server, cookies={"request": "private-value "})
+        assert "private-value" not in str(exc.value)
+        assert client.get_cookies(test_server) == {}
+
+    def test_structured_cookie_round_trips_utf8(self, test_server: str) -> None:
+        client = primp.Client()
+        client.set_cookies(test_server, {"city": "Zürich"})
+        assert client.get_cookies(test_server) == {"city": "Zürich"}
+        echoed = client.get(f"{test_server}/cookies").json()["cookies"]["city"]
+        assert echoed.encode("latin-1") == "Zürich".encode()
+
 
 class TestClientContextManager:
     """Tests for Client context manager support."""
@@ -981,3 +1052,119 @@ class TestAsyncBridgeCoroutines:
         assert "panicked" not in proc.stderr, proc.stderr
         assert "SIGABRT" not in proc.stderr, proc.stderr
         assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+@pytest.mark.parametrize("resolver", ["plain", "DNS://SYSTEM", "System", None, [], ()])
+def test_dns_resolver_retains_legacy_inputs(client_type, resolver) -> None:
+    assert isinstance(client_type(dns_resolver=resolver), client_type)
+
+
+@pytest.mark.parametrize("resolver", [
+    "dot://user:private-value@example.test",
+    "https://example.test/dns-query?token=private-value",
+    "dns://example.test:private-value",
+])
+def test_invalid_dns_resolver_does_not_echo_input(resolver):
+    with pytest.raises(primp.BuilderError, match="dns_resolver") as exc:
+        primp.Client(dns_resolver=resolver)
+    assert "private-value" not in str(exc.value)
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+def test_doh_path_and_query_accept_spaces(client_type):
+    client_type(dns_resolver="doh://example.test:8443/dns query?source=two words")
+
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+def test_impersonation_options_ignore_case_and_padding(client_type):
+    client = client_type(impersonate=" ChRoMe_144 ", impersonate_os=" WiNdOwS ")
+    canonical = client_type(impersonate="chrome_144", impersonate_os="windows")
+    assert client.headers["user-agent"] == canonical.headers["user-agent"]
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+def test_proxy_setter_accepts_padded_url_like_constructor(client_type):
+    proxy = " \tlocalhost:9999 \t"
+    client = client_type()
+    client.proxy = proxy
+    assert client.proxy == client_type(proxy=proxy).proxy
+    with pytest.raises(primp.BuilderError):
+        client.proxy = " \t"
+    assert client.proxy == proxy
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+def test_builder_ignores_blank_proxy(client_type, monkeypatch):
+    monkeypatch.setenv("PRIMP_PROXY", " \t")
+    assert client_type().proxy is None
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+def test_ca_file_conflicts_with_disabled_verification(client_type, tmp_path):
+    with pytest.raises(primp.BuilderError, match="ca_cert_file cannot be used with verify=False"):
+        client_type(verify=False, ca_cert_file=str(tmp_path / "unused.pem"))
+
+
+@pytest.mark.parametrize("client_type", [primp.Client, primp.AsyncClient])
+def test_invalid_header_update_preserves_previous_headers(client_type):
+    client = client_type(headers={"x-keep": "original"})
+    previous = client.headers
+    invalid = {"x-keep": "changed", "x-invalid": "bad\nvalue"}
+
+    with pytest.raises(primp.BuilderError):
+        client.headers = invalid
+    assert client.headers == previous
+
+    with pytest.raises(primp.BuilderError):
+        client.headers_update(invalid)
+    assert client.headers == previous
+
+
+def test_header_setter_folds_case_before_checking_capacity():
+    client = primp.Client()
+    name = "abcdefghijklmnop"
+    variants = {
+        "".join(
+            char.upper() if mask & (1 << bit) else char for bit, char in enumerate(name)
+        ): str(mask)
+        for mask in range(33_000)
+    }
+    client.headers = variants
+    assert client.headers == {name: "32999"}
+
+
+def test_header_update_over_capacity_preserves_previous_headers():
+    client = primp.Client()
+    client.headers = {f"x-first-{i}": "original" for i in range(20_000)}
+    previous = client.headers
+    update = {f"x-second-{i}": "new" for i in range(20_000)}
+    with pytest.raises(primp.BuilderError):
+        client.headers_update(update)
+    assert client.headers == previous
+
+
+def test_header_setter_over_capacity_preserves_previous_headers():
+    client = primp.Client(headers={"x-keep": "original"})
+    previous = client.headers
+    with pytest.raises(primp.BuilderError):
+        client.headers = {f"x-header-{i}": "value" for i in range(33_000)}
+    assert client.headers == previous
+
+
+def test_header_update_can_replace_headers_at_capacity():
+    client = primp.Client()
+    # http::HeaderMap allows 24,576 distinct names at its maximum capacity.
+    client.headers = {f"x-header-{i}": "original" for i in range(24_576)}
+    client.headers_update({"X-Header-0": "replaced"})
+    assert len(client.headers) == 24_576
+    assert client.headers["x-header-0"] == "replaced"
+
+
+@pytest.mark.parametrize("value", ["café", "你好"])
+def test_request_header_strings_use_utf8(test_server, value):
+    client = primp.Client(headers={"x-test": value})
+    assert client.headers["x-test"] == value
+    response = client.get(f"{test_server}/headers")
+    assert response.json()["headers"]["x-test"].encode("latin-1") == value.encode("utf-8")

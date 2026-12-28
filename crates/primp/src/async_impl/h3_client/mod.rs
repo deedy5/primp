@@ -16,7 +16,11 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use sync_wrapper::SyncWrapper;
+use tokio::time::Instant;
 use tower::Service;
+
+#[derive(Clone, Copy)]
+pub(super) struct UploadDeadline(pub Instant);
 
 #[derive(Clone)]
 pub(crate) struct H3Client {
@@ -25,38 +29,42 @@ pub(crate) struct H3Client {
 }
 
 impl H3Client {
-    pub fn new(connector: H3Connector, pool_timeout: Option<Duration>) -> Self {
+    pub fn new(
+        connector: H3Connector,
+        pool_timeout: Option<Duration>,
+        max_connections: usize,
+    ) -> Self {
         H3Client {
-            pool: Pool::new(pool_timeout),
+            pool: Pool::new(pool_timeout, max_connections),
             connector,
         }
     }
 
     async fn get_pooled_client(&mut self, key: Key) -> Result<PoolClient, BoxError> {
-        if let Some(client) = self.pool.try_pool(&key) {
-            trace!("getting client from pool with key {key:?}");
-            return Ok(client);
-        }
+        // Only a cancelled leader leaves waiters without a dial result.
+        loop {
+            let lock = match self.pool.connecting(&key) {
+                pool::Connecting::Ready(client) => return Ok(client),
+                pool::Connecting::InProgress(waiter) => {
+                    trace!("connecting to {key:?} is already in progress, subscribing...");
 
-        trace!("did not find connection {key:?} in pool so connecting...");
-
-        let dest = pool::domain_as_uri(key.clone())?;
-
-        let lock = match self.pool.connecting(&key) {
-            pool::Connecting::InProgress(waiter) => {
-                trace!("connecting to {key:?} is already in progress, subscribing...");
-
-                match waiter.receive().await {
-                    Some(client) => return Ok(client),
-                    None => return Err("failed to establish connection for HTTP/3 request".into()),
+                    match waiter.receive().await {
+                        Some(result) => return result,
+                        None => continue,
+                    }
                 }
-            }
-            pool::Connecting::Acquired(lock) => lock,
-        };
-        trace!("connecting to {key:?}...");
-        let (driver, tx) = self.connector.connect(dest).await?;
-        trace!("saving new pooled connection to {key:?}");
-        Ok(self.pool.new_connection(lock, driver, tx))
+                pool::Connecting::Acquired(lock) => lock,
+            };
+
+            trace!("connecting to {key:?}...");
+            let dest = pool::domain_as_uri(key.clone())?;
+            let (driver, tx) = match self.connector.connect(dest).await {
+                Ok(connection) => connection,
+                Err(error) => return Err(lock.fail(error)),
+            };
+            trace!("saving new pooled connection to {key:?}");
+            return Ok(self.pool.new_connection(lock, driver, tx));
+        }
     }
 
     async fn send_request(
@@ -80,7 +88,7 @@ impl H3Client {
             Err(e) => {
                 return H3ResponseFuture {
                     inner: SyncWrapper::new(Box::pin(future::ready(Err(e)))),
-                }
+                };
             }
         };
         H3ResponseFuture {

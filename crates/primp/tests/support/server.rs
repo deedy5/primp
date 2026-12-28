@@ -22,7 +22,10 @@ pub struct Server {
 
 #[non_exhaustive]
 pub enum Event {
+    ConnectionAccepted,
     ConnectionClosed,
+    #[cfg(feature = "http3")]
+    QuicConnectionEstablished,
     /// A QUIC (HTTP/3) client connection was observed closing from the
     /// server side (emitted when the per-connection accept loop exits).
     QuicConnectionClosed,
@@ -137,6 +140,7 @@ where
                             }
                             accepted = listener.accept() => {
                                 let (io, _) = accepted.expect("accepted");
+                                let _ = events_tx.send(Event::ConnectionAccepted);
                                 let func = func.clone();
                                 let svc = hyper::service::service_fn(func);
                                 let builder = builder.clone();
@@ -232,8 +236,12 @@ impl Http3 {
             let key_der = quinn::rustls::pki_types::PrivateKeyDer::try_from(key)
                 .expect("failed to parse server.key");
 
-            let mut tls_config = quinn::rustls::ServerConfig::builder()
-                .with_no_client_auth()
+            let mut tls_config = quinn::rustls::ServerConfig::builder_with_provider(
+                std::sync::Arc::new(quinn::rustls::crypto::aws_lc_rs::default_provider()),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
                 .with_single_cert(vec![cert_der], key_der)
                 .unwrap();
             tls_config.max_early_data_size = u32::MAX;
@@ -264,6 +272,7 @@ impl Http3 {
                                 }
                                 Some(accepted) = endpoint.accept() => {
                                     let conn = accepted.await.expect("accepted");
+                                    let _ = events_tx.send(Event::QuicConnectionEstablished);
                                     let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await.unwrap();
                                     let events_tx = events_tx.clone();
                                     let func = func.clone();
@@ -274,26 +283,31 @@ impl Http3 {
                                             tokio::spawn(async move {
                                                 if let Ok((req, stream)) = resolver.resolve_request().await {
                                                     let (mut tx, rx) = stream.split();
-                                                    let body = futures_util::stream::unfold(rx, |mut rx| async move {
-                                                        match rx.recv_data().await {
-                                                            Ok(Some(mut buf)) => {
-                                                                Some((Ok(hyper::body::Frame::data(buf.copy_to_bytes(buf.remaining()))), rx))
-                                                            },
-                                                            Ok(None) => None,
-                                                            Err(err) => {
-                                                                Some((Err(err), rx))
-                                                            }
-                                                        }
+                                                    let body = futures_util::stream::unfold(Some(rx), |rx| async move {
+                                                        let mut rx = rx?;
+                                                        let frame = match rx.recv_data().await {
+                                                            Ok(Some(mut buf)) => return Some((Ok(hyper::body::Frame::data(buf.copy_to_bytes(buf.remaining()))), Some(rx))),
+                                                            Ok(None) => rx.recv_trailers().await.map(|trailers| trailers.map(hyper::body::Frame::trailers)).transpose()?,
+                                                            Err(err) => Err(err),
+                                                        };
+                                                        Some((frame, None))
                                                     });
                                                     let body = BodyExt::boxed(http_body_util::StreamBody::new(body));
                                                     let resp = func(req.map(move |()| body)).await;
                                                     let (parts, mut body) = resp.into_parts();
                                                     let resp = http::Response::from_parts(parts, ());
-                                                    tx.send_response(resp).await.unwrap();
+                                                    if tx.send_response(resp).await.is_err() {
+                                                        return;
+                                                    }
 
                                                     while let Some(Ok(frame)) = body.frame().await {
-                                                        if let Ok(data) = frame.into_data() {
-                                                            tx.send_data(data).await.unwrap();
+                                                        match frame.into_data() {
+                                                            Ok(data) => tx.send_data(data).await.unwrap(),
+                                                            Err(frame) => {
+                                                                if let Ok(trailers) = frame.into_trailers() {
+                                                                    tx.send_trailers(trailers).await.unwrap();
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                     tx.finish().await.unwrap();
@@ -334,7 +348,7 @@ fn install_default_crypto_provider() -> bool {
     // `rustls` 0.23, using the `aws-lc-rs` provider, as selected by the
     // `rustls-aws-lc-rs` feature in `quinn`'s dependency), which is a
     // separate crate from `primp-rustls` and needs its own crypto provider
-    // installed before `quinn::rustls::ServerConfig::builder()` is called.
+    // installed before building the QUIC server config.
     let _ = quinn::rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     true

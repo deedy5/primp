@@ -42,7 +42,7 @@ const MAX_IDLE_ENTRIES: usize = 256;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 struct Entry {
-    /// `Some` when idle and ready to be loaned; `None` while on loan.
+    /// Parked sender, independent of other connections currently on loan.
     sender: Option<SendRequest>,
     tls_info: Option<TlsInfo>,
     /// Number of connections currently on loan for this key.
@@ -57,16 +57,49 @@ struct Entry {
 /// time; the next request reuses the connection once its response body drops.
 /// Keeps TLS handshakes minimal for h2-unsupported hosts while still opening
 /// extra connections under true concurrency.
-#[derive(Clone)]
 pub(crate) struct Http1Pool {
     inner: Arc<Mutex<HashMap<String, Entry>>>,
-    /// Maximum number of host entries (idle connections) kept in the pool.
     max_idle_entries: usize,
-    /// Idle timeout; `None` disables eviction.
     idle_timeout: Option<Duration>,
+    cleanup_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    is_owner: bool,
+}
+
+impl Clone for Http1Pool {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            max_idle_entries: self.max_idle_entries,
+            idle_timeout: self.idle_timeout,
+            cleanup_handle: Arc::clone(&self.cleanup_handle),
+            is_owner: false,
+        }
+    }
+}
+
+impl Drop for Http1Pool {
+    fn drop(&mut self) {
+        if self.is_owner {
+            if let Some(handle) = recover_lock(&self.cleanup_handle).take() {
+                handle.abort();
+            }
+            // Outstanding response bodies own their senders and can still
+            // finish. Removing their entries also prevents late returns from
+            // parking sockets in the retired pool.
+            recover_lock(&self.inner).clear();
+        }
+    }
 }
 
 impl Http1Pool {
+    pub(crate) fn empty_like(&self) -> Self {
+        Self::with_idle_timeout(self.max_idle_entries, self.idle_timeout)
+    }
+
+    pub(crate) fn retire_proxy_route(&self, key_suffix: &str) {
+        recover_lock(&self.inner).retain(|key, _| !key.ends_with(key_suffix));
+    }
+
     pub(crate) fn new() -> Self {
         Self::with_max_idle_entries(MAX_IDLE_ENTRIES)
     }
@@ -79,94 +112,110 @@ impl Http1Pool {
         Self::with_idle_timeout(max_idle_entries, Some(DEFAULT_IDLE_TIMEOUT))
     }
 
-    /// Pool with timeout; `None` disables eviction.
+    /// Pool with timeout; `None` disables timeout-based eviction.
     pub(crate) fn with_idle_timeout(
         max_idle_entries: usize,
         idle_timeout: Option<Duration>,
     ) -> Self {
         Http1Pool {
             inner: Arc::new(Mutex::new(HashMap::new())),
-            max_idle_entries: max_idle_entries.max(1),
+            max_idle_entries,
             idle_timeout,
+            cleanup_handle: Arc::new(Mutex::new(None)),
+            is_owner: true,
         }
+    }
+
+    fn spawn_idle_cleanup(&self) {
+        if self.max_idle_entries == 0 {
+            return;
+        }
+        let Some(timeout) = self.idle_timeout.filter(|timeout| !timeout.is_zero()) else {
+            return;
+        };
+        let mut cleanup_handle = recover_lock(&self.cleanup_handle);
+        if cleanup_handle
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        let inner = Arc::downgrade(&self.inner);
+        let max_idle_entries = self.max_idle_entries;
+        let sweep_interval = (timeout / 2).max(Duration::from_millis(1));
+        *cleanup_handle = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(sweep_interval).await;
+                let Some(inner) = inner.upgrade() else {
+                    break;
+                };
+                let mut g = recover_lock(&inner);
+                evict_stale(&mut g, max_idle_entries, Some(timeout));
+            }
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&self) {
+        let mut g = recover_lock(&self.inner);
+        g.retain(|_, e| e.busy > 0);
+        for e in g.values_mut() {
+            e.sender.take();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        recover_lock(&self.inner)
+            .values()
+            .filter(|e| e.sender.is_some())
+            .count()
     }
 
     /// Try to reuse a pooled HTTP/1.1 connection for `key`.
     ///
-    /// Returns `None` if no idle connection exists (the caller then performs
-    /// the TLS+ALPN handshake and calls [`request`]); a connection on loan
-    /// also yields `None` since HTTP/1.1 cannot pipeline onto a still-streaming
-    /// connection.
-    pub(crate) async fn get(&self, key: &str) -> Option<Http1SendGuard> {
+    /// Returns `None` if no idle connection is ready (the caller then performs
+    /// the TLS+ALPN handshake and calls [`request`]).
+    pub(crate) fn get(&self, key: &str) -> Option<Http1SendGuard> {
         let (sender, tls_info) = {
             let mut g = recover_lock(&self.inner);
             let entry = g.get_mut(key)?;
-            match entry.sender.take() {
-                Some(sender) => {
-                    // Drop an idle connection that has been parked longer than
-                    // the idle timeout instead of handing back a likely-dead
-                    // socket. The caller then opens a fresh connection.
-                    if let Some(timeout) = self.idle_timeout {
-                        if entry.busy == 0 && entry.idle_since.elapsed() > timeout {
-                            drop(sender);
-                            g.remove(key);
-                            return None;
-                        }
-                    }
-                    entry.busy += 1;
-                    (Some(sender), entry.tls_info.clone())
+            let sender = entry.sender.as_mut()?;
+            let expired = self
+                .idle_timeout
+                .is_some_and(|timeout| entry.idle_since.elapsed() > timeout);
+            let readiness = if expired {
+                false
+            } else {
+                // Probe once in place. If the previous response is still
+                // draining, keep the sender and its idle age, and let the
+                // caller open a fresh connection without waiting.
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                match sender.poll_ready(&mut cx) {
+                    Poll::Pending => return None,
+                    Poll::Ready(result) => result.is_ok(),
                 }
-                None => return None,
-            }
-        };
-        let Some(sender) = sender else {
-            // Unreachable: the `None` arm above returns early, so `sender` is
-            // always `Some` here. Fall back to "no connection" rather than
-            // panicking under `panic = "abort"`.
-            return None;
-        };
-        // Build the guard BEFORE the readiness probe, and probe through it:
-        // if the caller cancels this future while the probe is pending, the
-        // guard's `Drop` returns the sender to the pool (balancing `busy`)
-        // instead of silently dropping the sender and leaking the `busy` bump.
-        let mut guard = Http1SendGuard {
-            pool: self.clone(),
-            key: key.to_string(),
-            sender: Some(sender),
-            tls_info,
-        };
-        let ready = match guard.sender.as_mut() {
-            Some(sender) => std::future::poll_fn(|cx| sender.poll_ready(cx)).await,
-            None => {
-                // Unreachable: the sender was just placed in the guard.
-                // Graceful fall back to "no connection".
-                return None;
-            }
-        };
-        if ready.is_err() {
-            // The connection may have been idle in the pool while the server
-            // closed it (keep-alive expiry, `Connection: close`, etc.).
-            // Drop the dead sender and remove the entry (undoing the `busy`
-            // bump) so a later request opens a fresh connection instead of
-            // being handed a dead one.
-            let mut g = recover_lock(&self.inner);
-            if let Some(entry) = g.get_mut(key) {
-                entry.busy = entry.busy.saturating_sub(1);
-                if entry.sender.is_none() && entry.busy == 0 {
+            };
+            if !readiness {
+                entry.sender.take();
+                if entry.busy == 0 {
                     g.remove(key);
                 }
+                return None;
             }
-            drop(guard.sender.take());
-            return None;
-        }
-        Some(guard)
+            entry.busy += 1;
+            (entry.sender.take(), entry.tls_info.clone())
+        };
+        Some(Http1SendGuard {
+            pool: self.clone(),
+            key: key.to_string(),
+            sender,
+            tls_info,
+        })
     }
 
-    /// Send `req` over a reused-or-new HTTP/1.1 connection on `stream` (an
-    /// already TLS-handshaked transport). `stream` is consumed only when no
-    /// live pooled connection exists; in the ALPN race (a `get(key)` returns
-    /// an idle connection after the caller already negotiated `stream`), the
-    /// fresh `stream` is served and the idle one is returned unused.
+    /// Send `req` on the freshly negotiated `stream`, parking any idle spare.
+    /// If inserting the fresh stream fails, use the idle connection instead.
     pub(crate) async fn request(
         &self,
         key: &str,
@@ -174,78 +223,11 @@ impl Http1Pool {
         tls_info: Option<TlsInfo>,
         req: Request<Body>,
     ) -> Result<http::Response<BoxBody>, crate::Error> {
-        match self.get(key).await {
-            Some(mut g) => {
-                // Race: between `negotiate.rs` calling `http1_pool.get(key)` and
-                // returning `None` (no idle conn), and this `request()` call, a
-                // concurrent request for the same host returned *its* connection
-                // to the pool. `get(key)` now finds that idle connection.
-                //
-                // The `stream` we were handed is a fully-completed TLS+ALPN
-                // handshake. Dropping it here would waste that entire handshake.
-                // Instead, spawn its HTTP/1.1 connection and hand the *freshly
-                // negotiated* stream to this request, returning the idle
-                // connection we just checked out back to the pool for later
-                // reuse. This keeps both connections warm and never discards a
-                // good handshake, while preserving the existing serial-reuse
-                // contract (the checked-out idle conn is simply returned unused).
-                match self.insert(key.to_string(), stream, tls_info).await {
-                    Ok(mut fresh) => {
-                        // Serve the request on the freshly-negotiated
-                        // connection. Hold the checked-out idle connection
-                        // until the send completes: if the fresh send FAILS,
-                        // its sender is discarded (a failed send leaves the
-                        // connection state indeterminate), never parked over
-                        // the good idle one — and `drop(g)` below then
-                        // re-parks the idle connection, which is the healthy
-                        // survivor. If the send succeeds, the fresh connection
-                        // is returned to the pool when the response body
-                        // drops, i.e. after the idle one was parked, so the
-                        // freshly-validated connection wins then.
-                        let result = fresh.send_request(req).await;
-                        // Return the idle connection to the pool unused (its
-                        // `Drop` decrements `busy` and re-parks the sender).
-                        drop(g);
-                        result
-                    }
-                    Err(_) => {
-                        // Handshake could not be turned into a live HTTP/1.1
-                        // connection (should not happen for an already-completed
-                        // TLS stream). Fall back to the idle connection we hold.
-                        g.send_request(req).await
-                    }
-                }
-            }
-            None => {
-                // No idle connection: register an entry (so concurrent
-                // requests share the same key and reuse this connection once
-                // it idles) and build the new connection. If this future is
-                // cancelled before `insert` completes (client timeout, aborted
-                // request), `PlaceholderGuard` removes the placeholder so the
-                // map cannot accumulate empty entries for aborted connects.
-                {
-                    let mut g = recover_lock(&self.inner);
-                    evict_stale(&mut g, self.max_idle_entries, self.idle_timeout);
-                    g.entry(key.to_string()).or_insert_with(|| Entry {
-                        sender: None,
-                        tls_info: tls_info.clone(),
-                        busy: 0,
-                        idle_since: Instant::now(),
-                    });
-                }
-                let mut placeholder = PlaceholderGuard {
-                    pool: self,
-                    key,
-                    active: true,
-                };
-                let mut guard = self
-                    .insert(key.to_string(), stream, tls_info)
-                    .await
-                    .map_err(request)?;
-                placeholder.active = false;
-                guard.send_request(req).await
-            }
-        }
+        let mut guard = match self.insert(key.to_string(), stream, tls_info).await {
+            Ok(fresh) => fresh,
+            Err(err) => self.get(key).ok_or_else(|| request(err))?,
+        };
+        guard.send_request(req).await
     }
 
     /// Build an HTTP/1.1 connection over an established TLS stream, spawn its
@@ -257,6 +239,7 @@ impl Http1Pool {
         stream: Box<dyn AsyncStream + Unpin + Send + 'static>,
         tls_info: Option<TlsInfo>,
     ) -> Result<Http1SendGuard, BoxError> {
+        self.spawn_idle_cleanup();
         let io = TokioIo::new(stream);
         let (sender, conn) = http1::handshake::<_, Body>(io)
             .await
@@ -267,12 +250,18 @@ impl Http1Pool {
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        // Mark this key busy so concurrent `get`s open their own connection.
+        // Register only after the handshake succeeds. A spare can stay parked
+        // under the same key while this new sender is on loan.
         {
             let mut g = recover_lock(&self.inner);
-            if let Some(entry) = g.get_mut(&key) {
-                entry.busy += 1;
-            }
+            evict_stale(&mut g, self.max_idle_entries, self.idle_timeout);
+            let entry = g.entry(key.clone()).or_insert_with(|| Entry {
+                sender: None,
+                tls_info: None,
+                busy: 0,
+                idle_since: Instant::now(),
+            });
+            entry.busy += 1;
         }
         Ok(Http1SendGuard {
             pool: self.clone(),
@@ -293,6 +282,13 @@ pub(crate) struct Http1SendGuard {
 }
 
 impl Http1SendGuard {
+    #[cfg(test)]
+    fn park(mut self) {
+        if let Some(sender) = self.sender.take() {
+            return_sender(&self.pool, &self.key, sender, self.tls_info.take());
+        }
+    }
+
     pub(crate) async fn send_request(
         &mut self,
         req: Request<Body>,
@@ -309,7 +305,7 @@ impl Http1SendGuard {
         // hyper's `send_request` takes `&mut self`, so the sender can stay
         // inside the guard for the whole send. If the caller cancels this
         // future mid-send (client total/read timeout, dropped request), the
-        // guard's `Drop` returns the sender to the pool and undoes the `busy`
+        // guard's `Drop` discards the sender and undoes the `busy`
         // bump. Moving it into a local would drop the connection silently on
         // cancellation, leaking `busy` and leaving a sender-less entry behind.
         let resp = match self.sender.as_mut() {
@@ -331,8 +327,7 @@ impl Http1SendGuard {
                 // never be parked over a healthy idle connection — `return_sender`
                 // keeps the most-recently-returned sender, so re-parking the
                 // dead one would evict the good parked connection. Cancelled
-                // sends still re-park via `Drop` (their liveness is unknown and
-                // the readiness probe gates reuse).
+                // sends likewise discard via `Drop`.
                 if self.sender.take().is_some() {
                     return_sender_discard(&self.pool, &self.key);
                 }
@@ -372,40 +367,9 @@ impl Http1SendGuard {
 
 impl Drop for Http1SendGuard {
     fn drop(&mut self) {
-        // If the sender was never moved into a response body (e.g. the request
-        // failed before producing a body, or the future was cancelled), return
-        // it to the pool instead of silently dropping a good connection.
         if let Some(sender) = self.sender.take() {
-            return_sender(&self.pool, &self.key, sender, self.tls_info.clone());
-        }
-    }
-}
-
-/// Removes a freshly-registered placeholder (`{sender: None, busy: 0}`) if the
-/// `request` future that registered it is cancelled (or `insert` fails)
-/// before a connection is handed to a guard. Without it, sender-less entries
-/// would leak forever since `evict_stale`/`get` never remove them. Once
-/// `insert` bumps `busy` to ≥ 1, the guard's `Drop` leaves the entry alone.
-struct PlaceholderGuard<'a> {
-    pool: &'a Http1Pool,
-    key: &'a str,
-    active: bool,
-}
-
-impl Drop for PlaceholderGuard<'_> {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        let mut g = recover_lock(&self.pool.inner);
-        if let Some(entry) = g.get_mut(self.key) {
-            // Only remove if the entry is still an untouched placeholder: a
-            // concurrent request may have taken it over and parked a sender
-            // under it (busy > 0 or sender present), in which case it must
-            // stay.
-            if entry.busy == 0 && entry.sender.is_none() {
-                g.remove(self.key);
-            }
+            drop(sender);
+            return_sender_discard(&self.pool, &self.key);
         }
     }
 }
@@ -472,35 +436,21 @@ fn host_authority(uri: &Uri) -> Option<String> {
         (None, _) => Some(host.to_owned()),
     }
 }
-/// Return a sender to the pool: decrement `busy` and park it (or replace the
-/// parked sender, keeping the most-recently-returned one) for reuse.
+/// Park the most recently returned sender.
 fn return_sender(pool: &Http1Pool, key: &str, sender: SendRequest, tls_info: Option<TlsInfo>) {
+    if pool.max_idle_entries == 0 || pool.idle_timeout == Some(Duration::ZERO) || sender.is_closed()
+    {
+        drop(sender);
+        return_sender_discard(pool, key);
+        return;
+    }
     let mut g = recover_lock(&pool.inner);
     if let Some(entry) = g.get_mut(key) {
         entry.busy = entry.busy.saturating_sub(1);
-        if entry.sender.is_none() {
-            // Idle slot is free: park the returned connection.
-            entry.sender = Some(sender);
-            entry.tls_info = tls_info.or_else(|| entry.tls_info.clone());
-            entry.idle_since = Instant::now();
-        } else {
-            // A connection is already parked. This happens in the ALPN race
-            // (`request` served a freshly-negotiated stream while an idle
-            // connection had also been checked out of the pool): that freshly
-            // handshaked stream is the most-recently-validated one, so keep IT
-            // warm and drop the older parked idle connection rather than
-            // throwing away the handshake we just paid for.
-            drop(entry.sender.take());
-            entry.sender = Some(sender);
-            entry.tls_info = tls_info.or_else(|| entry.tls_info.clone());
-            entry.idle_since = Instant::now();
-        }
-        // If the entry is now fully idle with no pooled sender, it holds no
-        // connection and can be dropped so the map does not accumulate empty
-        // entries for hosts that are no longer contacted.
-        if entry.busy == 0 && entry.sender.is_none() {
-            g.remove(key);
-        }
+        entry.sender = Some(sender);
+        entry.tls_info = tls_info.or_else(|| entry.tls_info.clone());
+        entry.idle_since = Instant::now();
+        evict_over_idle_capacity(&mut g, pool.max_idle_entries);
     }
 }
 
@@ -519,33 +469,47 @@ fn return_sender_discard(pool: &Http1Pool, key: &str) {
     }
 }
 
-/// Drop idle entries past the idle timeout, then (if still over
-/// `max_idle_entries`) the oldest idle entries, so the map and its open
-/// sockets cannot grow without bound. Only entries holding an idle `sender`
-/// are eligible; busy entries and placeholders are never removed here.
+/// Drop expired parked senders and enforce the idle cap. Keep entries that
+/// still track a loan or a pending connect.
 fn evict_stale(
     map: &mut HashMap<String, Entry>,
     max_idle_entries: usize,
     idle_timeout: Option<Duration>,
 ) {
-    // 1. Drop timed-out idle entries (those actually holding a parked socket).
     if let Some(timeout) = idle_timeout {
-        map.retain(|_, e| !(e.busy == 0 && e.sender.is_some() && e.idle_since.elapsed() > timeout));
+        map.retain(|_, entry| {
+            if entry.sender.is_some() && entry.idle_since.elapsed() > timeout {
+                entry.sender.take();
+                return entry.busy > 0;
+            }
+            true
+        });
     }
 
-    // 2. Enforce the hard cap by evicting the oldest idle entries.
+    evict_over_idle_capacity(map, max_idle_entries);
+}
+
+fn evict_over_idle_capacity(map: &mut HashMap<String, Entry>, max_idle_entries: usize) {
     if map.len() <= max_idle_entries {
         return;
     }
     let mut idle: Vec<(String, Instant)> = map
         .iter()
-        .filter(|(_, e)| e.busy == 0 && e.sender.is_some())
+        .filter(|(_, e)| e.sender.is_some())
         .map(|(k, e)| (k.clone(), e.idle_since))
         .collect();
+    let excess = idle.len().saturating_sub(max_idle_entries);
+    if excess == 0 {
+        return;
+    }
     idle.sort_by_key(|(_, t)| *t);
-    let excess = map.len().saturating_sub(max_idle_entries);
-    for (k, _) in idle.into_iter().take(excess) {
-        map.remove(&k);
+    for (key, _) in idle.into_iter().take(excess) {
+        if let Some(entry) = map.get_mut(&key) {
+            entry.sender.take();
+            if entry.busy == 0 {
+                map.remove(&key);
+            }
+        }
     }
 }
 
@@ -568,7 +532,11 @@ impl http_body::Body for PoolReturningBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let frame = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(&frame, Poll::Ready(Some(Err(_)))) && self.sender.take().is_some() {
+            return_sender_discard(&self.pool, &self.key);
+        }
+        frame
     }
 }
 
@@ -589,50 +557,65 @@ impl Default for Http1Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn request_with_pending_body(
+        pool: &Http1Pool,
+        key: &str,
+    ) -> (http::Response<BoxBody>, tokio::io::DuplexStream) {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let request = Request::builder().uri("/").body(Body::empty()).unwrap();
+        let (response, ()) =
+            tokio::join!(pool.request(key, Box::new(client), None, request), async {
+                let mut buf = [0; 4096];
+                assert!(peer.read(&mut buf).await.unwrap() > 0);
+                peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+        (response.unwrap(), peer)
+    }
+
+    #[tokio::test]
+    async fn failed_body_does_not_replace_parked_sender() {
+        use http_body_util::BodyExt as _;
+
+        let pool = Http1Pool::new();
+        let key = "http:failed-body.example.com:80";
+        let (response, peer) = request_with_pending_body(&pool, key).await;
+        let (spare, _spare_peer) = tokio::io::duplex(4096);
+        pool.insert(key.to_owned(), Box::new(spare), None)
+            .await
+            .unwrap()
+            .park();
+        drop(peer);
+        assert!(response.into_body().collect().await.is_err());
+        assert!(pool.get(key).is_some());
+    }
 
     /// Regression test for Issue 10: when `get()`'s readiness probe fails
     /// (poll_ready returns Err after the server dropped the connection), the
     /// dead entry must be removed from the pool immediately (no zombie left
     /// behind). A subsequent `request()` then creates a fresh entry.
-    ///
-    /// A dead sender reaches the pool via the *cancellation* path (the
-    /// guard's `Drop` re-parks a sender of unknown liveness); the
-    /// `send_request` *error* path discards instead of parking (see
-    /// `failed_send_does_not_evict_parked_good_connection`).
     #[tokio::test]
     async fn zombie_entry_from_failed_readiness_probe() {
         let pool = Http1Pool::new();
         let key = "http:zombie.example.com:80".to_string();
 
-        // Pre-create the pool entry (mirroring how `Http1Pool::request` sets up
-        // the slot before calling `insert`).
-        {
-            let mut g = recover_lock(&pool.inner);
-            g.entry(key.clone()).or_insert_with(|| Entry {
-                sender: None,
-                tls_info: None,
-                busy: 0,
-                idle_since: Instant::now(),
-            });
-        }
-
-        // Park a sender through the cancellation path: insert a live
-        // connection, then drop the guard WITHOUT sending (re-parks, busy
-        // back to 0). Then kill the server side so the parked connection
-        // dies, leaving a dead sender in the pool.
+        // Park a live sender, then close the peer while it's in the pool.
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let guard = pool
             .insert(key.clone(), Box::new(client_io), None)
             .await
             .expect("insert succeeds");
-        drop(guard); // cancellation path: re-parks the sender
-        drop(server_io); // parked connection now dies
+        guard.park();
+        drop(server_io);
 
         // The driver notices the peer death asynchronously; poll until
         // `get()`'s readiness probe fails and removes the entry.
         let mut removed = false;
         for _ in 0..100 {
-            if pool.get(&key).await.is_none() {
+            if pool.get(&key).is_none() {
                 removed = true;
                 break;
             }
@@ -658,6 +641,7 @@ mod tests {
             let _ = fresh_server
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
                 .await;
+            let _ = fresh_server.read(&mut buf).await;
         });
         let resp = pool
             .request(
@@ -808,7 +792,6 @@ mod tests {
         // connection succeeds.
         let mut guard_c = pool
             .get(&key)
-            .await
             .expect("pool must hand out the surviving connection");
         let resp = guard_c
             .send_request(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -817,22 +800,11 @@ mod tests {
         assert!(resp.status().is_success());
     }
 
-    /// `evict_stale` must leave busy entries and freshly-registered
-    /// placeholders untouched (only idle-with-sender entries are eligible).
+    /// An entry with a sender on loan and no parked spare must survive eviction.
     #[test]
-    fn evict_stale_keeps_busy_and_placeholder_entries() {
+    fn evict_stale_keeps_busy_entries() {
         let mut map: HashMap<String, Entry> = HashMap::new();
 
-        // Placeholder (no sender, not busy): kept — an in-flight connect owns it.
-        map.insert(
-            "http:placeholder:80".into(),
-            Entry {
-                sender: None,
-                tls_info: None,
-                busy: 0,
-                idle_since: Instant::now() - DEFAULT_IDLE_TIMEOUT * 2,
-            },
-        );
         // Busy entry (on loan): kept regardless of age.
         map.insert(
             "http:busy:80".into(),
@@ -846,10 +818,6 @@ mod tests {
 
         evict_stale(&mut map, MAX_IDLE_ENTRIES, Some(DEFAULT_IDLE_TIMEOUT));
 
-        assert!(
-            map.contains_key("http:placeholder:80"),
-            "in-flight placeholder must not be evicted"
-        );
         assert!(
             map.contains_key("http:busy:80"),
             "busy entry must not be evicted"
@@ -875,14 +843,14 @@ mod tests {
             .insert(key.clone(), Box::new(client_io), None)
             .await
             .expect("insert succeeds");
-        drop(guard);
+        guard.park();
         {
             let mut g = recover_lock(&pool.inner);
             g.get_mut(&key).unwrap().idle_since =
                 Instant::now() - DEFAULT_IDLE_TIMEOUT * 10 - Duration::from_secs(1);
         }
         assert!(
-            pool.get(&key).await.is_some(),
+            pool.get(&key).is_some(),
             "None timeout must not evict idle connection in get()"
         );
     }
@@ -921,7 +889,7 @@ mod tests {
     async fn evict_stale_enforces_custom_cap() {
         let mut map: HashMap<String, Entry> = HashMap::new();
 
-        // Two idle entries; the first is older.
+        // Two parked senders; the first is older and shares a key with a loan.
         let old_entry = async {
             let (io, _peer) = tokio::io::duplex(64 * 1024);
             let (sender, conn) = http1::handshake::<_, Body>(TokioIo::new(io))
@@ -933,7 +901,7 @@ mod tests {
             Entry {
                 sender: Some(sender),
                 tls_info: None,
-                busy: 0,
+                busy: 1,
                 idle_since: Instant::now() - Duration::from_secs(10),
             }
         }
@@ -959,85 +927,14 @@ mod tests {
 
         evict_stale(&mut map, 1, Some(DEFAULT_IDLE_TIMEOUT));
 
-        assert!(
-            !map.contains_key("http:old:80"),
-            "oldest idle entry must be evicted"
-        );
+        let old = map
+            .get("http:old:80")
+            .expect("outstanding loan is retained");
+        assert!(old.sender.is_none(), "oldest idle sender must be evicted");
+        assert_eq!(old.busy, 1);
         assert!(
             map.contains_key("http:new:80"),
             "newer idle entry must be kept"
-        );
-    }
-
-    /// A `PlaceholderGuard` must remove an untouched `{sender: None, busy: 0}`
-    /// entry when dropped (the `request`-cancellation / failed-insert case),
-    /// but must leave it alone once a concurrent request has taken it over
-    /// (`busy > 0` or a sender parked under it).
-    #[test]
-    fn placeholder_guard_removes_abandoned_placeholder() {
-        let pool = Http1Pool::new();
-        let key = "http:placeholder-guard:80".to_string();
-
-        // Fresh placeholder, guard dropped without insert() completing: removed.
-        {
-            let mut g = recover_lock(&pool.inner);
-            g.entry(key.clone()).or_insert_with(|| Entry {
-                sender: None,
-                tls_info: None,
-                busy: 0,
-                idle_since: Instant::now(),
-            });
-        }
-        {
-            let guard = PlaceholderGuard {
-                pool: &pool,
-                key: &key,
-                active: true,
-            };
-            drop(guard);
-        }
-        assert!(
-            pool.inner.lock().unwrap().get(&key).is_none(),
-            "abandoned placeholder must be removed on guard drop"
-        );
-
-        // Taken over by a concurrent insert (busy bumped): guard drop must not
-        // remove it.
-        {
-            let mut g = recover_lock(&pool.inner);
-            g.entry(key.clone()).or_insert_with(|| Entry {
-                sender: None,
-                tls_info: None,
-                busy: 0,
-                idle_since: Instant::now(),
-            });
-            g.get_mut(&key).unwrap().busy += 1;
-        }
-        {
-            let guard = PlaceholderGuard {
-                pool: &pool,
-                key: &key,
-                active: true,
-            };
-            drop(guard);
-        }
-        assert!(
-            pool.inner.lock().unwrap().get(&key).is_some(),
-            "taken-over entry must survive guard drop"
-        );
-
-        // Disarmed guard never touches the entry.
-        {
-            let guard = PlaceholderGuard {
-                pool: &pool,
-                key: &key,
-                active: false,
-            };
-            drop(guard);
-        }
-        assert!(
-            pool.inner.lock().unwrap().get(&key).is_some(),
-            "disarmed guard must not remove the entry"
         );
     }
 
@@ -1068,12 +965,13 @@ mod tests {
             let _ = idle_server
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nidle-ok")
                 .await;
+            let _ = idle_server.read(&mut buf).await;
         });
         let idle_guard = pool
             .insert(key.clone(), Box::new(idle_client), None)
             .await
             .expect("idle conn inserts");
-        drop(idle_guard); // park the idle sender
+        idle_guard.park();
 
         // A freshly-negotiated stream whose peer is already gone: sending on it
         // must fail, exercising the race arm's error path.
@@ -1108,7 +1006,6 @@ mod tests {
         // connection and not the dead fresh one.
         let mut guard = pool
             .get(&key)
-            .await
             .expect("get must loan the preserved idle connection");
         let resp = guard
             .send_request(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -1121,6 +1018,31 @@ mod tests {
             0,
             "busy must return to 0 after the second request"
         );
+    }
+
+    #[tokio::test]
+    async fn clear_drops_idle_connections() {
+        let pool = Http1Pool::new();
+        let key = "http:clear.example.com:80".to_string();
+        {
+            let mut g = recover_lock(&pool.inner);
+            g.entry(key.clone()).or_insert_with(|| Entry {
+                sender: None,
+                tls_info: None,
+                busy: 0,
+                idle_since: Instant::now(),
+            });
+        }
+        let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
+        let guard = pool
+            .insert(key.clone(), Box::new(client_io), None)
+            .await
+            .expect("insert succeeds over duplex");
+        guard.park();
+        assert_eq!(pool.len(), 1);
+        pool.clear();
+        assert_eq!(pool.len(), 0);
+        assert!(pool.get(&key).is_none());
     }
 
     /// An idle pooled connection older than `DEFAULT_IDLE_TIMEOUT` must be dropped by
@@ -1150,7 +1072,7 @@ mod tests {
             .insert(key.clone(), Box::new(client_io), None)
             .await
             .expect("insert succeeds over duplex");
-        drop(guard); // returns the sender to the pool as idle
+        guard.park();
 
         // The entry now holds an idle sender.
         assert!(pool
@@ -1171,13 +1093,93 @@ mod tests {
 
         // get() must drop the stale connection and remove the entry.
         assert!(
-            pool.get(&key).await.is_none(),
+            pool.get(&key).is_none(),
             "stale idle conn must not be loaned"
         );
         assert!(
             pool.inner.lock().unwrap().get(&key).is_none(),
             "stale entry must be removed"
         );
+    }
+
+    #[tokio::test]
+    async fn get_expires_parked_sender_while_another_response_is_held() {
+        let pool = Http1Pool::new();
+        let key = "http:idle-with-loan.example.com:80";
+        let (busy, _busy_peer) = request_with_pending_body(&pool, key).await;
+        let (idle, mut idle_peer) = request_with_pending_body(&pool, key).await;
+        idle_peer.write_all(b"idle").await.unwrap();
+        idle.into_body().collect().await.unwrap();
+        recover_lock(&pool.inner).get_mut(key).unwrap().idle_since =
+            Instant::now() - DEFAULT_IDLE_TIMEOUT - Duration::from_secs(1);
+
+        assert!(pool.get(key).is_none());
+        assert_eq!(recover_lock(&pool.inner).get(key).unwrap().busy, 1);
+        drop(busy);
+        assert_eq!(pool.len(), 1, "the outstanding loan can still return");
+    }
+
+    #[tokio::test]
+    async fn zero_idle_timeout_discards_on_return_without_cleanup() {
+        let pool = Http1Pool::with_idle_timeout(1, Some(Duration::ZERO));
+        let key = "http:zero-idle.example.com:80";
+        let (response, mut peer) = request_with_pending_body(&pool, key).await;
+        assert!(recover_lock(&pool.cleanup_handle).is_none());
+        assert_eq!(recover_lock(&pool.inner)[key].busy, 1);
+
+        peer.write_all(b"body").await.unwrap();
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "body"
+        );
+        assert!(!recover_lock(&pool.inner).contains_key(key));
+
+        let mut byte = [0];
+        let read = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte))
+            .await
+            .expect("idle HTTP/1.1 connection should close without another request")
+            .unwrap();
+        assert_eq!(read, 0);
+    }
+
+    #[tokio::test]
+    async fn returning_connections_enforces_idle_cap_without_a_sweeper() {
+        let pool = Http1Pool::with_idle_timeout(1, None);
+        let (old, _old_peer) = request_with_pending_body(&pool, "http:old:80").await;
+        let (new, _new_peer) = request_with_pending_body(&pool, "http:new:80").await;
+        drop(old);
+        evict_stale(&mut recover_lock(&pool.inner), 1, None);
+        assert_eq!(pool.len(), 1);
+        recover_lock(&pool.inner)
+            .get_mut("http:old:80")
+            .unwrap()
+            .idle_since -= Duration::from_secs(1);
+        drop(new);
+
+        assert_eq!(pool.len(), 1);
+        assert!(!recover_lock(&pool.inner).contains_key("http:old:80"));
+    }
+
+    #[tokio::test]
+    async fn dropping_pool_owner_closes_idle_socket_while_a_body_is_held() {
+        let pool = Http1Pool::new();
+        let (busy, mut busy_peer) = request_with_pending_body(&pool, "http:busy:80").await;
+        let (idle, mut idle_peer) = request_with_pending_body(&pool, "http:idle:80").await;
+        idle_peer.write_all(b"idle").await.unwrap();
+        assert_eq!(idle.into_body().collect().await.unwrap().to_bytes(), "idle");
+        assert_eq!(pool.len(), 1);
+
+        drop(pool);
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), idle_peer.read(&mut byte))
+                .await
+                .expect("idle socket must close while the other body is held")
+                .unwrap(),
+            0
+        );
+        busy_peer.write_all(b"busy").await.unwrap();
+        assert_eq!(busy.into_body().collect().await.unwrap().to_bytes(), "busy");
     }
 
     /// Regression test for BUG B: when `request` finds an idle connection via
@@ -1210,7 +1212,7 @@ mod tests {
             .insert(key.clone(), Box::new(idle_client), None)
             .await
             .expect("idle conn inserts");
-        drop(idle_guard); // returns idle_client's sender to the pool
+        idle_guard.park();
 
         // A second, freshly-negotiated (hypothetical) TLS stream for the same
         // host. In the real ALPN race, this is the stream we just handshaked.
@@ -1283,7 +1285,7 @@ mod tests {
             .insert(key.clone(), Box::new(_idle_client), None)
             .await
             .expect("idle conn inserts");
-        drop(idle_guard);
+        idle_guard.park();
 
         // First race: hand `request` a freshly-negotiated stream.
         let (fresh1_client, mut fresh1_server) = tokio::io::duplex(64 * 1024);
@@ -1351,13 +1353,95 @@ mod tests {
         drop(idle_server);
     }
 
-    /// Cancellation of a `send_request` future mid-flight (client total/read
-    /// timeout, dropped request) must return the sender to the pool and undo
-    /// the `busy` bump. The sender stays inside the guard for the whole send
-    /// (hyper's `send_request` takes `&mut self`), so the guard's `Drop` is
-    /// the single cleanup point on cancellation.
+    /// The background idle-cleanup task must evict expired idle entries
+    /// without any further pool traffic (lazy eviction alone leaves sockets
+    /// lingering past `pool_idle_timeout`).
+    #[test]
+    fn idle_cleanup_task_evicts_expired_entries() {
+        let pool = Http1Pool::with_idle_timeout(256, Some(Duration::from_millis(50)));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(assert_idle_cleanup(pool));
+    }
+
+    async fn assert_idle_cleanup(pool: Http1Pool) {
+        let key = "http:cleanup.example.com:80".to_string();
+        let (busy, _peer) = request_with_pending_body(&pool, &key).await;
+        let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
+        let guard = pool
+            .insert(key.clone(), Box::new(client_io), None)
+            .await
+            .expect("insert succeeds over duplex");
+        guard.park();
+        assert_eq!(pool.len(), 1);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while pool.len() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(pool.len(), 0, "idle cleanup task must evict expired entry");
+        assert_eq!(recover_lock(&pool.inner).get(&key).unwrap().busy, 1);
+        drop(busy);
+    }
+
     #[tokio::test]
-    async fn cancelled_send_request_returns_sender_to_pool() {
+    async fn cancelled_fresh_request_keeps_the_idle_connection() {
+        use http_body_util::BodyExt as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let pool = Http1Pool::new();
+        let key = "http:cancel.example.com:80";
+        let request = || Request::builder().uri("/").body(Body::empty()).unwrap();
+        let (idle_client, mut idle_server) = tokio::io::duplex(4096);
+        let idle_peer = tokio::spawn(async move {
+            for body in ["first", "spare"] {
+                let mut buf = [0; 4096];
+                assert!(idle_server.read(&mut buf).await.unwrap() > 0);
+                idle_server
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{body}").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        pool.request(key, Box::new(idle_client), None, request())
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap();
+
+        let (fresh_client, mut fresh_server) = tokio::io::duplex(4096);
+        let mut pending = Box::pin(pool.request(key, Box::new(fresh_client), None, request()));
+        let mut received = [0; 4096];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                // Confirm dispatch before cancelling the request.
+                read = fresh_server.read(&mut received) => assert!(read.unwrap() > 0),
+                _ = &mut pending => panic!("fresh request finished without a response"),
+            }
+        })
+        .await
+        .unwrap();
+        drop(pending);
+
+        let mut spare = pool.get(key).expect("unused sender should still be pooled");
+        let response = spare.send_request(request()).await.unwrap();
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "spare"
+        );
+        idle_peer.await.unwrap();
+    }
+
+    /// Cancellation of a `send_request` future mid-flight discards the sender
+    /// (hardening) and undoes the `busy` bump; the pool never re-parks a
+    /// sender whose dispatch may have started, mirroring the error path.
+    #[tokio::test]
+    async fn cancelled_send_request_discards_sender() {
         let pool = Http1Pool::new();
         let key = "http:cancel.example.com:80".to_string();
 
@@ -1384,8 +1468,7 @@ mod tests {
 
         // Start a request whose response never arrives, then cancel the whole
         // future while the send is pending (this is what the client timeout
-        // layers do). The guard is dropped by the cancellation; its `Drop`
-        // must return the sender and balance `busy`.
+        // layers do). The guard must discard the sender and balance `busy`.
         let handle = tokio::spawn(async move {
             guard
                 .send_request(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -1397,79 +1480,33 @@ mod tests {
 
         {
             let g = pool.inner.lock().unwrap();
-            let e = g.get(&key).expect("entry preserved after cancellation");
-            assert_eq!(e.busy, 0, "busy must return to 0 after cancellation");
             assert!(
-                e.sender.is_some(),
-                "cancelled sender must be returned to the pool"
+                g.get(&key).is_none(),
+                "cancelled sender must be discarded, leaving no parked entry"
             );
         }
     }
 
-    /// Cancellation of a `get()` future while its readiness probe is pending
-    /// must return the sender to the pool and undo the `busy` bump. The guard
-    /// is built before the probe, so the probe borrows through the guard and
-    /// cancellation drops the guard, whose `Drop` re-parks the sender.
     #[tokio::test]
-    async fn cancelled_get_probe_returns_sender_to_pool() {
+    async fn pending_checkout_allows_fresh_request_and_preserves_parked_sender() {
         let pool = Http1Pool::new();
-        let key = "http:getcancel.example.com:80".to_string();
+        let key = "http:pending-checkout.example.com:80";
+        let (response, _peer) = request_with_pending_body(&pool, key).await;
+        drop(response);
+        let idle_since = recover_lock(&pool.inner).get(key).unwrap().idle_since;
 
-        // Pre-create the pool entry and park an idle connection under it.
-        {
-            let mut g = recover_lock(&pool.inner);
-            g.entry(key.clone()).or_insert_with(|| Entry {
-                sender: None,
-                tls_info: None,
-                busy: 0,
-                idle_since: Instant::now(),
-            });
-        }
-        let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
-        let guard = pool
-            .insert(key.clone(), Box::new(client_io), None)
-            .await
-            .expect("insert succeeds over duplex");
-        drop(guard); // park the idle sender
-
-        // Cancel `get()` at a point where it is mid-probe. We cannot reliably
-        // force `poll_ready` to pend, so instead we simulate the observable
-        // contract: after a cancelled probe, the sender must be re-parked and
-        // `busy` balanced — i.e. `get()` may leave the pool in exactly the
-        // state a completed probe does, never with a leaked busy count.
-        //
-        // Take the sender out of the pool by hand the same way `get()` does,
-        // then drop that checkout WITHOUT completing a probe — the pool must
-        // not be left with `{sender: None, busy: 1}`.
-        let (sender, tls_info) = {
-            let mut g = recover_lock(&pool.inner);
-            let entry = g.get_mut(&key).unwrap();
-            let sender = entry.sender.take().expect("idle sender parked");
-            entry.busy += 1;
-            (sender, entry.tls_info.clone())
-        };
-        // Probe through a guard exactly like `get()` does, then drop it
-        // without having returned it (the cancellation case).
-        {
-            let mut g2 = Http1SendGuard {
-                pool: pool.clone(),
-                key: key.clone(),
-                sender: Some(sender),
-                tls_info,
-            };
-            let _ready = match g2.sender.as_mut() {
-                Some(s) => std::future::poll_fn(|cx| s.poll_ready(cx)).await,
-                None => unreachable!("sender was just placed in the guard"),
-            };
-            // Dropped here: `Drop` must return the sender and balance `busy`.
-        }
-
-        let g = pool.inner.lock().unwrap();
-        let e = g.get(&key).expect("entry preserved after cancelled probe");
-        assert_eq!(e.busy, 0, "busy must return to 0 after cancelled probe");
-        assert!(
-            e.sender.is_some(),
-            "cancelled probe sender must be returned to the pool"
-        );
+        // Hyper cannot accept another request until it drains the first body.
+        assert!(pool.get(key).is_none());
+        let (_fresh, _fresh_peer) = tokio::time::timeout(
+            Duration::from_secs(1),
+            request_with_pending_body(&pool, key),
+        )
+        .await
+        .expect("fresh request proceeds before the parked connection is ready");
+        let entries = recover_lock(&pool.inner);
+        let entry = entries.get(key).unwrap();
+        assert!(entry.sender.is_some());
+        assert_eq!(entry.idle_since, idle_since);
+        assert_eq!(entry.busy, 1);
     }
 }

@@ -495,3 +495,16 @@ class TestResponseStatusCodeRanges:
         response = await client.get(f"{base_url}/status/{status_code}")
         
         assert response.status_code == status_code
+
+
+@pytest.mark.parametrize("attribute", ["text_markdown", "text_plain", "text_rich"])
+def test_sync_html_converters_honor_charset(test_server: str, attribute: str) -> None:
+    response = primp.Client().get(f"{test_server}/latin1-html")
+    assert "café" in getattr(response, attribute)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attribute", ["text_markdown", "text_plain", "text_rich"])
+async def test_async_html_converters_honor_charset(test_server: str, attribute: str) -> None:
+    response = await primp.AsyncClient().get(f"{test_server}/latin1-html")
+    assert "café" in getattr(response, attribute)

@@ -7,6 +7,7 @@ use zeroize::Zeroize;
 
 #[cfg(all(doc, feature = "tls12"))]
 use crate::Tls12CipherSuite;
+use crate::enums::CipherSuite;
 use crate::msgs::ffdhe_groups::FfdheGroup;
 use crate::sign::SigningKey;
 use crate::sync::Arc;
@@ -16,10 +17,11 @@ pub use crate::webpki::{
 };
 #[cfg(doc)]
 use crate::{
-    ClientConfig, ConfigBuilder, ServerConfig, SupportedCipherSuite, Tls13CipherSuite, client,
-    crypto, server, sign,
+    ClientConfig, ConfigBuilder, ServerConfig, Tls13CipherSuite, client, crypto, server, sign,
 };
-use crate::{Error, NamedGroup, ProtocolVersion, SupportedProtocolVersion, suites};
+use crate::{
+    Error, NamedGroup, ProtocolVersion, SupportedCipherSuite, SupportedProtocolVersion, quic,
+};
 
 /// *ring* based CryptoProvider.
 #[cfg(feature = "ring")]
@@ -75,26 +77,6 @@ pub use crate::suites::CipherSuiteCommon;
 /// This structure provides defaults. Everything in it can be overridden at
 /// runtime by replacing field values as needed.
 ///
-/// # Using the per-process default `CryptoProvider`
-///
-/// There is the concept of an implicit default provider, configured at run-time once in
-/// a given process.
-///
-/// It is used for functions like [`ClientConfig::builder()`] and [`ServerConfig::builder()`].
-///
-/// The intention is that an application can specify the [`CryptoProvider`] they wish to use
-/// once, and have that apply to the variety of places where their application does TLS
-/// (which may be wrapped inside other libraries).
-/// They should do this by calling [`CryptoProvider::install_default()`] early on.
-///
-/// To achieve this goal:
-///
-/// - _libraries_ should use [`ClientConfig::builder()`]/[`ServerConfig::builder()`]
-///   or otherwise rely on the [`CryptoProvider::get_default()`] provider.
-/// - _applications_ should call [`CryptoProvider::install_default()`] early
-///   in their `fn main()`. If _applications_ uses a custom provider based on the one built-in,
-///   they can activate the `custom-provider` feature to ensure its usage.
-///
 /// # Using a specific `CryptoProvider`
 ///
 /// Supply the provider when constructing your [`ClientConfig`] or [`ServerConfig`]:
@@ -108,9 +90,15 @@ pub use crate::suites::CipherSuiteCommon;
 /// - [`client::WebPkiServerVerifier::builder_with_provider()`]
 /// - [`server::WebPkiClientVerifier::builder_with_provider()`]
 ///
-/// If you install a custom provider and want to avoid any accidental use of a built-in provider, the feature
+/// If you use a custom provider and want to avoid any accidental use of a built-in provider, the feature
 /// `custom-provider` can be activated to ensure your custom provider is used everywhere
 /// and not a built-in one. This will disable any implicit use of a built-in provider.
+///
+/// # Using the per-process default `CryptoProvider`
+///
+/// Using the per-process default provider via functions like [`ClientConfig::builder()`] and
+/// [`ServerConfig::builder()`] has been deprecated since 0.23.49. Instead, callers should
+/// pass in an `Arc<CryptoProvider>` directly.
 ///
 /// # Making a custom `CryptoProvider`
 ///
@@ -193,13 +181,13 @@ pub struct CryptoProvider {
     ///
     /// A valid `CryptoProvider` must ensure that all cipher suites are accompanied by at least
     /// one matching key exchange group in [`CryptoProvider::kx_groups`].
-    pub cipher_suites: Vec<suites::SupportedCipherSuite>,
+    pub cipher_suites: Vec<SupportedCipherSuite>,
 
     /// List of supported key exchange groups, in preference order -- the
     /// first element is the highest priority.
     ///
-    /// The first element in this list is the _default key share algorithm_,
-    /// and in TLS1.3 a key share for it is sent in the client hello.
+    /// In TLS1.3, a client sends key shares for the groups chosen from this list by
+    /// [`ClientConfig::kx_selector`][crate::client::ClientConfig::kx_selector].
     ///
     /// The `SupportedKxGroup` type carries both configuration and implementation.
     pub kx_groups: Vec<&'static dyn SupportedKxGroup>,
@@ -225,9 +213,11 @@ impl CryptoProvider {
     ///
     /// This can be called successfully at most once in any process execution.
     ///
-    /// Call this early in your process to configure which provider is used for
-    /// the provider.  The configuration should happen before any use of
-    /// [`ClientConfig::builder()`] or [`ServerConfig::builder()`].
+    /// The process-default provider is used by deprecated APIs like [`ClientConfig::builder()`]
+    /// and [`ServerConfig::builder()`]. Prefer passing an `Arc<CryptoProvider>` directly to
+    /// [`ClientConfig::builder_with_provider()`] or [`ServerConfig::builder_with_provider()`].
+    /// See [the `CryptoProvider` documentation][CryptoProvider#using-the-per-process-default-cryptoprovider]
+    /// for more information.
     pub fn install_default(self) -> Result<(), Arc<Self>> {
         static_default::install_default(self)
     }
@@ -272,6 +262,7 @@ See the documentation of the CryptoProvider type for more information.
             not(feature = "aws_lc_rs"),
             not(feature = "custom-provider")
         ))]
+        #[allow(deprecated)]
         {
             return Some(ring::default_provider());
         }
@@ -308,6 +299,29 @@ See the documentation of the CryptoProvider type for more information.
             && signature_verification_algorithms.fips()
             && secure_random.fips()
             && key_provider.fips()
+    }
+
+    /// Find the QUIC-compatible cipher suite used to protect initial packets.
+    ///
+    /// QUIC requires at least one QUIC-compatible cipher suite, and a QUIC-compatible
+    /// `TLS13_AES_128_GCM_SHA256` to protect initial packets
+    /// (<https://www.rfc-editor.org/info/rfc9001#name-initial-secrets>).
+    pub(crate) fn quic_initial(&self) -> Result<quic::Suite, Error> {
+        for cs in &self.cipher_suites {
+            let SupportedCipherSuite::Tls13(cs) = cs else {
+                continue;
+            };
+
+            if cs.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256 {
+                if let Some(quic_suite) = cs.quic_suite() {
+                    return Ok(quic_suite);
+                }
+            }
+        }
+
+        Err(Error::General(
+            "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into(),
+        ))
     }
 }
 
@@ -528,23 +542,30 @@ pub trait ActiveKeyExchange: Send + Sync {
     ///    This optimization is permitted and described in
     ///    <https://www.ietf.org/archive/id/draft-ietf-tls-hybrid-design-11.html#section-3.2>
     ///
-    /// Both of these only happen if the classical algorithm appears separately in
-    /// the client's [`CryptoProvider::kx_groups`], and if the hybrid algorithm appears
-    /// first in that list.
+    /// Both of these only happen if
+    /// [`ClientConfig::kx_selector`][crate::client::ClientConfig::kx_selector] selects both
+    /// the hybrid group and its classical component group, and the hybrid group comes first in
+    /// [`CryptoProvider::kx_groups`].
     ///
     /// # How it works
     /// This function is only called by rustls for clients.  It is called when
-    /// constructing the initial `ClientHello`.  rustls follows these steps:
+    /// constructing the initial `ClientHello`, for each group chosen by
+    /// [`ClientConfig::kx_selector`][crate::client::ClientConfig::kx_selector], in the order
+    /// of [`CryptoProvider::kx_groups`].  rustls follows these steps:
     ///
     /// 1. If the return value is `None`, nothing further happens.
-    /// 2. If the given [`NamedGroup`] does not appear in
-    ///    [`CryptoProvider::kx_groups`], nothing further happens.
-    /// 3. The given key share is added to the `ClientHello`, after the hybrid entry.
+    /// 2. If the given [`NamedGroup`] is not usable with TLS1.3, was not also chosen by the
+    ///    selector, or already has a key share, nothing further happens.
+    /// 3. Otherwise, the given key share is also added to the `ClientHello`, instead of
+    ///    starting a separate key exchange for the component group.
+    ///
+    /// The key shares are sent in the order of [`CryptoProvider::kx_groups`].
     ///
     /// Then, one of three things may happen when the server replies to the `ClientHello`:
     ///
-    /// 1. The server sends a `HelloRetryRequest`.  Everything is thrown away and
-    ///    we start again.
+    /// 1. The server sends a `HelloRetryRequest`.  If it names a group, the key exchanges
+    ///    are discarded and the next `ClientHello` has a key share for only that group.
+    ///    Otherwise, the same key shares are offered again in the next `ClientHello`.
     /// 2. The server agrees to our hybrid key exchange: rustls calls
     ///    [`ActiveKeyExchange::complete()`] consuming `self`.
     /// 3. The server agrees to our classical key exchange: rustls calls
@@ -671,16 +692,7 @@ impl From<Vec<u8>> for SharedSecret {
 /// See our [FIPS documentation](crate::manual::_06_fips) for
 /// more detail.
 ///
-/// Install this as the process-default provider, like:
-///
-/// ```rust
-/// # #[cfg(feature = "fips")] {
-/// rustls::crypto::default_fips_provider().install_default()
-///     .expect("default provider already set elsewhere");
-/// # }
-/// ```
-///
-/// You can also use this explicitly, like:
+/// Use this when building a config, like:
 ///
 /// ```rust
 /// # #[cfg(feature = "fips")] {

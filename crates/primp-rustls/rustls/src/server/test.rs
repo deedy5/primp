@@ -249,17 +249,21 @@ mod tests {
         );
     }
 
+    /// RFC 9846 section 4.2.2 lets the second `ClientHello` remove any PSKs incompatible
+    /// with the retried cipher suite, which can leave none to offer, so the server must
+    /// tolerate the "pre_shared_key" extension being withdrawn.
     #[test]
-    fn second_client_hello_cannot_withdraw_psk_offer() {
-        // Per RFC 9846 section 4.2.2, dropping a PreSharedKey offer is not one of the
-        // changes a client may make after a HelloRetryRequest.
-        let config =
-            ServerConfig::builder_with_provider(super::provider::default_provider().into())
-                .with_protocol_versions(&[&version::TLS13])
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(server_cert(), server_key())
-                .unwrap();
+    fn second_client_hello_can_withdraw_psk_offer() {
+        let provider = CryptoProvider {
+            kx_groups: vec![super::provider::kx_group::X25519],
+            ..super::provider::default_provider()
+        };
+        let config = ServerConfig::builder_with_provider(provider.into())
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(server_cert(), server_key())
+            .unwrap();
         let mut conn = ServerConnection::new(config.into()).unwrap();
 
         let encode = |hello| {
@@ -272,8 +276,6 @@ mod tests {
             .into_wire_bytes()
         };
 
-        // this hello offers a PSK, but no key share for a group we support, so
-        // it draws a HelloRetryRequest.
         let mut first = minimal_client_hello();
         first.extensions.key_shares = Some(vec![]);
         first.extensions.preshared_key_modes = Some(PskKeyExchangeModes {
@@ -288,7 +290,6 @@ mod tests {
             .unwrap();
         conn.process_new_packets().unwrap();
 
-        // the second hello follows the retry, but drops the PSK offer entirely.
         let mut second = minimal_client_hello();
         second.extensions.preshared_key_modes = Some(PskKeyExchangeModes {
             psk_dhe: true,
@@ -296,11 +297,7 @@ mod tests {
         });
         conn.read_tls(&mut encode(second).as_slice())
             .unwrap();
-
-        assert_eq!(
-            conn.process_new_packets().unwrap_err(),
-            PeerMisbehaved::MissingPskExtensionInSecondClientHello.into(),
-        );
+        conn.process_new_packets().unwrap();
     }
 
     #[test]

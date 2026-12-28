@@ -3,21 +3,19 @@ use std::future::Future;
 use foldhash::{HashMap, HashMapExt};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use bytes::Bytes;
 use h2::client::SendRequest;
 use http::{Request, Response, Uri};
 
-/// Default cap (1024) on concurrent in-flight request/response units per
-/// pooled h2 connection, used when `http2_max_concurrent_streams` is unset.
+/// Default cap (1024) on concurrent in-flight requests per pooled h2 connection.
 /// The real h2 stream limit is still enforced per-request via `poll_ready`;
-/// this only bounds how many borrowers share one connection before a new one
-/// is opened — typically far above server limits.
+/// this bounds how many borrowers share one connection before waiting.
 pub(crate) const DEFAULT_H2_MAX_CONCURRENT_STREAMS: usize = 1024;
 use http_body::{Frame, SizeHint};
 use http_body_util::BodyExt;
@@ -120,8 +118,12 @@ pub(crate) struct H2ConnectResult {
 pub(crate) struct PooledSendRequest {
     pub(crate) send_request: SendRequest<Bytes>,
     pub(crate) pool_key: String,
+    reservation: StreamReservation,
+}
+
+struct StreamReservation {
     /// Active borrower refcount; at 0 the connection is truly idle.
-    pub(crate) active_streams: Arc<AtomicUsize>,
+    active_streams: Arc<AtomicUsize>,
     /// Notifies waiters when the connection becomes idle (active_streams → 0).
     stream_completed: Arc<tokio::sync::Notify>,
     /// Shared `last_used` timestamp (nanos since epoch in `AtomicU64`),
@@ -131,16 +133,26 @@ pub(crate) struct PooledSendRequest {
     /// The pool's concurrency gate (`PoolInner::max_concurrent_streams`); a
     /// slot frees when `active_streams` drops below this, waking Busy-waiters.
     capacity: usize,
+    /// Present only at zero TTL. Borrowers must not keep the pool alive.
+    retire_on_idle: Option<Arc<IdleRetirement>>,
 }
 
-impl Drop for PooledSendRequest {
-    fn drop(&mut self) {
-        // Decrement active_streams. Use compare_exchange to avoid underflow
-        // if the pool entry was already removed (Arc still valid, count stale).
+struct IdleRetirement {
+    pool: Weak<Mutex<PoolInner>>,
+    key: String,
+}
+
+impl StreamReservation {
+    /// Release one reservation, returning whether this was the last borrower.
+    fn release(&self) -> bool {
         let mut prev = self.active_streams.load(Ordering::Acquire);
         loop {
             if prev == 0 {
-                break;
+                return false;
+            }
+            if prev == 1 {
+                // Publish the idle timestamp before the sweeper can see zero.
+                self.last_used.fetch_max(now_nanos(), Ordering::Release);
             }
             match self.active_streams.compare_exchange(
                 prev,
@@ -149,16 +161,6 @@ impl Drop for PooledSendRequest {
                 Ordering::Acquire,
             ) {
                 Ok(old) => {
-                    // old == prev (the value we expected). If old == 1,
-                    // active_streams just reached 0 — connection is idle.
-                    if old == 1 {
-                        // The connection truly returned to idle. Refresh
-                        // `last_used` so idle eviction measures "time since
-                        // idle" rather than "time since checkout" — otherwise a
-                        // connection borrowed longer than `idle_timeout` would
-                        // be treated as expired and its healthy driver aborted.
-                        self.last_used.store(now_nanos(), Ordering::Release);
-                    }
                     // Notify parked Busy-waiters whenever a stream slot frees
                     // (count crossed below the concurrency gate), not only when
                     // the connection fully idles (old == 1). Under sustained
@@ -168,7 +170,7 @@ impl Drop for PooledSendRequest {
                     if old == self.capacity || old == 1 {
                         self.stream_completed.notify_waiters();
                     }
-                    break;
+                    return old == 1;
                 }
                 Err(actual) => {
                     // Another thread changed the count — retry with the
@@ -177,6 +179,23 @@ impl Drop for PooledSendRequest {
                 }
             }
         }
+    }
+}
+
+impl Drop for StreamReservation {
+    fn drop(&mut self) {
+        if let Some(retirement) = &self.retire_on_idle {
+            if let Some(pool) = retirement.pool.upgrade() {
+                // Checkout uses this same lock. Publish zero and retire the
+                // exact entry before a checkout can reserve it again.
+                let mut pool = recover_lock(&pool);
+                if self.release() {
+                    pool.retire_connection(&retirement.key, &self.active_streams);
+                }
+                return;
+            }
+        }
+        self.release();
     }
 }
 
@@ -202,9 +221,9 @@ struct PooledEntry {
     /// Shared `last_used` timestamp (nanos since epoch in `AtomicU64`),
     /// refreshed when `active_streams` returns to 0; read by idle eviction.
     last_used: Arc<AtomicU64>,
-    connection_task: Option<tokio::task::JoinHandle<()>>,
-    /// Active borrower count (PooledSendRequest clones + response streams);
-    /// at 0 the connection is truly idle.
+    /// Dropping the entry tells the driver to stop keep-alive and drain.
+    retirement: Option<oneshot::Sender<()>>,
+    /// Active pool borrowers, including unfinished response bodies.
     active_streams: Arc<AtomicUsize>,
     /// Notifies waiters when the connection becomes idle.
     stream_completed: Arc<tokio::sync::Notify>,
@@ -216,41 +235,6 @@ impl PooledEntry {
     fn last_used_instant(&self) -> Instant {
         instant_from_nanos(self.last_used.load(Ordering::Acquire))
     }
-
-    /// Detach a driver whose connection still has active streams, aborting it
-    /// once the connection returns to idle.
-    ///
-    /// The primp-h2 fork's driver does NOT exit on idle without a server
-    /// GOAWAY, so a detached driver would otherwise keep its task and socket
-    /// alive (keep-alive pings prevent idle exit). A watcher task aborts the
-    /// driver as soon as `active_streams` hits 0.
-    fn detach_driver_until_idle(&mut self) {
-        let Some(handle) = self.connection_task.take() else {
-            return;
-        };
-        if self.active_streams.load(Ordering::Acquire) == 0 {
-            handle.abort();
-            return;
-        }
-        let active_streams = Arc::clone(&self.active_streams);
-        let stream_completed = Arc::clone(&self.stream_completed);
-        tokio::spawn(async move {
-            loop {
-                // Register before checking so a completion-notify racing in
-                // between cannot be missed (same pattern as the busy-wait in
-                // get_or_connect). The drop paths (PooledSendRequest /
-                // H2ResponseBody) only call notify_waiters() when the count
-                // transitions 1 -> 0, so once woken — or seeing 0 ourselves —
-                // the connection is truly idle and aborting is safe.
-                let notified = stream_completed.notified();
-                if active_streams.load(Ordering::Acquire) == 0 {
-                    handle.abort();
-                    return;
-                }
-                notified.await;
-            }
-        });
-    }
 }
 
 /// Monotonically increasing counter for unique sentinel IDs.
@@ -261,7 +245,6 @@ static SENTINEL_ID: AtomicU64 = AtomicU64::new(1);
 /// completion or failure), then re-check the pool.
 struct InProgress {
     tx: watch::Sender<()>,
-    created: Instant,
     /// Unique ID so InProgressGuard only removes the sentinel it inserted.
     id: u64,
 }
@@ -304,6 +287,7 @@ struct PoolInner {
     connections: HashMap<String, PooledEntry>,
     in_progress: HashMap<String, InProgress>,
     idle_timeout: Option<Duration>,
+    retire_on_idle: Option<Weak<Mutex<PoolInner>>>,
     max_connections: usize,
     /// Concurrency gate: when `active_streams` reaches this on a pooled
     /// connection, [`try_reuse`] reports `Busy`. The real h2 stream limit is
@@ -321,9 +305,34 @@ impl PoolInner {
             connections: HashMap::new(),
             in_progress: HashMap::new(),
             idle_timeout,
+            retire_on_idle: None,
             max_connections,
             max_concurrent_streams: max_concurrent_streams.max(1),
         }
+    }
+
+    fn idle_retirement(&self, key: &str) -> Option<Arc<IdleRetirement>> {
+        self.retire_on_idle.as_ref().map(|pool| {
+            Arc::new(IdleRetirement {
+                pool: pool.clone(),
+                key: key.to_owned(),
+            })
+        })
+    }
+
+    fn retire_connection(&mut self, key: &str, identity: &Arc<AtomicUsize>) -> bool {
+        if !self
+            .connections
+            .get(key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.active_streams, identity))
+        {
+            return false;
+        }
+        if let Some(entry) = self.connections.remove(key) {
+            entry.stream_completed.notify_waiters();
+            return true;
+        }
+        false
     }
 
     /// Check for a reusable connection. Returns `None` (removing stale
@@ -349,9 +358,8 @@ impl PoolInner {
         };
 
         if expired {
-            if let Some(mut entry) = self.connections.remove(key) {
+            if let Some(entry) = self.connections.remove(key) {
                 entry.stream_completed.notify_waiters();
-                entry.detach_driver_until_idle();
             }
             return ReuseResult::None;
         }
@@ -361,11 +369,8 @@ impl PoolInner {
             None => return ReuseResult::None,
         };
 
-        // Gate on active_streams: allow up to `max_concurrent_streams` concurrent
-        // borrowers on a single connection so HTTP/2 multiplexing is actually
-        // used. Each in-flight request holds active_streams == 2 (one checkout
-        // slot from try_reuse + one streaming-body guard from H2ResponseBody),
-        // so the effective concurrency cap is max_concurrent_streams / 2.
+        // Each in-flight request holds one slot, transferred to its response
+        // body until completion.
         // The per-request `poll_ready` (in `PoolClient::send_request`) is the
         // authoritative check for the server's real `max_concurrent_streams`,
         // so this gate only bounds how many callers share ONE connection per
@@ -402,10 +407,13 @@ impl PoolInner {
             PooledSendRequest {
                 send_request: tx,
                 pool_key: key.to_string(),
-                active_streams,
-                stream_completed,
-                last_used,
-                capacity: self.max_concurrent_streams,
+                reservation: StreamReservation {
+                    active_streams,
+                    stream_completed,
+                    last_used,
+                    capacity: self.max_concurrent_streams,
+                    retire_on_idle: self.idle_retirement(key),
+                },
             },
             tls_info,
         )
@@ -428,40 +436,32 @@ impl PoolInner {
                 .min_by_key(|(_, e)| e.last_used_instant())
                 .map(|(k, _)| k.clone())
             {
-                if let Some(mut entry) = self.connections.remove(&oldest_key) {
+                if let Some(entry) = self.connections.remove(&oldest_key) {
                     // Signal waiters before removing so they can retry.
                     entry.stream_completed.notify_waiters();
-                    if let Some(handle) = entry.connection_task.take() {
-                        handle.abort();
-                    }
                     warn!("h2 pool: evicting idle connection for {:?}", oldest_key);
                 }
             } else {
-                // All connections are busy. Remove the oldest one anyway —
-                // don't abort its driver so active streams can finish.
+                // All connections are busy. Retire the oldest and let it drain.
                 if let Some(oldest_key) = self
                     .connections
                     .iter()
                     .min_by_key(|(_, e)| e.last_used_instant())
                     .map(|(k, _)| k.clone())
                 {
-                    if let Some(mut entry) = self.connections.remove(&oldest_key) {
+                    if let Some(entry) = self.connections.remove(&oldest_key) {
                         // Signal waiters before removing so they can retry.
                         entry.stream_completed.notify_waiters();
-                        // Don't abort the driver while active streams are in
-                        // flight — abort it as soon as they drain.
-                        entry.detach_driver_until_idle();
                         warn!("h2 pool: evicting busy connection for {:?}", oldest_key);
                     }
                 }
             }
         }
         // If the key already exists (race between two connect attempts),
-        // abort the old entry's driver task before overwriting.
-        if let Some(mut old) = self.connections.remove(&key) {
+        // retire the old entry before overwriting.
+        if let Some(old) = self.connections.remove(&key) {
             // Signal waiters before removing so they can retry.
             old.stream_completed.notify_waiters();
-            old.detach_driver_until_idle();
         }
         self.connections.insert(
             key,
@@ -469,14 +469,14 @@ impl PoolInner {
                 send_request: tx,
                 tls_info,
                 last_used: Arc::new(AtomicU64::new(now_nanos())),
-                connection_task: None,
+                retirement: None,
                 active_streams: Arc::new(AtomicUsize::new(0)),
                 stream_completed: Arc::new(tokio::sync::Notify::new()),
             },
         );
     }
 
-    /// Remove expired connections and stale in-progress sentinels.
+    /// Remove expired idle connections. In-flight dials are owned by their guards.
     fn clear_expired(&mut self) {
         // Remove expired connections if idle_timeout is configured.
         if let Some(idle_timeout) = self.idle_timeout {
@@ -499,31 +499,13 @@ impl PoolInner {
                 .map(|(k, _)| k.clone())
                 .collect();
             for key in expired_keys {
-                if let Some(mut entry) = self.connections.remove(&key) {
+                if let Some(entry) = self.connections.remove(&key) {
                     // Signal waiters before removing so they can retry.
                     entry.stream_completed.notify_waiters();
-                    // Expired but busy — abort the driver as soon as the last
-                    // stream drains so its task and socket cannot leak.
-                    entry.detach_driver_until_idle();
                     warn!("h2 pool: evicting expired connection for {:?}", key);
                 }
             }
         }
-        // Clean up stale sentinels from panicked connecting tasks.
-        // Threshold: 2x idle timeout (or 60s), capped at 1 hour.
-        const MAX_STALE_THRESHOLD: Duration = Duration::from_secs(3600);
-        let stale_threshold = self
-            .idle_timeout
-            .map(|t| t.saturating_mul(2).min(MAX_STALE_THRESHOLD))
-            .unwrap_or(Duration::from_secs(60));
-        self.in_progress.retain(|key, entry| {
-            if entry.created.elapsed() > stale_threshold {
-                warn!("h2 pool: removing stale in-progress sentinel for {:?}", key);
-                false
-            } else {
-                true
-            }
-        });
     }
 }
 
@@ -542,69 +524,75 @@ const BUSY_WAIT_JITTER_MS: u64 = 3;
 /// H2 connection pool with a `std::sync::Mutex` (no async lock held during I/O).
 pub(crate) struct Pool {
     inner: Arc<Mutex<PoolInner>>,
-    cleanup_handle: Option<tokio::task::JoinHandle<()>>,
+    cleanup_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// True only for the pool created by `Pool::new` (stored in the client);
-    /// false for every transient clone. The owner tears down driver tasks on
-    /// drop; clones must not. Ownership is explicit because `cleanup_handle`
-    /// is unreliable: built outside a Tokio runtime (the Python bindings path
-    /// builds inside `py.detach`), `spawn_idle_cleanup` early-returns and the
-    /// owner's `cleanup_handle` stays `None`, so using it as the owner signal
-    /// would leak every driver task and socket.
+    /// false for every transient clone. The owner retires entries on
+    /// drop; clones must not. The cleanup task may not have started yet.
     is_owner: bool,
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        // Only the owner Pool tears down the connection drivers. All clones
-        // share the same `Arc<Mutex<PoolInner>>` but are not owners, and
-        // dropping them must NOT abort in-flight driver tasks — otherwise a
-        // transient `self.clone()` returned from `get_or_connect` would, on its
-        // own drop, tear down connections still in active use by the owner.
-        //
-        // Ownership is `is_owner`, not `cleanup_handle.is_some()`: a pool
-        // built outside a Tokio runtime (Python bindings build path) never
-        // spawns the idle-cleanup task, so its `cleanup_handle` is `None` even
-        // for the owner — using it as the owner signal would leak every driver
-        // task (and its socket) until process exit.
-        if let Some(handle) = self.cleanup_handle.take() {
-            handle.abort();
-        }
+        // Only the owner retires shared pool entries and stops idle cleanup.
         if self.is_owner {
-            // Abort drivers; if body still streams (`active_streams>0`), detach
-            // and let watcher abort when idle — else `broken pipe` DecodeError.
-            let mut inner = crate::util::recover_lock(&self.inner);
-            for entry in inner.connections.values_mut() {
-                if entry.active_streams.load(Ordering::Acquire) == 0 {
-                    if let Some(handle) = &entry.connection_task {
-                        handle.abort();
-                    }
-                } else if tokio::runtime::Handle::try_current().is_ok() {
-                    entry.detach_driver_until_idle();
-                } else {
-                    // No runtime — `spawn` would panic; leak so body can finish.
-                    let handle = entry.connection_task.take();
-                    let pool_clone = Arc::clone(&self.inner);
-                    std::mem::forget(handle);
-                    std::mem::forget(pool_clone);
-                }
+            if let Some(handle) = recover_lock(&self.cleanup_handle).take() {
+                handle.abort();
             }
+            let mut inner = crate::util::recover_lock(&self.inner);
+            inner.connections.clear();
         }
     }
 }
 
 impl Pool {
+    pub(crate) fn empty_like(&self) -> Self {
+        let inner = recover_lock(&self.inner);
+        Self::new(
+            inner.idle_timeout,
+            inner.max_connections,
+            inner.max_concurrent_streams,
+        )
+    }
+
+    pub(crate) fn retire_proxy_route(&self, key_suffix: &str) {
+        recover_lock(&self.inner).connections.retain(|key, entry| {
+            if !key.ends_with(key_suffix) {
+                return true;
+            }
+            entry.stream_completed.notify_waiters();
+            false
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&self) {
+        let mut guard = recover_lock(&self.inner);
+        for entry in guard.connections.values() {
+            entry.stream_completed.notify_waiters();
+        }
+        guard.connections.clear();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        recover_lock(&self.inner).connections.len()
+    }
+
     pub(crate) fn new(
         idle_timeout: Option<Duration>,
         max_connections: usize,
         max_concurrent_streams: usize,
     ) -> Self {
         Pool {
-            inner: Arc::new(Mutex::new(PoolInner::new(
-                idle_timeout,
-                max_connections.max(1),
-                max_concurrent_streams,
-            ))),
-            cleanup_handle: None,
+            inner: Arc::new_cyclic(|inner| {
+                let mut pool =
+                    PoolInner::new(idle_timeout, max_connections.max(1), max_concurrent_streams);
+                if idle_timeout == Some(Duration::ZERO) {
+                    pool.retire_on_idle = Some(inner.clone());
+                }
+                Mutex::new(pool)
+            }),
+            cleanup_handle: Arc::new(Mutex::new(None)),
             is_owner: true,
         }
     }
@@ -619,8 +607,10 @@ impl Pool {
         &self,
         connector: &H2Connector,
         uri: &Uri,
+        key: String,
+        proxy: Option<&crate::proxy::Intercepted>,
     ) -> Result<ConnectOutcome, crate::error::BoxError> {
-        let key = pool_key(uri);
+        self.spawn_idle_cleanup();
 
         let mut retries = 0;
         let mut loop_iterations = 0;
@@ -634,13 +624,7 @@ impl Pool {
 
             match try_result {
                 ReuseResult::Reused(pooled, tls_info) => {
-                    // Capacity check is done in PoolClient::send_request on
-                    // the SAME SendRequest handle that will call
-                    // send_request(). poll_ready must not be called here on a
-                    // clone, because it reserves a stream slot on that
-                    // specific clone — a different clone used later would
-                    // not have the slot and send_request() could fail with
-                    // InactiveStreamId.
+                    // PoolClient checks readiness on the handle it sends with.
                     return Ok(ConnectOutcome::H2(GetOrConnectResult { pooled, tls_info }));
                 }
                 ReuseResult::Busy => {
@@ -713,17 +697,13 @@ impl Pool {
                     let mut guard = recover_lock(&self.inner);
                     if let Some(entry) = guard.in_progress.get(&key) {
                         (Some(entry.tx.subscribe()), 0)
+                    } else if guard.connections.contains_key(&key) {
+                        // A dial finished after our pool lookup. Reuse its result.
+                        continue;
                     } else {
                         let (tx, _rx) = watch::channel(());
                         let id = SENTINEL_ID.fetch_add(1, Ordering::Relaxed);
-                        guard.in_progress.insert(
-                            key.clone(),
-                            InProgress {
-                                tx,
-                                created: Instant::now(),
-                                id,
-                            },
-                        );
+                        guard.in_progress.insert(key.clone(), InProgress { tx, id });
                         (None, id)
                     }
                 };
@@ -748,7 +728,7 @@ impl Pool {
             if retries > MAX_CONNECT_RETRIES {
                 return Err("h2 pool: max connect retries exceeded".into());
             }
-            let connect_result = connector.connect(uri).await;
+            let connect_result = connector.connect(uri, proxy).await;
 
             {
                 let mut guard = recover_lock(&self.inner);
@@ -810,13 +790,8 @@ impl Pool {
                         let last_used = Arc::clone(&entry.last_used);
                         active_streams.fetch_add(1, Ordering::AcqRel);
 
-                        // Spawn the driver and register its handle with the entry
-                        // *under this same lock hold*, so there is no window in
-                        // which the entry exists but has no live driver task —
-                        // previously the handle was registered only after the
-                        // lock was released, allowing an eviction (idle-timeout /
-                        // capacity) to abort the live connection's driver.
-                        let handle = spawn_h2_driver(
+                        // Register retirement before another caller can evict the entry.
+                        entry.retirement = Some(spawn_h2_driver(
                             self.clone(),
                             key.clone(),
                             Arc::clone(&active_streams),
@@ -825,26 +800,24 @@ impl Pool {
                                 ping_pong: h2_result.ping_pong,
                                 keep_alive: h2_result.keep_alive,
                             },
-                        );
-                        entry.connection_task = Some(handle);
+                        ));
 
                         return Ok(ConnectOutcome::H2(GetOrConnectResult {
                             pooled: PooledSendRequest {
                                 send_request: tx,
+                                reservation: StreamReservation {
+                                    active_streams,
+                                    stream_completed,
+                                    last_used,
+                                    capacity: guard.max_concurrent_streams,
+                                    retire_on_idle: guard.idle_retirement(&key),
+                                },
                                 pool_key: key,
-                                active_streams,
-                                stream_completed,
-                                last_used,
-                                capacity: guard.max_concurrent_streams,
                             },
                             tls_info: h2_result.tls_info,
                         }));
                     }
-                    Ok(H2ConnectOutcome::Http1 {
-                        key,
-                        stream,
-                        tls_info,
-                    }) => {
+                    Ok(H2ConnectOutcome::Http1 { stream, tls_info }) => {
                         // The HTTP/1.1 stream is used directly by the caller
                         // (see NegotiatingConnection); it is not pooled here.
                         // Remove the in-progress sentinel and return.
@@ -866,7 +839,7 @@ impl Pool {
         }
     }
 
-    /// Remove a connection entry and abort its driver task. Returns `true` if
+    /// Remove a connection entry and let its driver drain. Returns `true` if
     /// an entry was removed.
     ///
     /// Only removes the entry if its `active_streams` Arc matches `identity`,
@@ -875,64 +848,33 @@ impl Pool {
     /// so a server-initiated close does not leave a dead entry until idle
     /// timeout. Safe when no entry exists.
     pub(crate) fn remove_dead_connection(&self, key: &str, identity: &Arc<AtomicUsize>) -> bool {
-        let mut guard = recover_lock(&self.inner);
-        if let Some(entry) = guard.connections.get_mut(key) {
-            // Only remove if this is still the same connection (same Arc
-            // pointer). A newer connection inserted for the same key will
-            // have a different Arc, so we skip removal.
-            if !Arc::ptr_eq(&entry.active_streams, identity) {
-                return false;
-            }
-        }
-        if let Some(mut entry) = guard.connections.remove(key) {
-            // Signal waiters before removing so they can retry. Matches the
-            // pattern in clear_expired / insert eviction. Without this, a
-            // waiter in the Busy branch of get_or_connect stays parked in notified.await until
-            // the in-flight request (if any) finishes and its Drop fires
-            // notify_waiters() — or never, if the request is stuck on a dead
-            // connection that will never deliver more data.
-            entry.stream_completed.notify_waiters();
-            if let Some(handle) = entry.connection_task.take() {
-                handle.abort();
-            }
-            true
-        } else {
-            false
-        }
+        recover_lock(&self.inner).retire_connection(key, identity)
     }
 
-    /// Spawn a background task that periodically evicts expired connections.
-    /// Only spawns inside a Tokio runtime; otherwise cleanup is lazy on
-    /// checkout. The `JoinHandle` is stored in `Pool` and aborted on `Drop`.
-    pub(crate) fn spawn_idle_cleanup(&mut self) {
-        // Determine the cleanup interval:
-        // - If idle_timeout is set, use it (cleans expired connections + stale sentinels).
-        // - If idle_timeout is None, use a fixed 60s interval to clean stale sentinels
-        //   that may accumulate from panicked connecting tasks.
-        let timeout = {
-            let guard = recover_lock(&self.inner);
-            match guard.idle_timeout {
-                Some(t) if !t.is_zero() => t,
-                _ => Duration::from_secs(60),
-            }
+    /// Start one shared cleanup task on first use of the pool.
+    fn spawn_idle_cleanup(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
         };
-        // Only spawn if we're inside a Tokio runtime.
-        if tokio::runtime::Handle::try_current().is_err() {
+        let mut handle = recover_lock(&self.cleanup_handle);
+        if handle.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
+        let Some(timeout) = recover_lock(&self.inner)
+            .idle_timeout
+            .filter(|timeout| !timeout.is_zero())
+        else {
+            return;
+        };
+        let interval = (timeout / 2).max(Duration::from_millis(1));
         let pool = self.inner.clone();
-        let handle = tokio::spawn(async move {
+        *handle = Some(runtime.spawn(async move {
             loop {
-                tokio::time::sleep(timeout).await;
+                tokio::time::sleep(interval).await;
                 let mut guard = recover_lock(&pool);
                 guard.clear_expired();
             }
-        });
-        // Abort any previous cleanup task.
-        if let Some(old) = self.cleanup_handle.take() {
-            old.abort();
-        }
-        self.cleanup_handle = Some(handle);
+        }));
     }
 }
 
@@ -940,7 +882,7 @@ impl Clone for Pool {
     fn clone(&self) -> Self {
         Pool {
             inner: self.inner.clone(),
-            cleanup_handle: None,
+            cleanup_handle: self.cleanup_handle.clone(),
             is_owner: false,
         }
     }
@@ -954,21 +896,7 @@ impl PoolClient {
         req: Request<crate::async_impl::body::Body>,
         pool: &Pool,
     ) -> Result<Response<H2ResponseBody>, crate::Error> {
-        // RFC 9113 §8.7: a server may REFUSE_STREAM a newly opened stream and
-        // expect the client to retry it (typically because the server's
-        // MAX_CONCURRENT_STREAMS was exhausted, or the client opened streams
-        // before learning the server's limit). We retry such resets on the
-        // SAME connection by re-acquiring a stream slot and re-sending. This
-        // is bounded so we cannot loop forever on a persistently refusing
-        // server. The request body is replayed from a clone when available.
-        const MAX_REFUSED_RETRIES: usize = 32;
-
-        let (parts, mut body) = req.into_parts();
-        // Immutable source used to replay a replayable body. It is never
-        // streamed itself; each retry clones a *fresh* copy so a body is never
-        // sent empty after a previous (refused) attempt already drained a
-        // clone. For streaming (non-replayable) bodies this is `None`.
-        let body_source = body.try_clone();
+        let (parts, body) = req.into_parts();
         // Bodyless requests (GET, HEAD, DELETE without body) must close the
         // stream on HEADERS (END_STREAM) instead of sending a trailing empty
         // DATA frame. primp-h2 0.4.19 counts empty DATA toward a lifetime
@@ -977,224 +905,148 @@ impl PoolClient {
         // BrokenPipe (see h2_pool_saturation).
         let is_empty_body = http_body::Body::is_end_stream(&body);
 
-        // Clone send_request: send_request() takes self by value, and a
-        // partial move of PooledSendRequest would skip its Drop impl.
+        // Clone send_request so the reservation stays held through the send.
         let mut tx = pooled.send_request.clone();
 
-        for attempt in 0..=MAX_REFUSED_RETRIES {
-            // Check capacity on the SAME handle that will call send_request().
-            // poll_ready reserves a stream slot on this specific clone — calling
-            // it on a different clone would not help this one. h2's poll_ready
-            // properly tracks max_concurrent_streams and registers the waker to
-            // be notified when streams complete.
-            if let Err(e) = std::future::poll_fn(|cx| tx.poll_ready(cx)).await {
-                // The connection is likely dead (GOAWAY, FIN, or transport error).
-                // Proactively remove it from the pool so the next request does not
-                // reuse it and fail again. This closes the TOCTOU window where
-                // other tasks could get a Reused handle for the dead connection
-                // before the driver task exits and calls remove_dead_connection.
-                pool.remove_dead_connection(&pooled.pool_key, &pooled.active_streams);
+        // Check for a connection error or a pending stream on this handle.
+        // Readiness on a fresh clone does not reserve stream capacity.
+        if let Err(e) = std::future::poll_fn(|cx| tx.poll_ready(cx)).await {
+            // The connection is likely dead (GOAWAY, FIN, or transport error).
+            // Proactively remove it from the pool so the next request does not
+            // reuse it and fail again. This closes the TOCTOU window where
+            // other tasks could get a Reused handle for the dead connection
+            // before the driver task exits and calls remove_dead_connection.
+            pool.remove_dead_connection(&pooled.pool_key, &pooled.reservation.active_streams);
+            return Err(error::request(e));
+        }
+
+        let (response_fut, send_stream) = match tx
+            .send_request(Request::from_parts(parts, ()), is_empty_body)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                // send_request failed after poll_ready succeeded — the
+                // connection died in the interim. Remove it so the next
+                // request does not reuse a dead entry before the driver
+                // task observes the close and cleans up.
+                pool.remove_dead_connection(&pooled.pool_key, &pooled.reservation.active_streams);
                 return Err(error::request(e));
             }
+        };
 
-            let (response_fut, send_stream) =
-                match tx.send_request(Request::from_parts(parts.clone(), ()), is_empty_body) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        // send_request failed after poll_ready succeeded — the
-                        // connection died in the interim. Remove it so the next
-                        // request does not reuse a dead entry before the driver
-                        // task observes the close and cleans up.
-                        pool.remove_dead_connection(&pooled.pool_key, &pooled.active_streams);
-                        return Err(error::request(e));
-                    }
-                };
-
-            // Stream the request body frame by frame instead of buffering.
-            // Bodyless requests already closed the stream on HEADERS above;
-            // skip streaming and the trailing empty DATA frame entirely.
+        // Stream the request body frame by frame instead of buffering.
+        // Bodyless requests already closed the stream on HEADERS above;
+        // skip streaming and the trailing empty DATA frame entirely.
+        'upload: {
             if is_empty_body {
-                drop(send_stream);
-                if attempt == 0 {
-                    let _ = std::mem::take(&mut body);
-                }
-            } else {
-                let mut send_stream = Some(send_stream);
-                // On attempt 0 we stream the original `body`. On every retry we
-                // stream a *fresh* clone of `body_source` so a replayable body is
-                // never sent empty after a previous refusal already drained a
-                // clone (C1 / RFC 9113 §8.7).
-                let mut streaming_body: crate::async_impl::body::Body = if attempt == 0 {
-                    std::mem::take(&mut body)
-                } else {
-                    match body_source.as_ref().and_then(|b| b.try_clone()) {
-                        Some(b) => b,
-                        // Defensive: retries are gated on `body_source.is_some()`
-                        // below, and a Reusable body's `try_clone()` cannot fail
-                        // (body.rs), so this arm is unreachable in practice. Fail
-                        // cleanly with a truthful error rather than falling
-                        // through to the misleading "maximum retries" tail.
-                        None => {
-                            return Err(error::request(
-                                "h2 stream refused: request body cannot be replayed for retry",
-                            ));
-                        }
-                    }
-                };
-                while let Some(frame) = streaming_body.frame().await {
-                    let frame = frame.map_err(error::request)?;
-                    match frame.into_data() {
-                        Ok(data) => {
-                            if !data.is_empty() {
-                                match send_stream.as_mut() {
-                                    Some(stream) => {
-                                        // Gate large chunks on flow-control window to
-                                        // bound memory; small bodies use direct send.
-                                        if data.len() <= 1024 {
-                                            stream
-                                                .send_data(data, false)
-                                                .map_err(error::request)?;
-                                        } else {
-                                            let mut remaining = data;
-                                            while !remaining.is_empty() {
-                                                let len = remaining.len();
-                                                stream.reserve_capacity(len);
-                                                let capacity = std::future::poll_fn(|cx| {
-                                                    stream.poll_capacity(cx)
-                                                })
-                                                .await;
-                                                let capacity = match capacity {
-                                                    Some(Ok(c)) => c,
-                                                    Some(Err(e)) => {
-                                                        return Err(error::request(e));
-                                                    }
-                                                    None => {
-                                                        return Err(error::request(
-                                                        "h2 stream closed while waiting for capacity",
-                                                    ));
-                                                    }
-                                                };
-                                                if capacity == 0 {
-                                                    tokio::task::yield_now().await;
-                                                    continue;
+                break 'upload;
+            }
+            let mut body = body;
+            let mut send_stream = Some(send_stream);
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(error::request)?;
+                match frame.into_data() {
+                    Ok(data) => {
+                        if !data.is_empty() {
+                            match send_stream.as_mut() {
+                                Some(stream) => {
+                                    // Gate large chunks on flow-control window to
+                                    // bound memory; small bodies use direct send.
+                                    if data.len() <= 1024 {
+                                        stream.send_data(data, false).map_err(error::request)?;
+                                    } else {
+                                        let mut remaining = data;
+                                        while !remaining.is_empty() {
+                                            let len = remaining.len();
+                                            stream.reserve_capacity(len);
+                                            let capacity =
+                                                std::future::poll_fn(|cx| stream.poll_capacity(cx))
+                                                    .await;
+                                            let capacity = match capacity {
+                                                Some(Ok(c)) => c,
+                                                Some(Err(e)) => {
+                                                    return Err(error::request(e));
                                                 }
-                                                let to_send =
-                                                    std::cmp::min(capacity, remaining.len());
-                                                let chunk = remaining.split_to(to_send);
-                                                stream
-                                                    .send_data(chunk, false)
-                                                    .map_err(error::request)?;
+                                                // The response future preserves the peer's reset reason.
+                                                None => break 'upload,
+                                            };
+                                            if capacity == 0 {
+                                                tokio::task::yield_now().await;
+                                                continue;
                                             }
+                                            let to_send = std::cmp::min(capacity, remaining.len());
+                                            let chunk = remaining.split_to(to_send);
+                                            stream
+                                                .send_data(chunk, false)
+                                                .map_err(error::request)?;
                                         }
                                     }
-                                    None => {
-                                        // Data after trailers — protocol violation.
-                                        return Err(error::request("data frame after trailers"));
-                                    }
+                                }
+                                None => {
+                                    // Data after trailers — protocol violation.
+                                    return Err(error::request("data frame after trailers"));
                                 }
                             }
                         }
-                        Err(frame) => {
-                            if let Ok(trailers) = frame.into_trailers() {
-                                if let Some(mut stream) = send_stream.take() {
-                                    stream.send_trailers(trailers).map_err(error::request)?;
-                                }
+                    }
+                    Err(frame) => {
+                        if let Ok(trailers) = frame.into_trailers() {
+                            if let Some(mut stream) = send_stream.take() {
+                                stream.send_trailers(trailers).map_err(error::request)?;
                             }
-                            // Frame is not data — must be trailers. If into_trailers()
-                            // also fails, skip the unknown frame type.
                         }
+                        // Frame is not data — must be trailers. If into_trailers()
+                        // also fails, skip the unknown frame type.
                     }
                 }
-                // Signal end of request body.
-                if let Some(mut stream) = send_stream.take() {
-                    stream
-                        .send_data(Bytes::new(), true)
-                        .map_err(error::request)?;
-                }
-            } // end non-empty body streaming
-
-            match response_fut.await {
-                Ok(response) => {
-                    let (parts, recv_stream) = response.into_parts();
-                    let content_length = parts
-                        .headers
-                        .get(http::header::CONTENT_LENGTH)
-                        .and_then(|v: &http::HeaderValue| v.to_str().ok())
-                        .and_then(|s: &str| s.parse::<u64>().ok());
-                    // Clone active_streams into H2ResponseBody. new() increments the
-                    // count so the connection stays marked as busy during streaming.
-                    let active = Some(Arc::clone(&pooled.active_streams));
-                    let stream_completed = Some(Arc::clone(&pooled.stream_completed));
-                    let last_used = Some(Arc::clone(&pooled.last_used));
-                    return Ok(Response::from_parts(
-                        parts,
-                        H2ResponseBody::new(
-                            recv_stream,
-                            content_length,
-                            active,
-                            stream_completed,
-                            last_used,
-                            Some(pooled.capacity),
-                        ),
-                    ));
-                }
-                Err(e) => {
-                    let is_refused = e.is_reset()
-                        && e.is_remote()
-                        && e.reason() == Some(h2::Reason::REFUSED_STREAM);
-                    if is_refused && attempt < MAX_REFUSED_RETRIES && body_source.is_some() {
-                        // Retry on the same connection: re-acquire a stream
-                        // slot and re-send. Loop continues. We only retry when
-                        // the body is replayable — a non-replayable (streaming)
-                        // body cannot be re-sent, so retrying would waste a
-                        // second stream and return a misleading error instead
-                        // of the original REFUSED_STREAM.
-                        continue;
-                    }
-                    // A connection-level failure (GOAWAY, transport/IO error,
-                    // or the connection going away) means this pooled entry is
-                    // dead. Remove it so subsequent requests do not reuse it
-                    // before the driver task observes the close. A per-stream
-                    // RST from the peer (e.reason() set, e.is_reset()) leaves
-                    // the connection usable, so those are left in the pool.
-                    if !e.is_reset() {
-                        pool.remove_dead_connection(&pooled.pool_key, &pooled.active_streams);
-                    }
-                    return Err(error::request(e));
-                }
+            }
+            // Signal end of request body.
+            if let Some(mut stream) = send_stream.take() {
+                stream
+                    .send_data(Bytes::new(), true)
+                    .map_err(error::request)?;
             }
         }
 
-        // Unreachable in practice: every iteration of the loop above either
-        // returns or (for a replayable body) retries via `continue`, and the
-        // retry gate stops at `attempt < MAX_REFUSED_RETRIES` — the final
-        // iteration's REFUSED_STREAM falls through to `return Err(e)` above.
-        // The `break` that used to reach this tail (non-replayable body on a
-        // retry) was removed as dead code: retries are gated on
-        // `body_source.is_some()`, and a Reusable body's `try_clone()` cannot
-        // fail. Kept only as the type-checker tail for the loop.
-        Err(error::request("h2 stream refused after maximum retries"))
+        match response_fut.await {
+            Ok(response) => {
+                let (parts, recv_stream) = response.into_parts();
+                let content_length = parts
+                    .headers
+                    .get(http::header::CONTENT_LENGTH)
+                    .and_then(|v: &http::HeaderValue| v.to_str().ok())
+                    .and_then(|s: &str| s.parse::<u64>().ok());
+                Ok(Response::from_parts(
+                    parts,
+                    H2ResponseBody::new(recv_stream, content_length, pooled.reservation),
+                ))
+            }
+            Err(e) => {
+                // A connection-level failure (GOAWAY, transport/IO error,
+                // or the connection going away) means this pooled entry is
+                // dead. Remove it so subsequent requests do not reuse it
+                // before the driver task observes the close. A per-stream
+                // RST from the peer (e.reason() set, e.is_reset()) leaves
+                // the connection usable, so those are left in the pool.
+                if !e.is_reset() {
+                    pool.remove_dead_connection(
+                        &pooled.pool_key,
+                        &pooled.reservation.active_streams,
+                    );
+                }
+                Err(error::request(e))
+            }
+        }
     }
 }
 
 pub(crate) struct H2ResponseBody {
-    stream: h2::RecvStream,
+    stream: Option<h2::RecvStream>,
     trailers: Option<http::HeaderMap>,
     content_length: Option<u64>,
     consumed: u64,
     saw_end_of_data: bool,
-    /// Prevents connection eviction while the response body is being streamed.
-    /// Incremented in [`new`] and decremented in [`Drop`].
-    active_streams: Option<Arc<AtomicUsize>>,
-    /// Notifies waiters when the connection becomes idle.
-    stream_completed: Option<Arc<tokio::sync::Notify>>,
-    /// Shared handle to the pool entry's `last_used` timestamp, refreshed when
-    /// this body is dropped and `active_streams` returns to 0 (see [`Drop`]).
-    last_used: Option<Arc<AtomicU64>>,
-    /// The pool's stream-concurrency gate (`PoolInner::max_concurrent_streams`),
-    /// if this body belongs to a pooled connection. A slot is freed when
-    /// `active_streams` crosses below this value — used to notify Busy-waiters.
-    capacity: Option<usize>,
+    reservation: Option<StreamReservation>,
 }
 
 impl std::fmt::Debug for H2ResponseBody {
@@ -1206,50 +1058,11 @@ impl std::fmt::Debug for H2ResponseBody {
             .field(
                 "active_streams",
                 &self
-                    .active_streams
+                    .reservation
                     .as_ref()
-                    .map(|a| a.load(Ordering::Relaxed)),
+                    .map_or(0, |slot| slot.active_streams.load(Ordering::Relaxed)),
             )
             .finish()
-    }
-}
-
-impl Drop for H2ResponseBody {
-    fn drop(&mut self) {
-        if let Some(ref count) = self.active_streams {
-            let mut prev = count.load(Ordering::Acquire);
-            loop {
-                if prev == 0 {
-                    break;
-                }
-                match count.compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(old) => {
-                        if old == 1 {
-                            // Connection truly returned to idle — refresh
-                            // `last_used` so idle eviction measures time-since-idle,
-                            // not time-since-checkout (mirrors PooledSendRequest).
-                            if let Some(ref ts) = self.last_used {
-                                ts.store(now_nanos(), Ordering::Release);
-                            }
-                        }
-                        // Notify parked Busy-waiters whenever a stream slot frees
-                        // (count crossed below the concurrency gate), matching the
-                        // PooledSendRequest drop path — otherwise waiters would
-                        // only ever wake on full idle and starve under sustained
-                        // load, where the count never reaches 0.
-                        if old == self.capacity.unwrap_or(usize::MAX) || old == 1 {
-                            if let Some(ref notify) = self.stream_completed {
-                                notify.notify_waiters();
-                            }
-                        }
-                        break;
-                    }
-                    Err(actual) => {
-                        prev = actual;
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1257,27 +1070,16 @@ impl H2ResponseBody {
     fn new(
         stream: h2::RecvStream,
         content_length: Option<u64>,
-        active_streams: Option<Arc<AtomicUsize>>,
-        stream_completed: Option<Arc<tokio::sync::Notify>>,
-        last_used: Option<Arc<AtomicU64>>,
-        capacity: Option<usize>,
+        reservation: StreamReservation,
     ) -> Self {
-        // Increment active_streams so the connection stays busy during
-        // streaming. Paired with Drop: try_reuse +1, this +1, PooledSendRequest::drop
-        // -1, Drop -1 — reaches 0 only when the body is fully consumed.
-        if let Some(ref count) = active_streams {
-            count.fetch_add(1, Ordering::AcqRel);
-        }
+        let live = !stream.is_end_stream();
         H2ResponseBody {
-            stream,
+            stream: live.then_some(stream),
             trailers: None,
             content_length,
             consumed: 0,
             saw_end_of_data: false,
-            active_streams,
-            stream_completed,
-            last_used,
-            capacity,
+            reservation: live.then_some(reservation),
         }
     }
 }
@@ -1290,15 +1092,49 @@ impl http_body::Body for H2ResponseBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let frame = self.poll_next_frame(cx);
+        if matches!(&frame, Poll::Ready(None | Some(Err(_))))
+            || matches!(&frame, Poll::Ready(Some(Ok(_)))) && self.is_end_stream()
+        {
+            // A retained response must not keep a retired connection alive.
+            self.stream.take();
+            self.reservation.take();
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_none_or(h2::RecvStream::is_end_stream)
+            && self.trailers.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self.content_length {
+            Some(len) => SizeHint::with_exact(len.saturating_sub(self.consumed)),
+            None => SizeHint::default(),
+        }
+    }
+}
+
+impl H2ResponseBody {
+    fn poll_next_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, crate::Error>>> {
         // Drain any buffered trailers from a previous poll.
         if let Some(trailers) = self.trailers.take() {
             return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
         }
+        let Some(stream) = self.stream.as_mut() else {
+            return Poll::Ready(None);
+        };
 
         // After end-of-data, poll for trailers (which may arrive after the
         // final DATA frame).
         if self.saw_end_of_data {
-            return match self.stream.poll_trailers(cx) {
+            return match stream.poll_trailers(cx) {
                 Poll::Ready(Ok(Some(trailers))) => Poll::Ready(Some(Ok(Frame::trailers(trailers)))),
                 Poll::Ready(Ok(None)) => Poll::Ready(None),
                 Poll::Ready(Err(e)) => Poll::Ready(Some(Err(error::request(e)))),
@@ -1307,16 +1143,16 @@ impl http_body::Body for H2ResponseBody {
         }
 
         // Normal path: poll for the next data frame.
-        match self.stream.poll_data(cx) {
+        match stream.poll_data(cx) {
             Poll::Ready(Some(Ok(data))) => {
                 let len = data.len() as u64;
-                let is_end = self.stream.is_end_stream();
+                let is_end = stream.is_end_stream();
                 if is_end {
                     self.saw_end_of_data = true;
                     // Try to harvest trailers eagerly; if not yet available
                     // they will be picked up on the next poll via the
                     // saw_end_of_data path above.
-                    match self.stream.poll_trailers(cx) {
+                    match stream.poll_trailers(cx) {
                         Poll::Ready(Ok(Some(trailers))) => {
                             self.trailers = Some(trailers);
                         }
@@ -1355,7 +1191,7 @@ impl http_body::Body for H2ResponseBody {
                     // (Covers the rare case of a non-empty DATA frame with
                     // END_STREAM set: data is delivered now, trailers harvested
                     // on the next poll via the saw_end_of_data branch above.)
-                    if let Err(e) = self.stream.flow_control().release_capacity(data.len()) {
+                    if let Err(e) = stream.flow_control().release_capacity(data.len()) {
                         return Poll::Ready(Some(Err(error::request(e))));
                     }
                     self.consumed += len;
@@ -1366,7 +1202,7 @@ impl http_body::Body for H2ResponseBody {
             // Stream ended without an explicit empty DATA frame.
             Poll::Ready(None) => {
                 self.saw_end_of_data = true;
-                match self.stream.poll_trailers(cx) {
+                match stream.poll_trailers(cx) {
                     Poll::Ready(Ok(Some(trailers))) => {
                         Poll::Ready(Some(Ok(Frame::trailers(trailers))))
                     }
@@ -1376,20 +1212,6 @@ impl http_body::Body for H2ResponseBody {
                 }
             }
             Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.stream.is_end_stream() && self.trailers.is_none()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        match self.content_length {
-            Some(len) => {
-                let remaining = len.saturating_sub(self.consumed);
-                SizeHint::with_exact(remaining)
-            }
-            None => SizeHint::default(),
         }
     }
 }
@@ -1415,18 +1237,18 @@ pub(crate) async fn poll_ping(ping_fut: &mut Option<PingFuture>) -> Result<(), h
 
 /// Spawn the h2 connection driver task. It processes incoming frames and calls
 /// `pool.remove_dead_connection` when the connection dies, so the pool never
-/// serves stale entries. With keep-alive, it periodically PINGs and aborts the
+/// serves stale entries. With keep-alive, it periodically PINGs and closes the
 /// connection if no pong arrives in time.
 ///
-/// Returns the `JoinHandle` so the caller registers it with the pool entry
-/// under the same lock hold as `insert`, eliminating the TOCTOU window where
-/// an entry exists without a live driver.
+/// The returned sender ties keep-alive to the lifetime of the pool entry.
+/// The driver can outlive the entry to drain active streams and queued writes.
 fn spawn_h2_driver(
     pool: Pool,
     key: String,
     identity: Arc<AtomicUsize>,
     driver: H2Driver,
-) -> tokio::task::JoinHandle<()> {
+) -> oneshot::Sender<()> {
+    let (retirement, mut retired) = oneshot::channel();
     let keep_alive = driver.keep_alive;
     // Wrap the PingPong in an `Arc<Mutex>` so the keep-alive ping future can own
     // a shared handle and be driven as its own `select!` branch (independent of
@@ -1454,6 +1276,12 @@ fn spawn_h2_driver(
                 tokio::select! {
                     result = &mut conn => {
                         break result;
+                    }
+                    _ = &mut retired => {
+                        // The pool has dropped its sender. Let h2 close after
+                        // its streams and queued writes drain, without pings.
+                        drop(ping_fut);
+                        break conn.await;
                     }
                     _ = interval.tick() => {
                         // When while_idle is false, skip pings when the
@@ -1513,7 +1341,8 @@ fn spawn_h2_driver(
             }
         }
         pool.remove_dead_connection(&key, &identity);
-    })
+    });
+    retirement
 }
 
 #[cfg(test)]
@@ -1621,12 +1450,19 @@ mod tests {
             256,
             DEFAULT_H2_MAX_CONCURRENT_STREAMS,
         );
-        assert!(pool.cleanup_handle.is_none());
+        assert!(recover_lock(&pool.cleanup_handle).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_zero_idle_timeout_skips_cleanup() {
+        let pool = Pool::new(Some(Duration::ZERO), 256, DEFAULT_H2_MAX_CONCURRENT_STREAMS);
+        pool.spawn_idle_cleanup();
+        assert!(recover_lock(&pool.cleanup_handle).is_none());
     }
 
     #[tokio::test]
     async fn test_pool_clone_shares_inner() {
-        let mut pool1 = Pool::new(
+        let pool1 = Pool::new(
             Some(Duration::from_secs(90)),
             256,
             DEFAULT_H2_MAX_CONCURRENT_STREAMS,
@@ -1639,15 +1475,12 @@ mod tests {
         let ptr2 = Arc::as_ptr(&pool2.inner);
         assert_eq!(ptr1, ptr2, "cloned pools should share the same inner");
 
-        // Verify cleanup handle is on the original Pool, not the clone
-        assert!(
-            pool1.cleanup_handle.is_some(),
-            "original pool should have cleanup handle"
-        );
-        assert!(
-            pool2.cleanup_handle.is_none(),
-            "cloned pool should not have cleanup handle"
-        );
+        assert!(Arc::ptr_eq(&pool1.cleanup_handle, &pool2.cleanup_handle));
+        drop(pool2);
+        assert!(!recover_lock(&pool1.cleanup_handle)
+            .as_ref()
+            .unwrap()
+            .is_finished());
     }
 
     #[test]
@@ -1706,14 +1539,9 @@ mod tests {
         let (tx1, _rx1) = watch::channel(());
         {
             let mut guard = inner.lock().unwrap();
-            guard.in_progress.insert(
-                key.clone(),
-                InProgress {
-                    tx: tx1,
-                    created: Instant::now(),
-                    id: 1,
-                },
-            );
+            guard
+                .in_progress
+                .insert(key.clone(), InProgress { tx: tx1, id: 1 });
         }
 
         // Create a guard for sentinel ID 2 (different task)
@@ -1749,14 +1577,9 @@ mod tests {
         let (tx1, _rx1) = watch::channel(());
         {
             let mut guard = inner.lock().unwrap();
-            guard.in_progress.insert(
-                key.clone(),
-                InProgress {
-                    tx: tx1,
-                    created: Instant::now(),
-                    id: 1,
-                },
-            );
+            guard
+                .in_progress
+                .insert(key.clone(), InProgress { tx: tx1, id: 1 });
         }
 
         // Create a guard for sentinel ID 1 (same task)
@@ -1791,14 +1614,9 @@ mod tests {
         let (tx1, _rx1) = watch::channel(());
         {
             let mut guard = inner.lock().unwrap();
-            guard.in_progress.insert(
-                key.clone(),
-                InProgress {
-                    tx: tx1,
-                    created: Instant::now(),
-                    id: 1,
-                },
-            );
+            guard
+                .in_progress
+                .insert(key.clone(), InProgress { tx: tx1, id: 1 });
         }
 
         // Create a guard with completed = true
@@ -1820,41 +1638,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_clear_expired_removes_stale_sentinels() {
-        let pool = PoolInner::new(
-            Some(Duration::from_millis(10)),
-            256,
+    async fn idle_cleanup_does_not_interrupt_a_live_dial() {
+        let pool = Arc::new(Mutex::new(PoolInner::new(
+            Some(Duration::ZERO),
+            4,
             DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+        )));
+        let (tx, mut rx) = watch::channel(());
+        recover_lock(&pool)
+            .in_progress
+            .insert("key".to_owned(), InProgress { tx, id: 1 });
+        let dial = InProgressGuard {
+            inner: pool.clone(),
+            key: "key".to_owned(),
+            completed: false,
+            sentinel_id: 1,
+        };
+        recover_lock(&pool).clear_expired();
+        assert!(
+            rx.has_changed().is_ok(),
+            "idle cleanup closed the dial notification"
         );
-        let inner = Arc::new(Mutex::new(pool));
+        drop(dial);
+        assert!(rx.changed().await.is_err());
+    }
 
-        // Insert a stale sentinel (created long ago)
-        let (tx, _rx) = watch::channel(());
-        {
-            let mut guard = inner.lock().unwrap();
-            guard.in_progress.insert(
-                "key".to_string(),
-                InProgress {
-                    tx,
-                    created: Instant::now() - Duration::from_millis(100),
-                    id: 1,
-                },
+    #[tokio::test]
+    async fn busy_wakeups_do_not_consume_the_connect_loop_budget() {
+        let pool = Pool::new(None, 1, 1);
+        let uri: Uri = "http://127.0.0.1:1/".parse().unwrap();
+        let key = pool_key(&uri);
+        let sender = throwaway_send_request().await;
+        recover_lock(&pool.inner).insert(key.clone(), sender, None);
+        let checkout = || match recover_lock(&pool.inner).try_reuse(&key) {
+            ReuseResult::Reused(slot, _) => slot,
+            _ => panic!("expected an available slot"),
+        };
+        let mut slot = checkout();
+        let connector = H2Connector::new(
+            crate::dns::DynResolver::gai(),
+            None,
+            None,
+            Default::default(),
+            false,
+            None,
+            None,
+            false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
+        );
+        let waiter = pool.get_or_connect(&connector, &uri, key.clone(), None);
+        tokio::pin!(waiter);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiter.as_mut().poll(&mut cx).is_pending());
+
+        // Another checkout wins every wakeup until the final release.
+        for wakeup in 0..=MAX_LOOP_ITERATIONS {
+            drop(slot);
+            slot = checkout();
+            assert!(
+                waiter.as_mut().poll(&mut cx).is_pending(),
+                "wakeup {wakeup}"
             );
         }
-
-        // Wait for stale_threshold to pass
-        tokio::time::sleep(Duration::from_millis(25)).await;
-
-        {
-            let mut guard = inner.lock().unwrap();
-            guard.clear_expired();
-        }
-
-        let guard = inner.lock().unwrap();
-        assert!(
-            guard.in_progress.is_empty(),
-            "stale sentinel should be removed"
-        );
+        drop(slot);
+        assert!(matches!(
+            waiter.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(ConnectOutcome::H2(_)))
+        ));
     }
 
     #[test]
@@ -1880,27 +1743,6 @@ mod tests {
         pool.clear_expired();
         assert!(pool.connections.is_empty());
         assert!(pool.in_progress.is_empty());
-    }
-
-    #[test]
-    fn test_pool_inner_clear_expired_no_idle_timeout() {
-        let mut pool = PoolInner::new(None, 256, DEFAULT_H2_MAX_CONCURRENT_STREAMS);
-        let (tx, _rx) = watch::channel(());
-        pool.in_progress.insert(
-            "key".to_string(),
-            InProgress {
-                tx,
-                created: Instant::now() - Duration::from_secs(999),
-                id: 1,
-            },
-        );
-        pool.clear_expired();
-        // No idle_timeout: connections are not expired, but stale sentinels
-        // are still cleaned up using a 60-second default threshold.
-        assert!(
-            !pool.in_progress.contains_key("key"),
-            "stale sentinel should be removed even when idle_timeout is None"
-        );
     }
 
     #[test]
@@ -2229,14 +2071,9 @@ mod tests {
         let (tx, _rx) = watch::channel(());
         {
             let mut guard = recover_lock(&inner);
-            guard.in_progress.insert(
-                key.clone(),
-                InProgress {
-                    tx,
-                    created: Instant::now(),
-                    id: 1,
-                },
-            );
+            guard
+                .in_progress
+                .insert(key.clone(), InProgress { tx, id: 1 });
         }
 
         // Mismatched ID: must not remove.
@@ -2264,8 +2101,8 @@ mod tests {
     /// hold the connection's `active_streams` count at >= 1 so that a concurrent
     /// `try_reuse`/`clear_expired` never treats an in-flight response as idle
     /// and aborts the driver. We send a real request, capture the live
-    /// `H2ResponseBody`, and assert the pool's `active_streams` stays positive
-    /// while the body is resident, then returns to 0 on drop.
+    /// `H2ResponseBody`, and verify the slot stays reserved through DATA but
+    /// is released once trailers arrive, even while the body is retained.
     #[tokio::test]
     async fn active_streams_stays_positive_while_body_streams() {
         let (io_client, io_server) = tokio::io::duplex(64 * 1024);
@@ -2278,8 +2115,11 @@ mod tests {
                 let rsp = http::Response::new(());
                 let mut stream = send.send_response(rsp, false).unwrap();
                 stream
-                    .send_data(bytes::Bytes::from_static(b"hello"), true)
+                    .send_data(bytes::Bytes::from_static(b"hello"), false)
                     .unwrap();
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("x-test", http::HeaderValue::from_static("done"));
+                stream.send_trailers(trailers).unwrap();
             }
         });
 
@@ -2292,43 +2132,53 @@ mod tests {
         });
 
         let key = "https:refcount.example.com:443".to_string();
-        let pool = Pool::new(None, 1, DEFAULT_H2_MAX_CONCURRENT_STREAMS);
+        let pool = Pool::new(None, 1, 1);
         let identity = {
             let mut guard = recover_lock(&pool.inner);
             guard.insert(key.clone(), send_request.clone(), None);
             Arc::clone(&guard.connections[&key].active_streams)
         };
-        // Mirror get_or_connect: the freshly-inserted entry is bumped to 1
-        // before the PooledSendRequest is handed to the caller.
-        identity.fetch_add(1, Ordering::AcqRel);
-
-        let pooled = PooledSendRequest {
-            send_request: send_request.clone(),
-            pool_key: key.clone(),
-            active_streams: Arc::clone(&identity),
-            stream_completed: {
-                let g = recover_lock(&pool.inner);
-                Arc::clone(&g.connections[&key].stream_completed)
-            },
-            last_used: {
-                let g = recover_lock(&pool.inner);
-                Arc::clone(&g.connections[&key].last_used)
-            },
-            capacity: DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+        let ReuseResult::Reused(pooled, _) = recover_lock(&pool.inner).try_reuse(&key) else {
+            panic!("expected the first checkout to succeed");
         };
 
         let req = http::Request::builder()
             .uri("/")
             .body(crate::async_impl::body::Body::empty())
             .unwrap();
-        let resp = PoolClient::send_request(pooled, req, &pool).await.unwrap();
+        let mut resp = PoolClient::send_request(pooled, req, &pool).await.unwrap();
         assert_eq!(
             identity.load(Ordering::Acquire),
             1,
             "active_streams must stay >=1 while the response body is resident"
         );
 
-        // Body still alive here; dropping it must return the count to 0.
+        assert!(matches!(
+            recover_lock(&pool.inner).try_reuse(&key),
+            ReuseResult::Busy
+        ));
+        let body = resp.body_mut();
+        use http_body_util::BodyExt as _;
+        assert!(body.frame().await.unwrap().unwrap().is_data());
+        assert_eq!(identity.load(Ordering::Acquire), 1);
+        let trailers = body
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(trailers["x-test"], "done");
+        assert_eq!(
+            identity.load(Ordering::Acquire),
+            0,
+            "the last frame releases a live body's slot"
+        );
+        assert!(body.frame().await.is_none());
+        assert!(matches!(
+            recover_lock(&pool.inner).try_reuse(&key),
+            ReuseResult::Reused(..)
+        ));
         drop(resp);
         assert_eq!(
             identity.load(Ordering::Acquire),
@@ -2351,15 +2201,15 @@ mod tests {
     /// explicitly (`is_owner`), so the owner tears drivers down even when the
     /// idle-cleanup task never spawned.
     #[test]
-    fn pool_built_outside_runtime_aborts_drivers_on_owner_drop() {
-        let mut pool = Pool::new(
+    fn pool_built_outside_runtime_retires_drivers_on_owner_drop() {
+        let pool = Pool::new(
             Some(Duration::from_secs(90)),
             4,
             DEFAULT_H2_MAX_CONCURRENT_STREAMS,
         );
         pool.spawn_idle_cleanup();
         assert!(
-            pool.cleanup_handle.is_none(),
+            recover_lock(&pool.cleanup_handle).is_none(),
             "outside a runtime, spawn_idle_cleanup must not spawn (the trigger)"
         );
         let inner = Arc::clone(&pool.inner);
@@ -2372,7 +2222,7 @@ mod tests {
         // The server stays alive for the whole test, so the connection is
         // healthy: the ONLY way the driver task can finish is the pool
         // tearing it down.
-        let server_task = rt.block_on(async {
+        let (server_task, driver_abort_handle) = rt.block_on(async {
             let (io_client, io_server) = tokio::io::duplex(64 * 1024);
             let server_task = tokio::spawn(async move {
                 let mut conn = h2::server::Builder::new()
@@ -2388,13 +2238,12 @@ mod tests {
             let driver = tokio::spawn(async move {
                 let _ = conn.await;
             });
+            let driver_handle = driver.abort_handle();
             {
                 let mut guard = recover_lock(&pool.inner);
                 guard.insert(key.clone(), send_request, None);
-                let entry = guard.connections.get_mut(&key).unwrap();
-                entry.connection_task = Some(driver);
             }
-            server_task
+            (server_task, driver_handle)
         });
 
         // The "owner" drop happens OUTSIDE the runtime, exactly like the
@@ -2402,24 +2251,22 @@ mod tests {
         // must still tear down the connection driver.
         drop(pool);
 
-        // The driver task must now be FINISHED — aborted by the owner drop.
+        // The driver must finish after the owner drops the pooled sender.
         // Before the fix it stayed alive: the connection and its socket were
-        // leaked until process exit.
-        let is_finished = rt.block_on(async {
+        // leaked until process exit. The pool entry itself is also gone:
+        // owner drop clears the map, so no stale connection can
+        // be served to a later borrower holding the shared Arc.
+        rt.block_on(async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let guard = recover_lock(&inner);
-            let handle = guard
-                .connections
-                .get(&key)
-                .unwrap()
-                .connection_task
-                .as_ref()
-                .unwrap();
-            handle.is_finished()
+            assert!(
+                !guard.connections.contains_key(&key),
+                "owner drop must clear pool entries, not retain them"
+            );
         });
         assert!(
-            is_finished,
-            "the owner pool drop must abort the connection driver even when the \
+            driver_abort_handle.is_finished(),
+            "the owner pool drop must retire the connection driver even when the \
              pool was built outside a runtime (cleanup_handle is None); otherwise \
              the connection and socket leak until process exit"
         );
@@ -2435,7 +2282,7 @@ mod tests {
     /// on checkout. When it later returned to idle, `clear_expired` /
     /// `try_reuse` treated it as expired and aborted its healthy driver. The
     /// fix refreshes `last_used` when `active_streams` transitions back to 0 via
-    /// the `PooledSendRequest` / `H2ResponseBody` Drop impls.
+    /// the `StreamReservation` held by a request or response body.
     #[tokio::test]
     async fn last_used_refreshed_on_idle_return_prevents_eviction() {
         let idle_timeout = Duration::from_millis(50);
@@ -2464,7 +2311,7 @@ mod tests {
                     send_request,
                     tls_info: None,
                     last_used: Arc::new(AtomicU64::new(ts)),
-                    connection_task: None,
+                    retirement: None,
                     active_streams: Arc::new(AtomicUsize::new(0)),
                     stream_completed: Arc::new(tokio::sync::Notify::new()),
                 },
@@ -2507,7 +2354,7 @@ mod tests {
                 send_request,
                 tls_info: None,
                 last_used: Arc::new(AtomicU64::new(old_nanos)),
-                connection_task: None,
+                retirement: None,
                 active_streams: Arc::new(AtomicUsize::new(0)),
                 stream_completed: Arc::new(tokio::sync::Notify::new()),
             },
@@ -2526,7 +2373,7 @@ mod tests {
                 send_request: send_request2,
                 tls_info: None,
                 last_used: Arc::new(AtomicU64::new(now_nanos())),
-                connection_task: None,
+                retirement: None,
                 active_streams: Arc::new(AtomicUsize::new(0)),
                 stream_completed: Arc::new(tokio::sync::Notify::new()),
             },
@@ -2565,15 +2412,14 @@ mod tests {
         let idle_timeout = Duration::from_millis(30);
         let pool = Pool::new(Some(idle_timeout), 4, DEFAULT_H2_MAX_CONCURRENT_STREAMS);
 
-        // Insert and register a real driver task under the entry.
+        // Insert a sender backed by a real driver.
         let (identity, last_used) = {
             let mut guard = recover_lock(&pool.inner);
             guard.insert(key.clone(), send_request.clone(), None);
             let entry = guard.connections.get_mut(&key).unwrap();
-            let handle = tokio::spawn(async move {
+            tokio::spawn(async move {
                 let _ = conn.await;
             });
-            entry.connection_task = Some(handle);
             (
                 Arc::clone(&entry.active_streams),
                 Arc::clone(&entry.last_used),
@@ -2713,10 +2559,9 @@ mod tests {
             let mut guard = recover_lock(&pool.inner);
             guard.insert(key.clone(), send_request.clone(), None);
             let entry = guard.connections.get_mut(&key).unwrap();
-            let handle = tokio::spawn(async move {
+            tokio::spawn(async move {
                 let _ = conn.await;
             });
-            entry.connection_task = Some(handle);
             (
                 Arc::clone(&entry.active_streams),
                 Arc::clone(&entry.last_used),
@@ -2751,7 +2596,8 @@ mod tests {
                     .unwrap()
                     .to_bytes();
                 assert_eq!(
-                    &got[..], &upload[..],
+                    &got[..],
+                    &upload[..],
                     "REFUSED_STREAM with a non-replayable body must NOT be retried with an empty body"
                 );
             }
@@ -2765,189 +2611,61 @@ mod tests {
         drop(server_task);
     }
 
-    /// Regression test: a REPLAYABLE (non-streaming) body that receives a
-    /// server-initiated `REFUSED_STREAM` MUST be retried on the same connection
-    /// with the original payload. The server REFUSEs the first stream and
-    /// accepts the second, echoing the received body back; the client must
-    /// transparently retry and receive the echoed payload.
     #[tokio::test]
-    async fn refused_stream_with_replayable_body_is_retried() {
-        let upload = Bytes::from_static(b"replayable-data");
+    async fn refused_stream_during_upload_is_returned_to_retry_policy() {
+        let upload = Bytes::from(vec![b'x'; 64 * 1024]);
         let (io_client, io_server) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
             let mut conn = h2::server::Builder::new()
+                .initial_window_size(0)
                 .handshake::<_, bytes::Bytes>(io_server)
                 .await
                 .unwrap();
-            let mut accepted = 0usize;
-            while let Some(Ok((req, mut send))) = conn.accept().await {
-                accepted += 1;
-                if accepted == 1 {
-                    let _ = send.send_reset(h2::Reason::REFUSED_STREAM);
-                    continue;
-                }
-                let mut recv = req.into_body();
-                let mut received = Vec::new();
-                while let Some(chunk) = recv.data().await {
-                    match chunk {
-                        Ok(data) => received.extend_from_slice(&data[..]),
-                        Err(_) => break,
-                    }
-                }
-                let rsp = http::Response::new(());
-                let mut stream = send.send_response(rsp, false).unwrap();
-                stream
-                    .send_data(Bytes::copy_from_slice(&received), true)
-                    .unwrap();
+            while let Some(Ok((_request, mut send))) = conn.accept().await {
+                send.send_reset(h2::Reason::REFUSED_STREAM);
             }
         });
 
-        let (send_request, conn) = h2::client::Builder::new()
+        let (send_request, connection) = h2::client::Builder::new()
             .handshake::<_, bytes::Bytes>(io_client)
             .await
             .unwrap();
-
-        let key = "https:refused2.example.com:443".to_string();
+        let key = "https:replayable-refused.example:443".to_string();
         let pool = Pool::new(None, 1, DEFAULT_H2_MAX_CONCURRENT_STREAMS);
-        let (identity, _last_used) = {
+        let pooled = {
             let mut guard = recover_lock(&pool.inner);
-            guard.insert(key.clone(), send_request.clone(), None);
-            let entry = guard.connections.get_mut(&key).unwrap();
-            let handle = tokio::spawn(async move {
-                let _ = conn.await;
+            guard.insert(key.clone(), send_request, None);
+            tokio::spawn(async move {
+                let _ = connection.await;
             });
-            entry.connection_task = Some(handle);
-            (
-                Arc::clone(&entry.active_streams),
-                Arc::clone(&entry.last_used),
-            )
-        };
-        identity.fetch_add(1, Ordering::AcqRel);
-
-        let pooled = match {
-            let mut guard = recover_lock(&pool.inner);
-            guard.try_reuse(&key)
-        } {
-            ReuseResult::Reused(p, _) => p,
-            _ => panic!("expected reuse of freshly inserted connection"),
-        };
-
-        let body = crate::async_impl::body::Body::reusable(upload.clone());
-        assert!(
-            body.try_clone().is_some(),
-            "precondition: replayable body must be cloneable"
-        );
-        let req = http::Request::builder().uri("/").body(body).unwrap();
-
-        let resp = PoolClient::send_request(pooled, req, &pool)
-            .await
-            .expect("REFUSED_STREAM must be retried transparently for a replayable body");
-        let got = http_body_util::BodyExt::collect(resp.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        assert_eq!(
-            &got[..],
-            &upload[..],
-            "retried request must carry the original payload"
-        );
-
-        drop(server_task);
-    }
-
-    /// Regression test for C1: a REPLAYABLE body refused on the first TWO
-    /// streams must still be retried with the original payload on the third
-    /// attempt. The retry loop must re-clone a *fresh* copy of the body on
-    /// every retry, never a clone already drained by a prior refusal — else a
-    /// second consecutive REFUSED_STREAM silently uploads an empty body.
-    #[tokio::test]
-    async fn refused_stream_with_replayable_body_refused_twice() {
-        let upload = Bytes::from_static(b"replayable-data");
-        let (io_client, io_server) = tokio::io::duplex(64 * 1024);
-        let server_task = tokio::spawn(async move {
-            let mut conn = h2::server::Builder::new()
-                .handshake::<_, bytes::Bytes>(io_server)
-                .await
-                .unwrap();
-            let mut accepted = 0usize;
-            while let Some(Ok((req, mut send))) = conn.accept().await {
-                accepted += 1;
-                if accepted <= 2 {
-                    let _ = send.send_reset(h2::Reason::REFUSED_STREAM);
-                    continue;
-                }
-                let mut recv = req.into_body();
-                let mut received = Vec::new();
-                while let Some(chunk) = recv.data().await {
-                    match chunk {
-                        Ok(data) => received.extend_from_slice(&data[..]),
-                        Err(_) => break,
-                    }
-                }
-                let rsp = http::Response::new(());
-                let mut stream = send.send_response(rsp, false).unwrap();
-                stream
-                    .send_data(Bytes::copy_from_slice(&received), true)
-                    .unwrap();
+            match guard.try_reuse(&key) {
+                ReuseResult::Reused(pooled, _) => pooled,
+                _ => panic!("expected reuse of freshly inserted connection"),
             }
-        });
-
-        let (send_request, conn) = h2::client::Builder::new()
-            .handshake::<_, bytes::Bytes>(io_client)
-            .await
-            .unwrap();
-
-        let key = "https:refused3.example.com:443".to_string();
-        let pool = Pool::new(None, 1, DEFAULT_H2_MAX_CONCURRENT_STREAMS);
-        let (identity, _last_used) = {
-            let mut guard = recover_lock(&pool.inner);
-            guard.insert(key.clone(), send_request.clone(), None);
-            let entry = guard.connections.get_mut(&key).unwrap();
-            let handle = tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            entry.connection_task = Some(handle);
-            (
-                Arc::clone(&entry.active_streams),
-                Arc::clone(&entry.last_used),
-            )
-        };
-        identity.fetch_add(1, Ordering::AcqRel);
-
-        let pooled = match {
-            let mut guard = recover_lock(&pool.inner);
-            guard.try_reuse(&key)
-        } {
-            ReuseResult::Reused(p, _) => p,
-            _ => panic!("expected reuse of freshly inserted connection"),
         };
 
-        let body = crate::async_impl::body::Body::reusable(upload.clone());
-        assert!(
-            body.try_clone().is_some(),
-            "precondition: replayable body must be cloneable"
-        );
-        let req = http::Request::builder().uri("/").body(body).unwrap();
-
-        let resp = PoolClient::send_request(pooled, req, &pool)
-            .await
-            .expect("REFUSED_STREAM must be retried transparently for a replayable body");
-        let got = http_body_util::BodyExt::collect(resp.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        assert_eq!(
-            &got[..],
-            &upload[..],
-            "retried request must carry the original payload even after two refusals"
-        );
-
-        drop(server_task);
+        let body = crate::async_impl::body::Body::reusable(upload);
+        let request = http::Request::builder().uri("/").body(body).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            PoolClient::send_request(pooled, request, &pool),
+        )
+        .await
+        .unwrap();
+        let Err(error) = result else {
+            panic!("expected remote stream reset");
+        };
+        let reset = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<h2::Error>())
+            .unwrap_or_else(|| panic!("expected typed HTTP/2 error: {error:?}"));
+        assert!(reset.is_remote());
+        assert_eq!(reset.reason(), Some(h2::Reason::REFUSED_STREAM));
+        server_task.abort();
     }
 
     /// Build a live `SendRequest` from a throwaway duplex handshake. The
     /// eviction / expiry paths under test read only `last_used`,
-    /// `active_streams`, and `connection_task`, never `send_request`, so the
+    /// `active_streams`, never `send_request`, so the
     /// connection behind this handle can stay idle.
     async fn throwaway_send_request() -> SendRequest<Bytes> {
         let (io_client, io_server) = tokio::io::duplex(1024);
@@ -2966,53 +2684,19 @@ mod tests {
         send_request
     }
 
-    /// Regression test for the orphaned-driver leak: a driver detached while
-    /// the connection still has active streams (expiry/eviction/replace) must
-    /// be aborted as soon as the connection returns to idle. The primp-h2
-    /// fork's driver does not exit on its own without a server GOAWAY
-    /// (`should_close_on_idle` is only true once GOAWAY was received), so
-    /// without the watcher its task and socket would leak indefinitely —
-    /// keep-alive pings keep the socket busy, so nothing would tear it down.
     #[tokio::test]
-    async fn detached_busy_driver_is_aborted_when_connection_idles() {
+    async fn idle_cleanup_keeps_busy_connection() {
         let idle_timeout = Duration::from_millis(30);
         let mut pool = PoolInner::new(Some(idle_timeout), 8, DEFAULT_H2_MAX_CONCURRENT_STREAMS);
         // Let the process live past the simulated staleness window.
         tokio::time::sleep(idle_timeout * 5).await;
 
-        // A fake "driver" that never exits on its own — like the primp-h2
-        // driver without a server GOAWAY — but observably alive via a tick
-        // counter.
-        let alive = Arc::new(AtomicUsize::new(0));
-        let alive2 = Arc::clone(&alive);
-        let handle = tokio::spawn(async move {
-            loop {
-                alive2.fetch_add(1, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        });
-
         let key = "https:detach.example.com:443".to_string();
         let stale_nanos = now_nanos().saturating_sub((idle_timeout * 4).as_nanos() as u64);
-        let (identity, stream_completed) = {
-            let send_request = throwaway_send_request().await;
-            pool.connections.insert(
-                key.clone(),
-                PooledEntry {
-                    send_request,
-                    tls_info: None,
-                    last_used: Arc::new(AtomicU64::new(stale_nanos)),
-                    connection_task: Some(handle),
-                    active_streams: Arc::new(AtomicUsize::new(1)),
-                    stream_completed: Arc::new(tokio::sync::Notify::new()),
-                },
-            );
-            let entry = pool.connections.get(&key).unwrap();
-            (
-                Arc::clone(&entry.active_streams),
-                Arc::clone(&entry.stream_completed),
-            )
-        };
+        pool.insert(key.clone(), throwaway_send_request().await, None);
+        let entry = &pool.connections[&key];
+        entry.last_used.store(stale_nanos, Ordering::Release);
+        entry.active_streams.store(1, Ordering::Release);
 
         // `clear_expired` must NOT evict a busy connection even if its
         // `last_used` is stale — idle timeout measures time-since-idle, not
@@ -3024,32 +2708,128 @@ mod tests {
             pool.connections.contains_key(&key),
             "busy connection must NOT be evicted by idle timeout"
         );
-        assert_eq!(identity.load(Ordering::Acquire), 1);
+    }
 
-        // Now detach the busy entry explicitly (e.g. via capacity eviction
-        // or idle-timeout of an idle entry) and verify the watcher aborts
-        // the driver only after the last stream drains.
-        let mut entry = pool
-            .connections
-            .remove(&key)
-            .expect("busy entry should still be present");
-        entry.detach_driver_until_idle();
-        assert_eq!(identity.load(Ordering::Acquire), 1);
-
-        // The last stream completes — the drop paths notify on the 1 -> 0
-        // transition. The watcher must then abort the orphaned driver.
-        identity.fetch_sub(1, Ordering::AcqRel);
-        stream_completed.notify_waiters();
-
-        // Sample the tick counter twice: if the driver were still running it
-        // would keep growing.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let a = alive.load(Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let b = alive.load(Ordering::Relaxed);
-        assert_eq!(
-            a, b,
-            "orphaned driver must be aborted once the connection idles"
+    #[tokio::test]
+    async fn pool_clear_drops_idle_connections() {
+        let pool = Pool::new(
+            Some(Duration::from_secs(90)),
+            256,
+            DEFAULT_H2_MAX_CONCURRENT_STREAMS,
         );
+        let send_request = throwaway_send_request().await;
+        {
+            let mut guard = recover_lock(&pool.inner);
+            guard.connections.insert(
+                "https:clear.example.com:443".to_string(),
+                PooledEntry {
+                    send_request,
+                    tls_info: None,
+                    last_used: Arc::new(AtomicU64::new(now_nanos())),
+                    retirement: None,
+                    active_streams: Arc::new(AtomicUsize::new(0)),
+                    stream_completed: Arc::new(tokio::sync::Notify::new()),
+                },
+            );
+        }
+        assert_eq!(pool.len(), 1);
+        pool.clear();
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn remove_dead_connection_with_active_streams_does_not_abort_driver() {
+        check_busy_driver_drains(|pool, key, identity| {
+            assert!(pool.remove_dead_connection(key, identity));
+            Some(pool)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn clear_outside_runtime_drains_active_driver() {
+        check_busy_driver_drains(|pool, _, _| {
+            let observer = pool.clone();
+            std::thread::spawn(move || observer.clear()).join().unwrap();
+            Some(pool)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn owner_drop_outside_runtime_drains_active_driver() {
+        check_busy_driver_drains(|pool, _, _| {
+            std::thread::spawn(move || drop(pool)).join().unwrap();
+            None
+        })
+        .await;
+    }
+
+    async fn check_busy_driver_drains(
+        detach: impl FnOnce(Pool, &str, &Arc<AtomicUsize>) -> Option<Pool>,
+    ) {
+        let pool = Pool::new(
+            Some(Duration::from_secs(90)),
+            256,
+            DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+        );
+        let key = "https:active.example.com:443".to_string();
+        let (io_client, io_server) = tokio::io::duplex(4096);
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(io_server).await.unwrap();
+            let (_, mut respond) = conn.accept().await.unwrap().unwrap();
+            let mut body = respond.send_response(Response::new(()), false).unwrap();
+            tokio::select! {
+                finish = finish_rx => finish.unwrap(),
+                _ = conn.accept() => panic!("driver must stay alive while a response streams"),
+            }
+            body.send_data(Bytes::from_static(b"done"), true).unwrap();
+            std::future::poll_fn(|cx| conn.poll_closed(cx))
+                .await
+                .unwrap();
+        });
+        let (send_request, conn) = h2::client::handshake(io_client).await.unwrap();
+        let (identity, pooled) = {
+            let mut guard = recover_lock(&pool.inner);
+            guard.insert(key.clone(), send_request, None);
+            let entry = guard.connections.get_mut(&key).unwrap();
+            let identity = entry.active_streams.clone();
+            entry.retirement = Some(spawn_h2_driver(
+                pool.clone(),
+                key.clone(),
+                identity.clone(),
+                H2Driver {
+                    connection: Box::pin(conn),
+                    ping_pong: None,
+                    keep_alive: KeepAliveConfig {
+                        interval: None,
+                        timeout: None,
+                        while_idle: false,
+                    },
+                },
+            ));
+            let ReuseResult::Reused(pooled, _) = guard.try_reuse(&key) else {
+                panic!("expected a reusable connection");
+            };
+            (identity, pooled)
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let response =
+                PoolClient::send_request(pooled, Request::new(crate::Body::empty()), &pool)
+                    .await
+                    .unwrap();
+            let observer = pool.clone();
+            let _owner = detach(pool, &key, &identity);
+            assert!(!recover_lock(&observer.inner).connections.contains_key(&key));
+            finish_tx.send(()).unwrap();
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                "done"
+            );
+            server.await.unwrap();
+        })
+        .await
+        .expect("retired driver must drain and close");
     }
 }

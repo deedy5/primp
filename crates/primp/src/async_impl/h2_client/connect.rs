@@ -4,7 +4,8 @@
 //! for the dedicated HTTP/2 client.
 
 use std::io;
-use std::sync::{Arc, RwLock};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,19 +14,20 @@ use http::Uri;
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
+use crate::async_impl::connect_race;
 use crate::dns::DynResolver;
 use crate::error::BoxError;
-use crate::proxy::Matcher as ProxyMatcher;
+use crate::proxy::Intercepted;
 use crate::strip_ipv6_brackets;
 
-/// Apply an optional timeout to a future returning `Result<T, BoxError>`.
-async fn with_timeout<F>(timeout: Option<Duration>, f: F) -> Result<F::Output, BoxError>
+async fn with_deadline<F>(deadline: Option<Instant>, f: F) -> Result<F::Output, BoxError>
 where
     F: std::future::Future,
 {
-    if let Some(to) = timeout {
-        match tokio::time::timeout(to, f).await {
+    if let Some(deadline) = deadline {
+        match tokio::time::timeout_at(deadline, f).await {
             Ok(result) => Ok(result),
             Err(_) => Err(Box::new(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -74,9 +76,22 @@ pub(crate) struct H2Connector {
     pub(crate) config: H2ClientConfig,
     pub(crate) nodelay: bool,
     pub(crate) connect_timeout: Option<Duration>,
-    pub(crate) proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
     pub(crate) user_agent: Option<http::HeaderValue>,
     pub(crate) tls_info: bool,
+    pub(crate) local_address: Option<IpAddr>,
+    #[cfg(any(
+        target_os = "android",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "solaris",
+        target_os = "tvos",
+        target_os = "visionos",
+        target_os = "watchos",
+    ))]
+    pub(crate) interface: Option<String>,
 }
 
 /// Outcome of an h2 connect attempt: a negotiated HTTP/2 connection, or an
@@ -85,7 +100,6 @@ pub(crate) struct H2Connector {
 pub(crate) enum H2ConnectOutcome {
     H2(super::pool::H2ConnectResult),
     Http1 {
-        key: String,
         stream: Box<dyn super::pool::AsyncStream + Unpin + Send + 'static>,
         tls_info: Option<crate::tls::TlsInfo>,
     },
@@ -162,6 +176,88 @@ where
 }
 
 impl H2Connector {
+    async fn connect_bound(&self, addr: &SocketAddr) -> Result<TcpStream, BoxError> {
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        let has_interface = self.interface.is_some();
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        )))]
+        let has_interface = false;
+        if self.local_address.is_none() && !has_interface {
+            return Ok(TcpStream::connect(addr).await?);
+        }
+        use socket2::{Domain, Protocol, Socket, Type};
+        let domain = Domain::for_address(*addr);
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        if let Some(interface) = &self.interface {
+            #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+            socket.bind_device(Some(interface.as_bytes()))?;
+            #[cfg(any(
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            {
+                let c_interface = std::ffi::CString::new(interface.as_str()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "interface name contains NUL")
+                })?;
+                let idx = unsafe { libc::if_nametoindex(c_interface.as_ptr()) };
+                let idx = std::num::NonZeroU32::new(idx).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("interface {interface} not found"),
+                    )
+                })?;
+                match addr {
+                    SocketAddr::V4(_) => socket.bind_device_by_index_v4(Some(idx))?,
+                    SocketAddr::V6(_) => socket.bind_device_by_index_v6(Some(idx))?,
+                }
+            }
+        }
+        if let Some(local) = self.local_address {
+            socket.bind(&SocketAddr::new(local, 0).into())?;
+        }
+        let tcp_socket = tokio::net::TcpSocket::from_std_stream(socket.into());
+        Ok(tcp_socket.connect(*addr).await?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         resolver: DynResolver,
@@ -170,9 +266,22 @@ impl H2Connector {
         config: H2ClientConfig,
         nodelay: bool,
         connect_timeout: Option<Duration>,
-        proxies: Arc<RwLock<Vec<ProxyMatcher>>>,
         user_agent: Option<http::HeaderValue>,
         tls_info: bool,
+        local_address: Option<IpAddr>,
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        interface: Option<String>,
     ) -> Self {
         H2Connector {
             resolver,
@@ -181,54 +290,94 @@ impl H2Connector {
             config,
             nodelay,
             connect_timeout,
-            proxies,
             user_agent,
             tls_info,
+            local_address,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            interface,
         }
     }
 
-    pub(crate) async fn connect(&self, uri: &Uri) -> Result<H2ConnectOutcome, BoxError> {
-        // Check if a proxy intercepts this request.
-        let mut proxy: Option<crate::proxy::Intercepted> = None;
-        for p in self
-            .proxies
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            match p.intercept(uri) {
-                Ok(Some(inter)) => {
-                    proxy = Some(inter);
-                    break;
-                }
-                Ok(None) => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
+    pub(crate) async fn connect(
+        &self,
+        uri: &Uri,
+        proxy: Option<&Intercepted>,
+    ) -> Result<H2ConnectOutcome, BoxError> {
+        let deadline = self
+            .connect_timeout
+            .and_then(|timeout| Instant::now().checked_add(timeout));
+        with_deadline(deadline, self.connect_inner(uri, proxy, deadline)).await?
+    }
 
-        if let Some(ref proxy) = proxy {
+    async fn connect_inner(
+        &self,
+        uri: &Uri,
+        proxy: Option<&Intercepted>,
+        deadline: Option<Instant>,
+    ) -> Result<H2ConnectOutcome, BoxError> {
+        if let Some(proxy) = proxy {
             let scheme = proxy.uri().scheme_str().unwrap_or("");
             match scheme {
                 "socks4" | "socks4a" | "socks5" | "socks5h" => {
                     return self.connect_via_socks_proxy(uri, proxy).await;
                 }
                 _ => {
-                    return self.connect_via_http_proxy(uri, proxy).await;
+                    return self.connect_via_http_proxy(uri, proxy, deadline).await;
                 }
             }
         }
 
-        self.connect_direct(uri).await
+        self.connect_direct(uri, deadline).await
+    }
+
+    async fn resolve_addrs(
+        &self,
+        uri: &Uri,
+        deadline: Option<Instant>,
+        empty_error: &'static str,
+    ) -> Result<Vec<SocketAddr>, BoxError> {
+        // Use the same deadline inside DNS to retain its error classification.
+        let mut addrs: Vec<_> = with_deadline(deadline, self.resolver.http_resolve(uri))
+            .await
+            .map_err(crate::error::dns)??
+            .collect();
+        if addrs.is_empty() {
+            return Err(crate::error::dns(empty_error));
+        }
+        if let Some(local) = self.local_address {
+            addrs.retain(|addr| addr.is_ipv4() == local.is_ipv4());
+            if addrs.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "configured local address does not match the remote address family",
+                )
+                .into());
+            }
+        }
+        Ok(addrs)
     }
 
     /// Connect through an HTTP/HTTPS proxy via CONNECT tunneling.
     ///
     /// H2 requires TLS; plain HTTP targets through a proxy return
-    /// [`H2NegotiationFailed`] so the caller falls back to HTTP/1.1.
+    /// [`H2NegotiationFailed`] for explicit HTTP/2 requests. Mixed mode uses
+    /// the legacy HTTP/1.1 path for cleartext HTTP proxies.
     async fn connect_via_http_proxy(
         &self,
         uri: &Uri,
         proxy: &crate::proxy::Intercepted,
+        deadline: Option<Instant>,
     ) -> Result<H2ConnectOutcome, BoxError> {
         let use_tls = uri.scheme_str() == Some("https");
         if !use_tls {
@@ -247,129 +396,47 @@ impl H2Connector {
         // Resolve the proxy address.
         let proxy_uri = proxy.uri();
         let proxy_host = proxy_uri.host().ok_or("proxy uri has no host")?;
-        let proxy_port =
-            proxy_uri
-                .port_u16()
-                .unwrap_or(if proxy_uri.scheme_str() == Some("https") {
-                    443
-                } else {
-                    8080
-                });
-        // Build a synthetic URI so we can use http_resolve.
-        let proxy_resolve_uri = Uri::builder()
-            .scheme("http")
-            .authority(format!("{}:{}", proxy_host, proxy_port))
-            .path_and_query("/")
-            .build()
-            .map_err(|e| -> BoxError { e.into() })?;
-        let proxy_addrs: Vec<_> = self
-            .resolver
-            .http_resolve(&proxy_resolve_uri)
-            .await?
-            .collect();
-        if proxy_addrs.is_empty() {
-            return Err(crate::error::dns(
+        let proxy_addrs = self
+            .resolve_addrs(
+                proxy_uri,
+                deadline,
                 "proxy dns resolution returned no addresses",
-            ));
-        }
+            )
+            .await?;
 
-        // Try each proxy address.
-        let mut last_err: BoxError = "no proxy addresses to try".into();
-        for proxy_addr in &proxy_addrs {
-            // TCP connect to proxy.
-            let tcp = match with_timeout(self.connect_timeout, TcpStream::connect(proxy_addr)).await
-            {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => {
-                    last_err = Box::new(e);
-                    continue;
-                }
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
-            if let Err(e) = tcp.set_nodelay(self.nodelay) {
-                last_err = Box::new(e);
-                continue;
-            }
+        let proxy_tls = if proxy_uri.scheme_str() == Some("https") {
+            let config = self
+                .tls_proxy
+                .as_ref()
+                .ok_or("https proxy requires TLS configuration")?;
+            let name = ServerName::try_from(strip_ipv6_brackets(proxy_host).to_owned())
+                .map_err(|_| "invalid proxy server name")?;
+            Some((config, name))
+        } else {
+            None
+        };
+        let proxy_tls = proxy_tls.as_ref();
+        let server_name = &server_name;
+        connect_race::connect(proxy_addrs.into_iter(), deadline, |proxy_addr| async move {
+            let tcp = self.connect_bound(&proxy_addr).await?;
+            tcp.set_nodelay(self.nodelay)?;
 
-            // For HTTPS proxies, establish TLS to the proxy before CONNECT.
-            let proxy_is_https = proxy_uri.scheme_str() == Some("https");
-            if proxy_is_https {
-                let tls_proxy_config = match self.tls_proxy.as_ref() {
-                    Some(c) => c.clone(),
-                    None => {
-                        last_err = "https proxy requires TLS configuration".into();
-                        continue;
-                    }
-                };
-                let proxy_host_for_tls = proxy_uri.host().unwrap_or("").to_owned();
-                let proxy_host_stripped = strip_ipv6_brackets(&proxy_host_for_tls);
-                let proxy_server_name = match ServerName::try_from(proxy_host_stripped.to_owned()) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        last_err = "invalid proxy server name".into();
-                        continue;
-                    }
-                };
-                let tls_connect = crate::tls_bridge::TokioTlsStream::connect(
-                    tls_proxy_config,
-                    proxy_server_name,
+            let tunneled = if let Some((config, name)) = proxy_tls {
+                let tls_stream = crate::tls_bridge::TokioTlsStream::connect(
+                    Arc::clone(config),
+                    name.clone(),
                     tcp,
-                );
-                let tls_stream = match with_timeout(self.connect_timeout, tls_connect).await {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        last_err = Box::new(e);
-                        continue;
-                    }
-                    Err(e) => {
-                        last_err = e;
-                        continue;
-                    }
-                };
-                // CONNECT through the TLS-to-proxy tunnel.
-                match self
-                    .connect_through_proxy_tcp(tls_stream, host, port, proxy)
-                    .await
-                {
-                    Ok(tunneled) => {
-                        let result = self.tls_and_h2_handshake(tunneled, uri, &server_name).await;
-                        match result {
-                            Err(e) => {
-                                last_err = e;
-                                continue;
-                            }
-                            Ok(result) => return Ok(result),
-                        }
-                    }
-                    Err(e) => {
-                        last_err = e;
-                        continue;
-                    }
-                }
-            }
-
-            // HTTP proxy: CONNECT directly through the TCP stream.
-            match self.connect_through_proxy_tcp(tcp, host, port, proxy).await {
-                Ok(tunneled) => {
-                    let result = self.tls_and_h2_handshake(tunneled, uri, &server_name).await;
-                    match result {
-                        Err(e) => {
-                            last_err = e;
-                            continue;
-                        }
-                        Ok(result) => return Ok(result),
-                    }
-                }
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            }
-        }
-        Err(last_err)
+                )
+                .await?;
+                self.connect_through_proxy_tcp(tls_stream, host, port, proxy)
+                    .await?
+            } else {
+                self.connect_through_proxy_tcp(tcp, host, port, proxy)
+                    .await?
+            };
+            self.tls_and_h2_handshake(tunneled, uri, server_name).await
+        })
+        .await
     }
 
     /// Connect through a SOCKS proxy.
@@ -409,27 +476,31 @@ impl H2Connector {
             crate::connect::HttpConnector::new_with_resolver(self.resolver.clone());
         http_connector.enforce_http(false);
         http_connector.set_nodelay(self.nodelay);
+        http_connector.set_local_address(self.local_address);
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        if let Some(interface) = &self.interface {
+            http_connector.set_interface(interface.clone());
+        }
 
-        // SOCKS handshake: TCP to the proxy + protocol negotiation. Wrap in
-        // the same connect_timeout used by the HTTP-proxy / direct paths so
-        // an unreachable proxy doesn't hang the request indefinitely.
-        // `tls_and_h2_handshake` below already has its own inner timeouts.
-        let tcp = match with_timeout(
-            self.connect_timeout,
-            crate::connect::socks::connect(
-                proxy.clone(),
-                uri.clone(),
-                dns_mode,
-                &self.resolver,
-                &mut http_connector,
-            ),
+        let tcp = crate::connect::socks::connect(
+            proxy.clone(),
+            uri.clone(),
+            dns_mode,
+            &self.resolver,
+            &mut http_connector,
         )
-        .await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => return Err(e.into()),
-            Err(e) => return Err(e),
-        };
+        .await?;
 
         self.tls_and_h2_handshake(tcp, uri, &server_name).await
     }
@@ -483,9 +554,7 @@ impl H2Connector {
         }
         request.push_str("\r\n");
 
-        // Send the CONNECT request and read the response. The exchange is
-        // bounded by `connect_timeout` so a proxy that accepts but never
-        // answers cannot hang the request.
+        // Send the CONNECT request and read the response.
         // Cap the header section to prevent unbounded growth from a hostile or
         // misbehaving proxy (typical HTTP header limits are 8–16 KiB). The cap
         // is enforced against the *header portion only* — the proxy is free to
@@ -493,7 +562,7 @@ impl H2Connector {
         // data) after the `\r\n\r\n` terminator, and those leftover bytes are
         // preserved for replay.
         const MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024;
-        let exchange = async {
+        let (buf, header_end) = {
             tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes()).await?;
             tokio::io::AsyncWriteExt::flush(&mut stream).await?;
 
@@ -545,13 +614,7 @@ impl H2Connector {
                 }
             }
 
-            Ok::<_, BoxError>((buf, header_end))
-        };
-
-        let (buf, header_end) = match with_timeout(self.connect_timeout, exchange).await {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => return Err(e),
-            Err(e) => return Err(e),
+            (buf, header_end)
         };
 
         // The terminator was found: enforce the cap against the header
@@ -611,63 +674,30 @@ impl H2Connector {
                 .tls
                 .as_ref()
                 .ok_or("https requires TLS configuration")?;
-            let tls_stream = with_timeout(
-                self.connect_timeout,
-                crate::tls_bridge::TokioTlsStream::connect(tls.clone(), server_name, tcp),
-            )
-            .await??;
-
-            match tls_stream.alpn_protocol() {
-                Some(alpn) if alpn == b"h2" => {}
-                _ => {
-                    // Server picked HTTP/1.1 — return the *already established*
-                    // TLS stream so the caller can run HTTP/1.1 over it without
-                    // performing a second TLS handshake.
-                    let tls_info = if self.tls_info {
-                        let peer_certificate = tls_stream
-                            .peer_certificates()
-                            .and_then(|certs| certs.first())
-                            .map(|cert| cert.as_ref().to_vec());
-                        let version = tls_stream
-                            .protocol_version()
-                            .and_then(crate::tls::Version::from_rustls);
-                        peer_certificate.map(|pc| crate::tls::TlsInfo {
-                            peer_certificate: Some(pc),
-                            version,
-                        })
-                    } else {
-                        None
-                    };
-                    return Ok(H2ConnectOutcome::Http1 {
-                        key: super::pool::pool_key(uri),
-                        stream: Box::new(tls_stream)
-                            as Box<dyn super::pool::AsyncStream + Unpin + Send + 'static>,
-                        tls_info,
-                    });
-                }
-            }
+            let tls_stream =
+                crate::tls_bridge::TokioTlsStream::connect(tls.clone(), server_name, tcp).await?;
 
             let tls_info = if self.tls_info {
-                let peer_certificate = tls_stream
-                    .peer_certificates()
-                    .and_then(|certs| certs.first())
-                    .map(|cert| cert.as_ref().to_vec());
-                let version = tls_stream
-                    .protocol_version()
-                    .and_then(crate::tls::Version::from_rustls);
-                peer_certificate.map(|pc| crate::tls::TlsInfo {
-                    peer_certificate: Some(pc),
-                    version,
+                Some(crate::tls::TlsInfo {
+                    peer_certificate: tls_stream
+                        .peer_certificates()
+                        .and_then(|certs| certs.first())
+                        .map(|cert| cert.as_ref().to_vec()),
+                    version: tls_stream
+                        .protocol_version()
+                        .and_then(crate::tls::Version::from_rustls),
                 })
             } else {
                 None
             };
+            if !crate::connect::negotiated_h2(tls_stream.alpn_protocol())? {
+                return Ok(H2ConnectOutcome::Http1 {
+                    stream: Box::new(tls_stream),
+                    tls_info,
+                });
+            }
 
-            let (sr, mut conn) = with_timeout(
-                self.connect_timeout,
-                h2_builder.handshake::<_, Bytes>(tls_stream),
-            )
-            .await??;
+            let (sr, mut conn) = h2_builder.handshake::<_, Bytes>(tls_stream).await?;
 
             if self.config.adaptive_window {
                 conn.set_target_window_size(1 << 20);
@@ -691,8 +721,7 @@ impl H2Connector {
             }))
         } else {
             // h2c: direct h2 handshake over cleartext (prior knowledge).
-            let (sr, mut conn) =
-                with_timeout(self.connect_timeout, h2_builder.handshake::<_, Bytes>(tcp)).await??;
+            let (sr, mut conn) = h2_builder.handshake::<_, Bytes>(tcp).await?;
 
             if self.config.adaptive_window {
                 conn.set_target_window_size(1 << 20);
@@ -718,7 +747,11 @@ impl H2Connector {
     }
 
     /// Direct connection (no proxy).
-    async fn connect_direct(&self, uri: &Uri) -> Result<H2ConnectOutcome, BoxError> {
+    async fn connect_direct(
+        &self,
+        uri: &Uri,
+        deadline: Option<Instant>,
+    ) -> Result<H2ConnectOutcome, BoxError> {
         let host = uri.host().ok_or("no host in url")?;
         let use_tls = uri.scheme_str() == Some("https");
 
@@ -732,39 +765,17 @@ impl H2Connector {
             None
         };
 
-        let addrs: Vec<_> = self.resolver.http_resolve(uri).await?.collect();
-        if addrs.is_empty() {
-            return Err(crate::error::dns("dns resolution returned no addresses"));
-        }
+        let addrs = self
+            .resolve_addrs(uri, deadline, "dns resolution returned no addresses")
+            .await?;
 
-        let mut last_err: BoxError = "no addresses to try".into();
-        for addr in &addrs {
-            let tcp = match with_timeout(self.connect_timeout, TcpStream::connect(addr)).await {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => {
-                    last_err = Box::new(e);
-                    continue;
-                }
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
-            if let Err(e) = tcp.set_nodelay(self.nodelay) {
-                last_err = Box::new(e);
-                continue;
-            }
-
-            match self.tls_and_h2_handshake(tcp, uri, &server_name).await {
-                Ok(result) => return Ok(result),
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            }
-        }
-
-        Err(last_err)
+        let server_name = &server_name;
+        connect_race::connect(addrs.into_iter(), deadline, |addr| async move {
+            let tcp = self.connect_bound(&addr).await?;
+            tcp.set_nodelay(self.nodelay)?;
+            self.tls_and_h2_handshake(tcp, uri, server_name).await
+        })
+        .await
     }
 
     fn make_h2_builder(&self) -> Builder {
@@ -825,8 +836,121 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test(start_paused = true)]
+    async fn pending_handshake_survives_fallback() {
+        let addrs = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let fallback_started = &tokio::sync::Notify::new();
+        let deadline = Some(Instant::now() + Duration::from_secs(1));
+        let result = with_deadline(
+            deadline,
+            connect_race::connect(addrs.into_iter(), deadline, |addr| async move {
+                if addr == addrs[0] {
+                    fallback_started.notified().await;
+                    Ok(addr)
+                } else {
+                    fallback_started.notify_one();
+                    Err(io::Error::from(io::ErrorKind::ConnectionRefused).into())
+                }
+            }),
+        )
+        .await;
+        assert_eq!(result.unwrap().unwrap(), addrs[0]);
+    }
+
     #[tokio::test]
-    async fn connect_through_proxy_tcp_honors_connect_timeout() {
+    async fn connect_rejects_mismatched_local_family() {
+        let connector = H2Connector {
+            resolver: DynResolver::gai(),
+            tls: None,
+            tls_proxy: None,
+            config: H2ClientConfig::default(),
+            nodelay: false,
+            connect_timeout: Some(Duration::from_secs(2)),
+            user_agent: None,
+            tls_info: false,
+            local_address: Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            interface: None,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let Err(err) = connector.connect(&uri, None).await else {
+            panic!("dial with mismatched address family must fail");
+        };
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_direct_honors_connect_timeout_during_dns() {
+        struct HangingResolver;
+        impl crate::dns::Resolve for HangingResolver {
+            fn resolve(&self, _name: crate::dns::Name) -> crate::dns::Resolving {
+                Box::pin(std::future::pending())
+            }
+        }
+        let resolver = crate::dns::DynResolver::new(Arc::new(HangingResolver));
+        let connector = H2Connector::new(
+            resolver,
+            None,
+            None,
+            H2ClientConfig::default(),
+            false,
+            Some(std::time::Duration::from_millis(100)),
+            None,
+            false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
+        );
+        let target: Uri = "https://example.invalid/".parse().unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connector.connect(&target, None),
+        )
+        .await
+        .expect("connect_direct must not hang past connect_timeout");
+        let err = match result {
+            Ok(_) => panic!("hanging DNS must error"),
+            Err(e) => e,
+        };
+        let err = crate::error::request(err);
+        assert!(err.is_dns(), "DNS timeout must classify as DNS: {err}");
+        assert!(err.is_timeout(), "DNS timeout must classify as timeout");
+        assert!(
+            !err.is_connect(),
+            "DNS timeout must not classify as connect"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_via_http_proxy_honors_connect_timeout() {
         // A proxy that accepts but never replies must fail within
         // connect_timeout instead of hanging the request.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -854,21 +978,33 @@ mod tests {
             H2ClientConfig::default(),
             false,
             Some(std::time::Duration::from_millis(300)),
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
-        let tcp = TcpStream::connect(addr).await.unwrap();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            connector.connect_through_proxy_tcp(tcp, "example.com", 443, &intercepted),
+            connector.connect(&target, Some(&intercepted)),
         )
         .await;
 
         server_task.abort();
 
-        let result = result.expect("connect_through_proxy_tcp must not hang past the timeout");
+        let result = result.expect("connect must not hang past the timeout");
         assert!(
             result.is_err(),
             "a stalling proxy must fail with a connect_timeout error, got Ok"
@@ -894,9 +1030,22 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let result = connector
@@ -965,9 +1114,22 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -1045,9 +1207,22 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -1097,9 +1272,22 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -1183,9 +1371,22 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let tcp = TcpStream::connect(addr).await.unwrap();
@@ -1275,9 +1476,22 @@ mod tests {
             H2ClientConfig::default(),
             false,
             None,
-            Arc::new(RwLock::new(Vec::new())),
             None,
             false,
+            None,
+            #[cfg(any(
+                target_os = "android",
+                target_os = "fuchsia",
+                target_os = "illumos",
+                target_os = "ios",
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "solaris",
+                target_os = "tvos",
+                target_os = "visionos",
+                target_os = "watchos",
+            ))]
+            None,
         );
 
         let tcp = TcpStream::connect(addr).await.unwrap();

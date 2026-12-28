@@ -105,12 +105,16 @@ pub fn init(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let dict = m.dict();
     py.run(
         c"import asyncio
-async def _wrap_awaitable(fut):
+async def _wrap_awaitable(fut, finish=None):
     try:
-        return await fut
+        result = await fut
+        return result if finish is None else finish()
     except asyncio.CancelledError:
         fut.cancel()
         raise
+    finally:
+        # A traceback can keep this frame alive after cancellation.
+        finish = None
 ",
         Some(&dict),
         Some(&dict),
@@ -204,6 +208,20 @@ where
     T: for<'a> IntoPyObject<'a> + Send + 'static,
     E: BridgeError,
 {
+    future_into_coroutine_with_finish(py, fut, None)
+}
+
+/// Run `finish` only when the Python coroutine resumes after a successful await.
+pub(crate) fn future_into_coroutine_with_finish<F, T, E>(
+    py: Python<'_>,
+    fut: F,
+    finish: Option<Py<PyAny>>,
+) -> PyResult<Bound<'_, PyAny>>
+where
+    F: Future<Output = Result<T, E>> + Send + 'static,
+    T: for<'a> IntoPyObject<'a> + Send + 'static,
+    E: BridgeError,
+{
     use pyo3::IntoPyObjectExt;
 
     let locals = get_current_locals(py)?;
@@ -292,5 +310,5 @@ where
     let wrapper = WRAPPER.get(py).ok_or_else(|| {
         PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("primp: async bridge not initialized")
     })?;
-    wrapper.bind(py).call1((py_fut,))
+    wrapper.bind(py).call1((py_fut, finish))
 }
