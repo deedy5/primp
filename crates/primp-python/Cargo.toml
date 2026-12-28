@@ -22,6 +22,7 @@ pyo3-log = "0.13.2"
 log = "0.4"
 primp = { version = "2.0", path = "../primp", features = [
     "hickory-dns",
+    "cdp",
 ] }
 bytes = "1"
 encoding_rs = { version = "0.8.35" }

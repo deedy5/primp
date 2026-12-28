@@ -32,13 +32,16 @@ use utils::extract_encoding;
 
 // Tokio global one-thread runtime
 static RUNTIME: PyOnceLock<Runtime> = PyOnceLock::new();
+// Weak references avoid extending client lifetimes; this only covers Python
+// interpreter shutdown, where CPython may skip individual __del__ methods.
 
 /// Global Tokio runtime.
 ///
 /// Returns `PyErr`, never panics (OOM/stack still abort).
 pub(crate) fn get_runtime(py: Python<'_>) -> PyResult<&Runtime> {
     RUNTIME.get_or_try_init(py, || {
-        runtime::Builder::new_current_thread()
+        runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .map_err(|e| {
@@ -124,7 +127,7 @@ impl Client {
         referer=true, proxy=None, timeout=None, connect_timeout=None, read_timeout=None,
         dns_timeout=None, impersonate=None, impersonate_os=None, follow_redirects=true,
         max_redirects=20, verify=true, ca_cert_file=None, https_only=false, http2_only=false,
-        dns_resolver=None, base_url=None, cookies=None))]
+         dns_resolver=None, base_url=None, cookies=None, cdp=None))]
     fn new(
         py: Python<'_>,
         auth: Option<(String, Option<String>)>,
@@ -149,6 +152,7 @@ impl Client {
         dns_resolver: Option<pyo3::Bound<'_, pyo3::types::PyAny>>,
         base_url: Option<String>,
         cookies: Option<IndexMapSSR>,
+        cdp: Option<bool>,
     ) -> PrimpResult<Self> {
         let dns_resolvers = parse_dns_resolver(dns_resolver)?;
         let (resolved_proxy, client) = py.detach(|| -> PrimpResult<_> {
@@ -172,6 +176,7 @@ impl Client {
                 http2_only,
                 dns_resolvers,
                 cookies.as_ref(),
+                cdp,
             )?;
 
             let client = Arc::new(RwLock::new(client_builder.build()?));
@@ -230,6 +235,18 @@ impl Client {
     #[pyo3(signature = (url, cookies))]
     fn set_cookies(&self, url: &str, cookies: Option<IndexMapSSR>) -> PrimpResult<()> {
         client_builder::client_set_cookies(&self.client, url, cookies)
+    }
+
+    /// Close the browser started by a client configured with `cdp=True`.
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let client = self
+            .client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let runtime = get_runtime(py)?;
+        py.detach(move || runtime.block_on(client.close()));
+        Ok(())
     }
 
     /// Build and send a request, returning a `Response`.
@@ -715,11 +732,13 @@ impl Client {
     /// Exit the context manager.
     fn __exit__(
         &mut self,
+        py: Python<'_>,
         _exc_type: Option<Bound<'_, PyAny>>,
         _exc_value: Option<Bound<'_, PyAny>>,
         _traceback: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<()> {
-        Ok(())
+    ) -> PyResult<bool> {
+        self.close(py)?;
+        Ok(false)
     }
 }
 
@@ -769,6 +788,7 @@ fn get(
         None,
         verify,
         ca_cert_file,
+        None,
         None,
         None,
         None,
@@ -845,6 +865,7 @@ fn head(
         None,
         None,
         None,
+        None,
     )?;
     client.head(
         py,
@@ -911,6 +932,7 @@ fn options(
         None,
         verify,
         ca_cert_file,
+        None,
         None,
         None,
         None,
@@ -987,6 +1009,7 @@ fn delete(
         None,
         None,
         None,
+        None,
     )?;
     client.delete(
         py,
@@ -1053,6 +1076,7 @@ fn post(
         None,
         verify,
         ca_cert_file,
+        None,
         None,
         None,
         None,
@@ -1129,6 +1153,7 @@ fn put(
         None,
         None,
         None,
+        None,
     )?;
     client.put(
         py,
@@ -1195,6 +1220,7 @@ fn patch(
         None,
         verify,
         ca_cert_file,
+        None,
         None,
         None,
         None,
@@ -1267,6 +1293,7 @@ fn request(
         None,
         verify,
         ca_cert_file,
+        None,
         None,
         None,
         None,
