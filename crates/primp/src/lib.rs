@@ -44,6 +44,8 @@ pub use self::config::{OneShotCookies, RedirectOverride, RedirectPolicyOverride}
 pub use self::proxy::{NoProxy, Proxy};
 pub use self::tls::{Certificate, Identity, TlsInfo};
 mod async_impl;
+#[cfg(feature = "cdp")]
+mod browser;
 pub use self::async_impl::{
     Body, Client, ClientBuilder, Request, RequestBuilder, Response, Upgraded,
 };

@@ -219,6 +219,7 @@ pub fn configure_client_builder(
     http2_only: Option<bool>,
     dns_resolvers: Vec<Arc<dyn Resolve>>,
     client_cookies: Option<&IndexMapSSR>,
+    cdp: Option<bool>,
 ) -> PrimpResult<(ClientBuilder, Option<String>)> {
     if let Some(cookies) = client_cookies {
         for (k, v) in cookies {
@@ -318,6 +319,10 @@ pub fn configure_client_builder(
     // DNS resolver (fallback chain)
     if !dns_resolvers.is_empty() {
         builder = builder.dns_resolver(dns_resolvers);
+    }
+
+    if let Some(cdp) = cdp {
+        builder = builder.cdp(cdp);
     }
 
     Ok((builder, proxy))

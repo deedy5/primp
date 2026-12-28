@@ -338,6 +338,8 @@ impl fmt::Display for Error {
             #[cfg(feature = "json")]
             Kind::Json => f.write_str("error serializing JSON request body")?,
             Kind::StreamExhausted => f.write_str("response body stream has been exhausted")?,
+            #[cfg(feature = "cdp")]
+            Kind::Browser => f.write_str("browser render error")?,
             Kind::Status(ref code, ref reason) => {
                 let prefix = if code.is_client_error() {
                     "HTTP status client error"
@@ -384,6 +386,8 @@ pub(crate) enum Kind {
     #[cfg(feature = "json")]
     Json,
     StreamExhausted,
+    #[cfg(feature = "cdp")]
+    Browser,
 }
 
 // constructors
@@ -407,6 +411,11 @@ pub(crate) fn json<E: Into<BoxError>>(e: E) -> Error {
 
 pub(crate) fn stream_exhausted() -> Error {
     Error::new(Kind::StreamExhausted, None::<Error>)
+}
+
+#[cfg(feature = "cdp")]
+pub(crate) fn browser<E: Into<BoxError>>(e: E) -> Error {
+    Error::new(Kind::Browser, Some(e))
 }
 
 pub(crate) fn request<E: Into<BoxError>>(e: E) -> Error {

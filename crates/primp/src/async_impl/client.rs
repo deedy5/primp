@@ -24,6 +24,8 @@ use crate::async_impl::h3_client::connect::{
 use crate::async_impl::h3_client::H3Client;
 use crate::async_impl::negotiate::{ConnectionPools, NegotiatingConnection, ProxyRouting};
 use crate::async_impl::range_guard::{self, RangeGuard};
+#[cfg(feature = "cdp")]
+use crate::config::OneShotCookies;
 use crate::config::{ReadTimeout, RequestConfig, TotalTimeout};
 #[cfg(unix)]
 use crate::connect::uds::UnixSocketProvider;
@@ -51,6 +53,10 @@ use crate::{IntoUrl, Method, Proxy, Url};
 use quinn::rustls::pki_types::CertificateDer;
 
 use crate::{Certificate, Identity};
+#[cfg(feature = "cdp")]
+use http::header::CONTENT_TYPE;
+#[cfg(feature = "cdp")]
+use http::header::COOKIE;
 use http::header::{Entry, HeaderMap, HeaderValue, ACCEPT, USER_AGENT};
 use hyper_util::client::legacy::connect::HttpConnector;
 use pin_project_lite::pin_project;
@@ -294,6 +300,8 @@ pub(crate) struct Config {
     windows_named_pipe: Option<Arc<std::ffi::OsStr>>,
     impersonate: Option<crate::imp::Impersonate>,
     os_type: Option<crate::imp::ImpersonateOS>,
+    #[cfg(feature = "cdp")]
+    cdp: bool,
 }
 
 fn h2_client_config_from(config: &Config) -> H2ClientConfig {
@@ -415,6 +423,8 @@ impl ClientBuilder {
                 #[cfg(feature = "cookies")]
                 cookie_store: None,
                 https_only: false,
+                #[cfg(feature = "cdp")]
+                cdp: false,
                 dns_overrides: HashMap::new(),
                 #[cfg(feature = "http3")]
                 tls_enable_early_data: false,
@@ -1284,6 +1294,8 @@ impl ClientBuilder {
                 https_only: config.https_only,
                 redirect_policy_desc,
                 redirect_policy,
+                #[cfg(feature = "cdp")]
+                browser_session: config.cdp.then(crate::browser::Browser::new),
             }),
         })
     }
@@ -1315,6 +1327,11 @@ impl ClientBuilder {
         self.config.impersonate = None;
         self.config.os_type = None;
         self
+    }
+
+    #[cfg(feature = "cdp")]
+    pub(crate) fn cdp_enabled(&self) -> bool {
+        self.config.cdp
     }
 
     // Higher-level options
@@ -1644,6 +1661,15 @@ impl ClientBuilder {
     pub fn no_proxy(mut self) -> ClientBuilder {
         self.config.proxies.clear();
         self.config.auto_sys_proxy = false;
+        self
+    }
+
+    /// Route requests through a headless browser over CDP instead of the HTTP client.
+    ///
+    /// Requires the `cdp` feature.
+    #[cfg(feature = "cdp")]
+    pub fn cdp(mut self, enable: bool) -> ClientBuilder {
+        self.config.cdp = enable;
         self
     }
 
@@ -2734,6 +2760,14 @@ fn default_rustls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 impl Client {
+    #[cfg(feature = "cdp")]
+    /// Gracefully close the browser started by this client, if CDP is enabled.
+    pub async fn close(&self) {
+        if let Some(browser) = &self.inner.browser_session {
+            browser.close().await;
+        }
+    }
+
     /// Constructs a new `Client`.
     ///
     /// # Panics
@@ -2883,6 +2917,81 @@ impl Client {
         drop(retired);
     }
 
+    #[cfg(feature = "cdp")]
+    pub(crate) fn browser_settings(
+        &self,
+        url: &Url,
+        request_headers: &HeaderMap,
+        extensions: &http::Extensions,
+    ) -> crate::browser::BrowserSettings {
+        let mut headers: Vec<(String, String)> = request_headers
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.as_str().to_string(), value.to_string()))
+            })
+            .collect();
+        let has_cookie_header = request_headers.contains_key(COOKIE);
+        if let Some(cookie) =
+            RequestConfig::<OneShotCookies>::get(extensions).and_then(|value| value.to_str().ok())
+        {
+            headers.push((COOKIE.as_str().to_string(), cookie.to_string()));
+        }
+        #[cfg(feature = "cookies")]
+        let cookies =
+            if has_cookie_header || RequestConfig::<OneShotCookies>::get(extensions).is_some() {
+                Vec::new()
+            } else {
+                self.get_cookies(url)
+                    .and_then(|value| value.to_str().ok().map(str::to_owned))
+                    .map(|header| {
+                        header
+                            .split(';')
+                            .filter_map(|part| {
+                                let (name, value) = part.trim().split_once('=')?;
+                                Some((name.trim().to_string(), value.trim().to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+        #[cfg(not(feature = "cookies"))]
+        let cookies = Vec::new();
+        crate::browser::BrowserSettings {
+            proxy: self.proxy_for_url(url),
+            headers,
+            cookies,
+            timeout: self.inner.total_timeout.fetch(extensions).copied(),
+        }
+    }
+
+    #[cfg(feature = "cdp")]
+    pub(crate) fn proxy_for_url(&self, url: &Url) -> Option<String> {
+        let uri: http::Uri = url.as_str().parse().ok()?;
+        let pools = self.inner.pools.read().unwrap_or_else(|e| e.into_inner());
+        for matcher in &pools.proxies {
+            let Ok(Some(intercepted)) = matcher.intercept(&uri) else {
+                continue;
+            };
+            let mut proxy = Url::parse(&intercepted.uri().to_string()).ok()?;
+            let auth = if matches!(proxy.scheme(), "socks4" | "socks4a" | "socks5" | "socks5h") {
+                intercepted.socks_auth()
+            } else {
+                intercepted
+                    .basic_auth()
+                    .and_then(crate::proxy::decode_basic_auth)
+            };
+            if let Some((user, pass)) = auth {
+                proxy.set_username(&user).ok()?;
+                proxy.set_password(Some(&pass)).ok()?;
+            }
+            return Some(proxy.to_string());
+        }
+        None
+    }
+
     /// Set the redirect policy for the client.
     ///
     /// Replaces the active policy in-place so that all subsequent requests
@@ -2923,6 +3032,54 @@ impl Client {
             return Pending::new_err(error::url_bad_scheme(url));
         }
 
+        // insert default headers in the request headers
+        // without overwriting already appended headers.
+        for (key, value) in &self.inner.headers {
+            if let Entry::Vacant(entry) = headers.entry(key) {
+                entry.insert(value.clone());
+            }
+        }
+
+        #[cfg(feature = "cdp")]
+        if let Some(browser) = self.inner.browser_session.clone() {
+            let settings = self.browser_settings(&url, &headers, &extensions);
+            let url = url.clone();
+            return Pending::new_browser(async move {
+                let rendered = browser
+                    .request(url.clone(), method.as_str().to_string(), body, settings)
+                    .await?;
+                let body = super::body::response(Body::from(rendered.body), None, None);
+                let mut builder = hyper::Response::builder().status(rendered.status);
+                let mut has_content_type = false;
+                for (name, value) in rendered.headers {
+                    let lower = name.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "content-length" | "content-encoding" | "transfer-encoding" | "connection"
+                    ) {
+                        continue;
+                    }
+                    let Ok(name) = name.parse::<http::header::HeaderName>() else {
+                        continue;
+                    };
+                    let Ok(value) = HeaderValue::from_str(&value) else {
+                        continue;
+                    };
+                    if name == CONTENT_TYPE {
+                        has_content_type = true;
+                    }
+                    builder = builder.header(name, value);
+                }
+                if !has_content_type {
+                    builder = builder.header(CONTENT_TYPE, "text/html; charset=utf-8");
+                }
+                let res = builder
+                    .body(body)
+                    .map_err(|e| crate::error::request(e.to_string()))?;
+                Ok(Response::new(res, url, None, None))
+            });
+        }
+
         // When the client is built with `http3_prior_knowledge()`, every request
         // must be dispatched over HTTP/3. Mirror the per-request `.version(HTTP_3)`
         // path so the dispatch below routes to the H3 client.
@@ -2951,14 +3108,6 @@ impl Client {
         };
         #[cfg(not(feature = "http3"))]
         let version = Self::clamp_h1_version(version);
-
-        // insert default headers in the request headers
-        // without overwriting already appended headers.
-        for (key, value) in &self.inner.headers {
-            if let Entry::Vacant(entry) = headers.entry(key) {
-                entry.insert(value.clone());
-            }
-        }
 
         let uri = match try_uri(&url) {
             Ok(uri) => uri,
@@ -3323,6 +3472,8 @@ struct ClientRef {
     https_only: bool,
     redirect_policy_desc: Option<String>,
     redirect_policy: TowerRedirectPolicy,
+    #[cfg(feature = "cdp")]
+    browser_session: Option<crate::browser::Browser>,
 }
 
 impl ClientRef {
@@ -3369,6 +3520,8 @@ pin_project! {
 
 enum PendingInner {
     Request(Pin<Box<PendingRequest>>),
+    #[cfg(feature = "cdp")]
+    Browser(Pin<Box<dyn Future<Output = Result<Response, crate::Error>> + Send>>),
     Error(Option<crate::Error>),
 }
 
@@ -3417,6 +3570,16 @@ impl Pending {
         }
     }
 
+    #[cfg(feature = "cdp")]
+    fn new_browser<F>(future: F) -> Pending
+    where
+        F: Future<Output = Result<Response, crate::Error>> + Send + 'static,
+    {
+        Pending {
+            inner: PendingInner::Browser(Box::pin(future)),
+        }
+    }
+
     fn inner(self: Pin<&mut Self>) -> Pin<&mut PendingInner> {
         self.project().inner
     }
@@ -3429,6 +3592,8 @@ impl Future for Pending {
         let inner = self.inner();
         match inner.get_mut() {
             PendingInner::Request(ref mut req) => Pin::new(req).poll(cx),
+            #[cfg(feature = "cdp")]
+            PendingInner::Browser(future) => future.as_mut().poll(cx),
             PendingInner::Error(ref mut err) => Poll::Ready(Err(err
                 .take()
                 .unwrap_or_else(|| crate::error::request("pending already returned an error")))),
@@ -3517,6 +3682,8 @@ impl fmt::Debug for Pending {
                 .field("method", &req.method)
                 .field("url", &req.url)
                 .finish(),
+            #[cfg(feature = "cdp")]
+            PendingInner::Browser(_) => f.debug_struct("Pending").field("browser", &true).finish(),
             PendingInner::Error(ref err) => f.debug_struct("Pending").field("error", err).finish(),
         }
     }
@@ -3633,6 +3800,26 @@ mod tests {
             !client_debug.contains("ZGlzbmV5OnB3"),
             "Client Debug leaked Proxy-Authorization: {client_debug}"
         );
+    }
+
+    #[cfg(feature = "cdp")]
+    #[test]
+    fn cdp_impersonation_keeps_profile_headers_out_of_browser_settings() {
+        let mut headers = crate::header::HeaderMap::new();
+        headers.insert(
+            "x-user-header",
+            crate::header::HeaderValue::from_static("yes"),
+        );
+        let client = crate::Client::builder()
+            .cdp(true)
+            .impersonate(crate::Impersonate::ChromeV146)
+            .default_headers(headers)
+            .build()
+            .unwrap();
+
+        assert_eq!(client.headers().get("x-user-header").unwrap(), "yes");
+        assert!(client.headers().get("sec-ch-ua").is_none());
+        assert!(client.headers().get("accept-language").is_none());
     }
 
     #[test]

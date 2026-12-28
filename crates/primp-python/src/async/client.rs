@@ -53,7 +53,7 @@ impl AsyncClient {
         referer=true, proxy=None, timeout=None, connect_timeout=None, read_timeout=None,
         dns_timeout=None, impersonate=None, impersonate_os=None, follow_redirects=true,
         max_redirects=20, verify=true, ca_cert_file=None, https_only=false, http2_only=false,
-        dns_resolver=None, base_url=None, cookies=None))]
+         dns_resolver=None, base_url=None, cookies=None, cdp=None))]
     fn new(
         py: Python<'_>,
         auth: Option<(String, Option<String>)>,
@@ -78,6 +78,7 @@ impl AsyncClient {
         dns_resolver: Option<pyo3::Bound<'_, pyo3::types::PyAny>>,
         base_url: Option<String>,
         cookies: Option<IndexMapSSR>,
+        cdp: Option<bool>,
     ) -> PrimpResult<Self> {
         let dns_resolvers = parse_dns_resolver(dns_resolver)?;
         let (resolved_proxy, client) = py.detach(|| -> PrimpResult<_> {
@@ -101,6 +102,7 @@ impl AsyncClient {
                 http2_only,
                 dns_resolvers,
                 cookies.as_ref(),
+                cdp,
             )?;
 
             let client = Arc::new(RwLock::new(client_builder.build()?));
@@ -159,6 +161,21 @@ impl AsyncClient {
     #[pyo3(signature = (url, cookies))]
     fn set_cookies(&self, url: &str, cookies: Option<IndexMapSSR>) -> PrimpResult<()> {
         crate::client_builder::client_set_cookies(&self.client, url, cookies)
+    }
+
+    /// Close the browser started by a client configured with `cdp=True`.
+    fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        use crate::r#async::bridge::future_into_coroutine;
+
+        let client = self
+            .client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        future_into_coroutine(py, async move {
+            client.close().await;
+            Ok::<(), crate::r#async::bridge::BridgeTaskError>(())
+        })
     }
 
     /// Build and send an async request, returning a `Response`.
@@ -664,6 +681,14 @@ impl AsyncClient {
         _traceback: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         use crate::r#async::bridge::{future_into_coroutine, BridgeTaskError};
-        future_into_coroutine(py, async move { Ok::<(), BridgeTaskError>(()) })
+        let client = self
+            .client
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        future_into_coroutine(py, async move {
+            client.close().await;
+            Ok::<bool, BridgeTaskError>(false)
+        })
     }
 }
