@@ -128,7 +128,7 @@ pub struct ClientBuilder {
     config: Config,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum HttpVersionPref {
     Http1,
     Http2,
@@ -1285,7 +1285,6 @@ impl ClientBuilder {
                 },
                 headers: config.headers,
                 service: svc,
-                #[cfg(feature = "http3")]
                 http_version_pref: config.http_version_pref,
                 referer: config.referer,
                 read_timeout: RequestConfig::new(config.read_timeout),
@@ -2877,6 +2876,12 @@ impl Client {
     /// Get the default headers for this client.
     pub fn headers(&self) -> &HeaderMap {
         &self.inner.headers
+    }
+
+    /// The HTTP version preference this client was built with.
+    #[cfg(feature = "websocket")]
+    pub(crate) fn http_version_pref(&self) -> HttpVersionPref {
+        self.inner.http_version_pref
     }
 
     /// Get a mutable reference to the default headers for this client.

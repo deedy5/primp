@@ -118,6 +118,12 @@ impl RequestConfigValue for RedirectPolicyOverride {
     type Value = RedirectOverride;
 }
 
+/// Marker extension forcing a request onto the HTTP/1.1 path even when the
+/// client would otherwise probe HTTP/2 first. Set by the WebSocket
+/// handshake, which needs an HTTP/1.1 `101 Switching Protocols` upgrade.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ForceHttp1;
+
 /// Request-config key for one-shot request cookies (Python `cookies=`):
 /// carried as a request `Extensions` value so the cookie service can re-merge
 /// them with fresh jar state on every hop of a redirect chain. A plain

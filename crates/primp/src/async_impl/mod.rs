@@ -20,3 +20,5 @@ pub(crate) mod range_guard;
 pub(crate) mod request;
 mod response;
 mod upgrade;
+#[cfg(feature = "websocket")]
+pub mod websocket;
