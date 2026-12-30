@@ -29,8 +29,13 @@ primp.AsyncClient(
     dns_resolver=None,
     base_url=None,
     cookies=None,
+    cdp=None,
 )
 ```
+
+Set `cdp=True` to send requests through a local Chrome or Chromium browser over
+CDP. The browser executes JavaScript while processing those requests. See [CDP
+browser requests](cdp.md) for requirements and examples.
 
 ## Context Manager
 

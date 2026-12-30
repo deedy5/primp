@@ -49,6 +49,8 @@ mod async_impl;
 pub use self::async_impl::websocket;
 #[cfg(feature = "websocket")]
 pub use self::async_impl::websocket::{CloseFrame, IntoWebSocketUrl, Message, WebSocket};
+#[cfg(feature = "cdp")]
+mod browser;
 pub use self::async_impl::{
     Body, Client, ClientBuilder, Request, RequestBuilder, Response, Upgraded,
 };

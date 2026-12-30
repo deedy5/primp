@@ -890,13 +890,78 @@ impl Clone for Pool {
 
 pub(crate) struct PoolClient;
 
+/// Remove headers that HTTP/2 forbids on request streams.
+///
+/// They are valid HTTP/1.1 headers, so this must happen at the HTTP/2 send
+/// boundary rather than while building the shared request.
+fn remove_h2_connection_headers(headers: &mut http::HeaderMap) {
+    for name in [
+        http::header::CONNECTION,
+        http::header::TRANSFER_ENCODING,
+        http::header::UPGRADE,
+        http::HeaderName::from_static("keep-alive"),
+        http::HeaderName::from_static("proxy-connection"),
+    ] {
+        headers.remove(name);
+    }
+
+    // HTTP/2 permits TE only when its value is exactly "trailers". This
+    // matches h2's outbound header validation while keeping the request
+    // usable when it originated as HTTP/1.1.
+    if headers
+        .get(http::header::TE)
+        .is_some_and(|value| value != "trailers")
+    {
+        headers.remove(http::header::TE);
+    }
+}
+
+#[cfg(test)]
+mod h2_header_tests {
+    use super::remove_h2_connection_headers;
+    use http::HeaderMap;
+
+    #[test]
+    fn removes_connection_specific_headers_for_h2() {
+        let mut headers = HeaderMap::new();
+        headers.insert("connection", "keep-alive".parse().unwrap());
+        headers.insert("keep-alive", "timeout=5".parse().unwrap());
+        headers.insert("proxy-connection", "keep-alive".parse().unwrap());
+        headers.insert("transfer-encoding", "chunked".parse().unwrap());
+        headers.insert("upgrade", "h2c".parse().unwrap());
+        headers.insert("te", "gzip".parse().unwrap());
+        headers.insert("x-custom", "preserve".parse().unwrap());
+
+        remove_h2_connection_headers(&mut headers);
+
+        assert!(!headers.contains_key("connection"));
+        assert!(!headers.contains_key("keep-alive"));
+        assert!(!headers.contains_key("proxy-connection"));
+        assert!(!headers.contains_key("transfer-encoding"));
+        assert!(!headers.contains_key("upgrade"));
+        assert!(!headers.contains_key("te"));
+        assert_eq!(headers["x-custom"], "preserve");
+    }
+
+    #[test]
+    fn preserves_the_allowed_h2_te_value() {
+        let mut headers = HeaderMap::new();
+        headers.insert("te", "trailers".parse().unwrap());
+
+        remove_h2_connection_headers(&mut headers);
+
+        assert_eq!(headers["te"], "trailers");
+    }
+}
+
 impl PoolClient {
     pub(crate) async fn send_request(
         pooled: PooledSendRequest,
         req: Request<crate::async_impl::body::Body>,
         pool: &Pool,
     ) -> Result<Response<H2ResponseBody>, crate::Error> {
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
+        remove_h2_connection_headers(&mut parts.headers);
         // Bodyless requests (GET, HEAD, DELETE without body) must close the
         // stream on HEADERS (END_STREAM) instead of sending a trailing empty
         // DATA frame. primp-h2 0.4.19 counts empty DATA toward a lifetime

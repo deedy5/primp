@@ -29,7 +29,17 @@ pub(crate) fn apply_impersonation(
     let mut builder = builder
         .use_impersonation_tls(|| build_impersonate_tls_config(&settings, custom_certs, &tls))?;
     builder = apply_http2_settings(builder, &settings.http2);
-    builder = builder.default_headers(settings.headers);
+    // CDP uses Chrome's own request headers. Keep the profile headers on the
+    // HTTP client for regular impersonated requests, but do not pass them into
+    // the browser session.
+    #[cfg(feature = "cdp")]
+    if !builder.cdp_enabled() {
+        builder = builder.default_headers(settings.headers);
+    }
+    #[cfg(not(feature = "cdp"))]
+    {
+        builder = builder.default_headers(settings.headers);
+    }
 
     if !settings.gzip {
         builder = builder.no_gzip();

@@ -1,6 +1,6 @@
 [package]
 name = "primp"
-version = "2.0.3"
+version = "2.1.0"
 description = "HTTP client with browser impersonation capabilities"
 keywords = ["http", "request", "client", "impersonate"]
 categories = ["web-programming::http-client"]
@@ -13,6 +13,7 @@ rust-version = "1.89"
 autotests = true
 include = [
     "README.md",
+    "docs/**/*.md",
     "Cargo.toml",
     "LICENSE",
     "src/**/*.rs",
@@ -62,9 +63,11 @@ hickory-dns = [
 ]
 http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn", "dep:futures-core", "tokio/macros"]
 websocket = []
+cdp = ["dep:zendriver", "zendriver/interception", "zendriver/expect", "tokio/rt"]
 
 [dependencies]
 base64 = "0.23"
+zendriver = { version = "0.5.34", optional = true }
 http = "1.4"
 url = "2.4"
 bytes = "1.2"

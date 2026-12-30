@@ -69,6 +69,8 @@ asyncio.run(main())
 - [Browser Impersonation](docs/impersonate.md) — profiles, OS, TLS/HTTP2 fingerprinting
 - [Client](docs/client.md) — constructor, methods, authentication
 - [AsyncClient](docs/async_client.md) — async API, concurrency
+- [DNS](docs/dns.md) — system, DoH, DoT, and fallback resolvers
+- [CDP](docs/cdp.md) — requests through Chrome or Chromium over CDP
 - [Response](docs/response.md) — properties, streaming
 - [Exceptions](docs/exceptions.md) — error handling
 
